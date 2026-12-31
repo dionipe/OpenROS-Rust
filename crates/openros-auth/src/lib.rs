@@ -191,27 +191,68 @@ fn is_pbkdf2_hash(raw: &str) -> bool {
         && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Convert a user-supplied password into `(stored_password_hash, optional_winbox_verifier)` so
+/// Convert a user-supplied password into
+/// `(stored_password_hash, optional_winbox_verifier, optional_ssh_crypt_hash)` so
 /// plaintext passwords are never persisted at rest.
 ///
 /// - If `raw_password` is already a stored hash (`pbkdf2_sha256$...` or `$6$...`), it is preserved
-///   verbatim and no verifier can be derived (`None`).
+///   verbatim and no verifier can be derived (`None`). A `crypt(3)` hash doubles as the SSH
+///   (Dropbear `/etc/passwd`) hash; a PBKDF2 hash cannot be converted, so SSH password auth for
+///   such a user stays locked until the password is set again or backfilled at login.
 /// - If `raw_password` is plaintext (including empty), returns a salted PBKDF2 hash (or empty for
-///   blank password compatibility) plus an irreversible EC-SRP5 verifier for WinBox 3/4 login.
-pub fn prepare_user_credentials(username: &str, raw_password: &str) -> (String, Option<String>) {
-    if is_stored_password_hash(raw_password) {
-        (raw_password.to_string(), None)
+///   blank password compatibility), an irreversible EC-SRP5 verifier for WinBox 3/4 login, and a
+///   SHA-512 `crypt(3)` hash for SSH password auth. Dropbear can only verify `crypt(3)` hashes
+///   from `/etc/passwd`, so SSH needs its own irreversible hash next to the PBKDF2 one.
+pub fn prepare_user_credentials(
+    username: &str,
+    raw_password: &str,
+) -> (String, Option<String>, Option<String>) {
+    if is_crypt_hash(raw_password) {
+        (
+            raw_password.to_string(),
+            None,
+            Some(raw_password.to_string()),
+        )
+    } else if is_stored_password_hash(raw_password) {
+        (raw_password.to_string(), None, None)
     } else if raw_password.is_empty() {
         (
             String::new(),
             Some(winbox_srp::encode_winbox_verifier(username, "")),
+            Some(String::new()),
         )
     } else {
         (
             hash_password(raw_password),
             Some(winbox_srp::encode_winbox_verifier(username, raw_password)),
+            Some(hash_linux_sha512_crypt(raw_password)),
         )
     }
+}
+
+/// Pick the `/etc/passwd` password field for SSH (Dropbear) from a user row.
+///
+/// `stored_password` is the row `password` field (PBKDF2 hash, `crypt(3)` hash, legacy
+/// plaintext, or empty); `ssh_crypt_hash` is the dedicated `ssh-crypt-hash` field written
+/// alongside it. A PBKDF2 hash must never be hashed again as if it were plaintext: that
+/// produced a `crypt(3)` hash of the hash string, so the real password could never match
+/// and SSH password auth always failed. When no usable `crypt(3)` hash exists the account
+/// is locked (`!`) for password auth; public-key auth is unaffected.
+pub fn ssh_passwd_hash(stored_password: &str, ssh_crypt_hash: Option<&str>) -> String {
+    if let Some(crypt) = ssh_crypt_hash.filter(|h| is_crypt_hash(h)) {
+        return crypt.to_string();
+    }
+    if stored_password.is_empty() {
+        return String::new();
+    }
+    if is_crypt_hash(stored_password) {
+        return stored_password.to_string();
+    }
+    if is_stored_password_hash(stored_password) {
+        return "!".to_string();
+    }
+    // Legacy plaintext that has not been migrated yet.
+    hash_linux_sha512_crypt(stored_password)
 }
 
 /// Returns true if `raw` is already a standard Linux `crypt(3)` hash (`$6$`, `$5$`, `$1$`, `$2*`, `$y$`),
@@ -1035,13 +1076,16 @@ mod tests {
                 !is_stored_password_hash(plaintext),
                 "{plaintext:?} must not be classified as an existing hash"
             );
-            let (stored, verifier) = prepare_user_credentials("bob", plaintext);
+            let (stored, verifier, ssh_crypt) = prepare_user_credentials("bob", plaintext);
             assert_ne!(
                 stored, plaintext,
                 "{plaintext:?} must be hashed, not stored verbatim"
             );
             assert!(verify_password(plaintext, &stored));
             assert!(verifier.is_some());
+            let ssh_crypt = ssh_crypt.expect("plaintext must yield an SSH crypt hash");
+            assert!(is_crypt_hash(&ssh_crypt));
+            assert!(verify_password(plaintext, &ssh_crypt));
         }
 
         // Real hashes in every supported format must still be recognized and preserved.
@@ -1051,11 +1095,46 @@ mod tests {
         assert!(is_stored_password_hash(&real_sha512_crypt));
         let cloud_init_fixture = "$6$rounds=4096$testsalt$7T7zDYN/7i9k9DrQ5ozs5WYJ4KP0TH/jHwOYU4Yl5idWOMGsBCuHn/IYroZ0YrbiEpzDQ54Z8oPe/sdM0Hs7x0";
         assert!(is_stored_password_hash(cloud_init_fixture));
-        let (stored, verifier) = prepare_user_credentials("bob", &real_pbkdf2);
+        let (stored, verifier, ssh_crypt) = prepare_user_credentials("bob", &real_pbkdf2);
         assert_eq!(
             stored, real_pbkdf2,
             "an existing hash must be kept verbatim"
         );
         assert!(verifier.is_none(), "no verifier can be derived from a hash");
+        assert!(
+            ssh_crypt.is_none(),
+            "no SSH crypt hash can be derived from a PBKDF2 hash"
+        );
+        let (stored, _, ssh_crypt) = prepare_user_credentials("bob", &real_sha512_crypt);
+        assert_eq!(stored, real_sha512_crypt);
+        assert_eq!(ssh_crypt.as_deref(), Some(real_sha512_crypt.as_str()));
+    }
+
+    #[test]
+    fn ssh_passwd_hash_never_hashes_the_pbkdf2_hash_string() {
+        // Regression: after plaintext passwords were migrated to PBKDF2, the SSH
+        // /etc/passwd sync treated the stored PBKDF2 string as plaintext and wrote
+        // sha512crypt(pbkdf2_hash), so Dropbear rejected the real password for
+        // every user while console/REST/API login kept working.
+        let (_, _, ssh_crypt) = prepare_user_credentials("admin", "S3cret!Pass");
+        let ssh_crypt = ssh_crypt.unwrap();
+        let pbkdf2 = hash_password("S3cret!Pass");
+
+        // Dedicated crypt field wins and verifies against the real password.
+        let field = ssh_passwd_hash(&pbkdf2, Some(&ssh_crypt));
+        assert_eq!(field, ssh_crypt);
+        assert!(verify_password("S3cret!Pass", &field));
+        assert!(!verify_password("wrong", &field));
+
+        // PBKDF2-only row (migrated before the crypt field existed): locked,
+        // never a hash of the hash string.
+        assert_eq!(ssh_passwd_hash(&pbkdf2, None), "!");
+        assert_eq!(ssh_passwd_hash(&pbkdf2, Some("")), "!");
+
+        // crypt-stored and legacy-plaintext rows keep working.
+        assert_eq!(ssh_passwd_hash(&ssh_crypt, None), ssh_crypt);
+        let legacy = ssh_passwd_hash("S3cret!Pass", None);
+        assert!(verify_password("S3cret!Pass", &legacy));
+        assert_eq!(ssh_passwd_hash("", None), "");
     }
 }

@@ -254,7 +254,8 @@ impl<B: SystemBackend> Engine<B> {
     }
 
     /// Migrate any legacy plaintext passwords in the `user` table to salted PBKDF2 hashes
-    /// plus irreversible WinBox EC-SRP5 verifiers (`winbox-verifier`). Returns the number
+    /// plus irreversible WinBox EC-SRP5 verifiers (`winbox-verifier`) and SSH `crypt(3)`
+    /// hashes (`ssh-crypt-hash`). Returns the number
     /// of user rows migrated.
     pub fn migrate_plaintext_user_passwords(&mut self) -> usize {
         let rows = self.backend.list_generic("user");
@@ -7172,6 +7173,7 @@ impl<B: SystemBackend> Engine<B> {
                     let mut sanitized = r.clone();
                     sanitized.remove("password");
                     sanitized.remove("winbox-verifier");
+                    sanitized.remove("ssh-crypt-hash");
                     rows.push(sanitized);
                 }
                 Ok(CommandOutput {
@@ -9700,7 +9702,10 @@ impl<B: SystemBackend> Engine<B> {
                             !k.starts_with('.')
                                 && !v.is_empty()
                                 && !(tbl == "user"
-                                    && matches!(k.as_str(), "password" | "winbox-verifier"))
+                                    && matches!(
+                                        k.as_str(),
+                                        "password" | "winbox-verifier" | "ssh-crypt-hash"
+                                    ))
                         })
                         .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                         .collect();
@@ -10179,7 +10184,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "dying-gasp",
             "add-dns-entries",
         ],
-        "user" => &["password", "winbox-verifier"],
+        "user" => &["password", "winbox-verifier", "ssh-crypt-hash"],
         "queue/simple" => &[
             "name",
             "target",
@@ -13603,11 +13608,15 @@ pub fn service_allows_peer(
 
 pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
     if let Some(raw_pw) = fields.get("password").cloned() {
-        let (stored_hash, verifier_opt) = openros_auth::prepare_user_credentials(username, &raw_pw);
+        let (stored_hash, verifier_opt, ssh_crypt_opt) =
+            openros_auth::prepare_user_credentials(username, &raw_pw);
         fields.insert("password".into(), stored_hash);
         if let Some(verifier) = verifier_opt {
             fields.insert("winbox-verifier".into(), verifier);
         }
+        // Always overwrite the SSH crypt hash (empty clears a stale one) so a
+        // password change can never leave Dropbear verifying the old password.
+        fields.insert("ssh-crypt-hash".into(), ssh_crypt_opt.unwrap_or_default());
     }
 }
 

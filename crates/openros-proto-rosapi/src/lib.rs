@@ -331,20 +331,50 @@ fn process_sentence<B: SystemBackend>(
                         .iter()
                         .find(|r| r.get("name").map(String::as_str) == Some(canonical.as_str()))
                         .and_then(|r| r.get("password"))
-                        .filter(|pw| openros_auth::is_crypt_hash(pw))
+                        .filter(|pw| openros_auth::is_stored_password_hash(pw))
                         .cloned();
-                    if let Some(crypt_hash) = matched_hash {
+                    if let Some(stored_hash) = matched_hash {
                         for r in rows {
                             let is_actor =
                                 r.get("name").map(String::as_str) == Some(canonical.as_str());
                             let same_hash =
-                                r.get("password").map(String::as_str) == Some(crypt_hash.as_str());
+                                r.get("password").map(String::as_str) == Some(stored_hash.as_str());
                             if (is_actor || same_hash)
                                 && let Some(uid) = r.get(".id")
                             {
-                                let mut patch = BTreeMap::new();
-                                patch.insert("password".into(), pass.to_string());
-                                let _ = eng.set_generic_entry("user", uid, patch);
+                                if openros_auth::is_crypt_hash(&stored_hash) {
+                                    // Re-set from plaintext so PBKDF2 + verifier +
+                                    // ssh-crypt-hash are all derived and stored.
+                                    let mut patch = BTreeMap::new();
+                                    patch.insert("password".into(), pass.to_string());
+                                    let _ = eng.set_generic_entry("user", uid, patch);
+                                } else {
+                                    // PBKDF2 row: backfill only the irreversible
+                                    // WinBox verifier / SSH crypt hash if missing.
+                                    let mut patch = BTreeMap::new();
+                                    if !r.contains_key("winbox-verifier")
+                                        && let Some(uname) = r.get("name")
+                                    {
+                                        patch.insert(
+                                            "winbox-verifier".into(),
+                                            openros_auth::winbox_srp::encode_winbox_verifier(
+                                                uname, pass,
+                                            ),
+                                        );
+                                    }
+                                    if !r
+                                        .get("ssh-crypt-hash")
+                                        .is_some_and(|h| openros_auth::is_crypt_hash(h))
+                                    {
+                                        patch.insert(
+                                            "ssh-crypt-hash".into(),
+                                            openros_auth::hash_linux_sha512_crypt(pass),
+                                        );
+                                    }
+                                    if !patch.is_empty() {
+                                        let _ = eng.set_generic_entry("user", uid, patch);
+                                    }
+                                }
                             }
                         }
                     }
@@ -557,6 +587,7 @@ fn process_sentence<B: SystemBackend>(
                         .filter(|(k, _)| {
                             !openros_engine::is_secret_param_key(k)
                                 && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-crypt-hash"
                                 && proplist.as_ref().is_none_or(|p| p.contains(*k))
                         })
                         .map(|(k, v)| format!("={k}={v}"))

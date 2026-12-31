@@ -868,17 +868,22 @@ fn authorize_rest_request<B: SystemBackend>(
         }
     };
 
-    // Seamless WinBox EC-SRP5 unlock WITHOUT downgrading `$6$` / PBKDF2 hashes to plaintext:
-    // if a user's stored password is a one-way hash and `winbox-verifier` is missing, compute
-    // and persist only the irreversible EC-SRP5 verifier (`<salt_hex>:<x_gamma_hex>`).
-    // The stored `password` hash is NEVER overwritten with plaintext.
+    // Seamless WinBox EC-SRP5 + SSH unlock WITHOUT downgrading `$6$` / PBKDF2 hashes to
+    // plaintext: if a user's stored password is a one-way hash and `winbox-verifier` or
+    // `ssh-crypt-hash` is missing, compute and persist only those irreversible hashes from
+    // the password just presented. The stored `password` hash is NEVER overwritten.
     if !pass.is_empty() {
         let mut eng = engine.lock().expect("engine mutex poisoned");
         let rows = eng.backend().list_generic("user");
         let matched_hash = rows
             .iter()
             .find(|r| r.get("name").map(String::as_str) == Some(actor.as_str()))
-            .filter(|r| !r.contains_key("winbox-verifier"))
+            .filter(|r| {
+                !r.contains_key("winbox-verifier")
+                    || !r
+                        .get("ssh-crypt-hash")
+                        .is_some_and(|h| openros_auth::is_crypt_hash(h))
+            })
             .and_then(|r| r.get("password"))
             .filter(|pw| openros_auth::is_stored_password_hash(pw))
             .cloned();
@@ -888,16 +893,27 @@ fn authorize_rest_request<B: SystemBackend>(
                 let is_actor = r.get("name").map(String::as_str) == Some(actor.as_str());
                 let same_hash = r.get("password").map(String::as_str) == Some(stored_hash.as_str());
                 let missing_verifier = !r.contains_key("winbox-verifier");
+                let missing_ssh_crypt = !r
+                    .get("ssh-crypt-hash")
+                    .is_some_and(|h| openros_auth::is_crypt_hash(h));
                 if (is_actor || same_hash)
-                    && missing_verifier
+                    && (missing_verifier || missing_ssh_crypt)
                     && let Some(uid) = r.get(".id")
                     && let Some(uname) = r.get("name")
                 {
                     let mut patch = BTreeMap::new();
-                    patch.insert(
-                        "winbox-verifier".into(),
-                        openros_auth::winbox_srp::encode_winbox_verifier(uname, &pass),
-                    );
+                    if missing_verifier {
+                        patch.insert(
+                            "winbox-verifier".into(),
+                            openros_auth::winbox_srp::encode_winbox_verifier(uname, &pass),
+                        );
+                    }
+                    if missing_ssh_crypt {
+                        patch.insert(
+                            "ssh-crypt-hash".into(),
+                            openros_auth::hash_linux_sha512_crypt(&pass),
+                        );
+                    }
                     if eng.set_generic_entry("user", uid, patch).is_ok() {
                         unlocked_users.push(uname.clone());
                     }
@@ -2541,6 +2557,7 @@ fn handle_generic_rest<B: SystemBackend>(
                 // isn't secret-key-shaped by name -- keep hiding it explicitly.
                 for r in &mut rows {
                     r.remove("winbox-verifier");
+                    r.remove("ssh-crypt-hash");
                 }
             }
             if rest_table == "ip/dhcp-relay" {

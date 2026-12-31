@@ -1006,14 +1006,16 @@ fn sync_ssh_passwd(
     if !Path::new("/bin/openrosd-ssh-shell").exists() {
         return;
     }
-    let hash_for = |pw: &str| -> String {
-        if pw.is_empty() {
-            return String::new();
-        }
-        if openros_auth::is_crypt_hash(pw) {
-            return pw.to_string();
-        }
-        openros_auth::hash_linux_sha512_crypt(pw)
+    // Dropbear verifies crypt(3) hashes from /etc/passwd. The stored user
+    // password is a PBKDF2 hash, which cannot be converted; the dedicated
+    // ssh-crypt-hash field written at password-set time is used instead.
+    // Hashing the PBKDF2 string as if it were plaintext (the old behaviour)
+    // made SSH password auth fail for every user.
+    let hash_for = |u: &BTreeMap<String, String>| -> String {
+        openros_auth::ssh_passwd_hash(
+            u.get("password").map(String::as_str).unwrap_or(""),
+            u.get("ssh-crypt-hash").map(String::as_str),
+        )
     };
 
     let admin_pw = user_rows
@@ -1109,8 +1111,7 @@ fn sync_ssh_passwd(
                 .stderr(std::process::Stdio::null())
                 .status();
         }
-        let pw = u.get("password").map(String::as_str).unwrap_or("");
-        let h = hash_for(pw);
+        let h = hash_for(u);
         lines.push(format!(
             "{name}:{h}:{uid}:1000:OpenROS User:{home_dir}:/bin/openrosd-ssh-shell"
         ));
