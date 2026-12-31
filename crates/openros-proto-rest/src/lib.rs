@@ -67,16 +67,21 @@ impl HttpResponse {
     }
 
     pub fn redirect(location: &str) -> Self {
+        let clean_loc: String = location
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+            .collect();
+        let safe_href = html_esc_attr(&clean_loc);
         Self {
             status: 302,
             reason: "Found",
             content_type: "text/html; charset=utf-8",
             body: format!(
-                "<html><body>Redirecting to <a href=\"{location}\">Hotspot Login</a>...</body></html>"
+                "<html><body>Redirecting to <a href=\"{safe_href}\">Hotspot Login</a>...</body></html>"
             )
             .into_bytes(),
             extra_headers: vec![
-                ("Location".into(), location.to_string()),
+                ("Location".into(), clean_loc),
                 ("Cache-Control".into(), "no-store".into()),
             ],
         }
@@ -108,20 +113,48 @@ impl HttpResponse {
 
     pub fn to_wire_bytes(&self) -> Vec<u8> {
         let mut head = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: SAMEORIGIN\r\nReferrer-Policy: same-origin\r\nConnection: close\r\n",
             self.status,
             self.reason,
             self.content_type,
             self.body.len()
         );
         for (k, v) in &self.extra_headers {
-            head.push_str(&format!("{k}: {v}\r\n"));
+            let ck: String = k
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            let cv: String = v
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+                .collect();
+            head.push_str(&format!("{ck}: {cv}\r\n"));
         }
         head.push_str("\r\n");
         let mut out = head.into_bytes();
         out.extend_from_slice(&self.body);
         out
     }
+}
+
+fn html_esc_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn percent_encode_query_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Parse a raw HTTP/1.1 request buffer.
@@ -680,8 +713,14 @@ fn handle_captive_portal_http<B: SystemBackend>(
                     | "/canonical.html"
             ) {
                 "/hotspot/login".to_string()
-            } else if let Some(host) = req.headers.get("host") {
-                format!("/hotspot/login?dst=http://{host}{p}")
+            } else if let Some(host) = req.headers.get("host").filter(|h| {
+                !h.is_empty()
+                    && h.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']')
+                    })
+            }) {
+                let dst_url = format!("http://{host}{p}");
+                format!("/hotspot/login?dst={}", percent_encode_query_val(&dst_url))
             } else {
                 "/hotspot/login".to_string()
             };
@@ -796,7 +835,8 @@ fn authorize_rest_request<B: SystemBackend>(
                         &json!({"error": 403, "message": "not enough permissions"}),
                     ));
                 }
-                // [V-03] Mutating /user or /user/group requires `policy` (not just `write`)
+                // [V-03] Mutating /user, /user/group, raw daemon configs, or container runtime
+                // requires `policy` (not just `write`).
                 let rest_sub = req
                     .path
                     .split('?')
@@ -807,7 +847,10 @@ fn authorize_rest_request<B: SystemBackend>(
                     && (rest_sub == "user"
                         || rest_sub.starts_with("user/")
                         || rest_sub == "generic/user"
-                        || rest_sub.starts_with("generic/user/"))
+                        || rest_sub.starts_with("generic/user/")
+                        || rest_sub == "routing/bird/custom-config"
+                        || rest_sub == "tool/proxy-lb/raw-config"
+                        || rest_sub == "container/action")
                     && !guard.has_policy(&canonical, Policy::Policy)
                 {
                     return Err(HttpResponse::json(
@@ -825,32 +868,53 @@ fn authorize_rest_request<B: SystemBackend>(
         }
     };
 
-    // Seamless WinBox EC-SRP5 unlock: if this user's stored password came from a one-way
-    // Cloud-Init crypt hash (`$6$...`), upgrade it (and any sibling account such as `admin`
-    // that shares the identical Cloud-Init hash) to the just-verified plaintext password
-    // so WinBox 4 EC-SRP5 login works immediately with the exact same Cloud-Init password.
+    // Seamless WinBox EC-SRP5 + SSH unlock WITHOUT downgrading `$6$` / PBKDF2 hashes to
+    // plaintext: if a user's stored password is a one-way hash and `winbox-verifier` or
+    // `ssh-crypt-hash` is missing, compute and persist only those irreversible hashes from
+    // the password just presented. The stored `password` hash is NEVER overwritten.
     if !pass.is_empty() {
         let mut eng = engine.lock().expect("engine mutex poisoned");
         let rows = eng.backend().list_generic("user");
         let matched_hash = rows
             .iter()
             .find(|r| r.get("name").map(String::as_str) == Some(actor.as_str()))
+            .filter(|r| {
+                !r.contains_key("winbox-verifier")
+                    || !r
+                        .get("ssh-crypt-hash")
+                        .is_some_and(|h| openros_auth::is_crypt_hash(h))
+            })
             .and_then(|r| r.get("password"))
-            .filter(|pw| openros_auth::is_crypt_hash(pw))
+            .filter(|pw| openros_auth::is_stored_password_hash(pw))
             .cloned();
-        if let Some(crypt_hash) = matched_hash {
+        if let Some(stored_hash) = matched_hash {
             let mut unlocked_users = Vec::new();
             for r in rows {
                 let is_actor = r.get("name").map(String::as_str) == Some(actor.as_str());
-                let same_hash = r.get("password").map(String::as_str) == Some(crypt_hash.as_str());
+                let same_hash = r.get("password").map(String::as_str) == Some(stored_hash.as_str());
+                let missing_verifier = !r.contains_key("winbox-verifier");
+                let missing_ssh_crypt = !r
+                    .get("ssh-crypt-hash")
+                    .is_some_and(|h| openros_auth::is_crypt_hash(h));
                 if (is_actor || same_hash)
+                    && (missing_verifier || missing_ssh_crypt)
                     && let Some(uid) = r.get(".id")
+                    && let Some(uname) = r.get("name")
                 {
                     let mut patch = BTreeMap::new();
-                    patch.insert("password".into(), pass.clone());
-                    if eng.set_generic_entry("user", uid, patch).is_ok()
-                        && let Some(uname) = r.get("name")
-                    {
+                    if missing_verifier {
+                        patch.insert(
+                            "winbox-verifier".into(),
+                            openros_auth::winbox_srp::encode_winbox_verifier(uname, &pass),
+                        );
+                    }
+                    if missing_ssh_crypt {
+                        patch.insert(
+                            "ssh-crypt-hash".into(),
+                            openros_auth::hash_linux_sha512_crypt(&pass),
+                        );
+                    }
+                    if eng.set_generic_entry("user", uid, patch).is_ok() {
                         unlocked_users.push(uname.clone());
                     }
                 }
@@ -859,14 +923,13 @@ fn authorize_rest_request<B: SystemBackend>(
                 eng.record_log(
                     "system,info",
                     format!(
-                        "WinBox EC-SRP5 unlocked for {} (upgraded Cloud-Init crypt hash via WebFig/REST login)",
+                        "WinBox EC-SRP5 verifier stored for {} (kept password hash intact)",
                         unlocked_users.join(", ")
                     ),
                 );
             }
         }
     }
-
     Ok(actor)
 }
 
@@ -1176,7 +1239,7 @@ pub fn handle_http_request<B: SystemBackend>(
 
     // Generic table CRUD for WebFig extra-package panels: /rest/generic/<table_path>[/<id>]
     if let Some(rest_table) = menu_path.strip_prefix("generic/") {
-        return handle_generic_rest(&req.method, rest_table, &req.body, engine);
+        return handle_generic_rest(&req.method, rest_table, &req.body, engine, &actor);
     }
 
     // Firewall Connection Tracking live sysctl status & tuning endpoint for WebFig
@@ -1718,8 +1781,8 @@ pub fn handle_http_request<B: SystemBackend>(
         let csv = openros_firewall::cgnat::export_csv(&profiles, &pools);
         return HttpResponse {
             status: 200,
-            reason: "OK".into(),
-            content_type: "text/csv; charset=utf-8".into(),
+            reason: "OK",
+            content_type: "text/csv; charset=utf-8",
             body: csv.into_bytes(),
             extra_headers: vec![(
                 "Content-Disposition".into(),
@@ -2422,11 +2485,46 @@ fn sync_routing_if_generic<B: SystemBackend>(engine: &Engine<B>, table: &str) {
     }
 }
 
+fn validate_generic_rest_fields(
+    table: &str,
+    fields: &BTreeMap<String, String>,
+    require_name: bool,
+) -> Result<(), String> {
+    let named_um_table = matches!(
+        table,
+        "user-manager/user"
+            | "user-manager/profile"
+            | "user-manager/limitation"
+            | "user-manager/router"
+            | "user-manager/group"
+    );
+    if named_um_table {
+        if let Some(raw_name) = fields.get("name") {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                return Err(format!("field 'name' is required for '{table}'"));
+            }
+            if trimmed
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '<' | '>' | '"' | '\''))
+            {
+                return Err(format!(
+                    "field 'name' in '{table}' contains invalid HTML/control characters"
+                ));
+            }
+        } else if require_name {
+            return Err(format!("field 'name' is required for '{table}'"));
+        }
+    }
+    Ok(())
+}
+
 fn handle_generic_rest<B: SystemBackend>(
     method: &str,
     rest_table: &str,
     body: &[u8],
     engine: &Arc<Mutex<Engine<B>>>,
+    actor: &str,
 ) -> HttpResponse {
     match method {
         "GET" => {
@@ -2437,10 +2535,29 @@ fn handle_generic_rest<B: SystemBackend>(
                     guard.files_dir() == std::path::Path::new("/rw/files"),
                 )
             };
+            // Never echo credential-shaped fields back over REST on ANY table -- this project's
+            // security model treats passwords, pre-shared keys, private keys, API tokens, etc.
+            // as write-only everywhere (matching real RouterOS, which hides `/ppp secret`,
+            // WireGuard `private-key`, and similar on read too). Checked by field name alone
+            // (`openros_engine::is_secret_param_key`, the same denylist `/log` entries are
+            // already redacted against), not per-table, so a new table with a secret-shaped
+            // field is covered automatically instead of needing its own special case.
+            for r in &mut rows {
+                let secret_keys: Vec<String> = r
+                    .keys()
+                    .filter(|k| openros_engine::is_secret_param_key(k))
+                    .cloned()
+                    .collect();
+                for k in secret_keys {
+                    r.remove(&k);
+                }
+            }
             if rest_table == "user" {
-                // [A-02] Never expose stored user passwords/hashes via /rest/generic/user
+                // [A-02] `winbox-verifier` is irreversible but still an auth credential, and
+                // isn't secret-key-shaped by name -- keep hiding it explicitly.
                 for r in &mut rows {
-                    r.remove("password");
+                    r.remove("winbox-verifier");
+                    r.remove("ssh-crypt-hash");
                 }
             }
             if rest_table == "ip/dhcp-relay" {
@@ -2471,13 +2588,23 @@ fn handle_generic_rest<B: SystemBackend>(
             HttpResponse::json(200, "OK", &json!(rows))
         }
         "PUT" => {
-            let Ok(fields) = parse_json_map(body) else {
+            let Ok(mut fields) = parse_json_map(body) else {
                 return HttpResponse::json(
                     400,
                     "Bad Request",
                     &json!({"error": 400, "message": "expected JSON object body"}),
                 );
             };
+            if let Err(msg) = validate_generic_rest_fields(rest_table, &fields, true) {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": 400, "message": msg}),
+                );
+            }
+            if rest_table == "system/scheduler" {
+                fields.insert("owner".into(), actor.to_string());
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.add_generic_entry(rest_table, fields) {
                 Ok(id) => {
@@ -2491,13 +2618,23 @@ fn handle_generic_rest<B: SystemBackend>(
         }
         "POST" => {
             // Singleton update on generic table
-            let Ok(fields) = parse_json_map(body) else {
+            let Ok(mut fields) = parse_json_map(body) else {
                 return HttpResponse::json(
                     400,
                     "Bad Request",
                     &json!({"error": 400, "message": "expected JSON object body"}),
                 );
             };
+            if let Err(msg) = validate_generic_rest_fields(rest_table, &fields, true) {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": 400, "message": msg}),
+                );
+            }
+            if rest_table == "system/scheduler" {
+                fields.insert("owner".into(), actor.to_string());
+            }
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let mut merged = guard
                 .backend()
@@ -2527,13 +2664,23 @@ fn handle_generic_rest<B: SystemBackend>(
                     &json!({"error": 400, "message": "PATCH requires item id"}),
                 );
             };
-            let Ok(fields) = parse_json_map(body) else {
+            let Ok(mut fields) = parse_json_map(body) else {
                 return HttpResponse::json(
                     400,
                     "Bad Request",
                     &json!({"error": 400, "message": "expected JSON object body"}),
                 );
             };
+            if let Err(msg) = validate_generic_rest_fields(table, &fields, false) {
+                return HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": 400, "message": msg}),
+                );
+            }
+            if table == "system/scheduler" {
+                fields.insert("owner".into(), actor.to_string());
+            }
             let id = percent_decode(raw_id);
             let mut guard = engine.lock().expect("engine mutex poisoned");
             match guard.set_generic_entry(table, &id, fields) {
@@ -3242,7 +3389,7 @@ fn run_live_cve_kev_scan() -> JsonValue {
                             .flatten()
                     })
                     .filter_map(|ev| ev.get("fixed").and_then(|f| f.as_str()))
-                    .last()
+                    .next_back()
             })
             .unwrap_or("")
             .to_string();
@@ -3728,7 +3875,7 @@ mod tests {
         // Verify nftables includes authorized IP 10.5.50.42 in @hs_authorized
         let snap = engine.lock().unwrap().backend().snapshot();
         let nft = openros_firewall::render_nftables(&snap).unwrap();
-        assert!(nft.contains("table ip openros_hotspot") && nft.contains("10.5.50.42"));
+        assert!(nft.contains("table inet openros_hotspot") && nft.contains("10.5.50.42"));
 
         // Verify GET /rest/ip/hotspot/hosts shows authorized host
         let req_hosts = HttpRequest {
@@ -3894,5 +4041,235 @@ mod tests {
                 .any(|(k, _)| k.eq_ignore_ascii_case("www-authenticate")),
             "WebFig XHR 401 must NOT send WWW-Authenticate (causes duplicate browser Basic Auth popup)"
         );
+    }
+
+    #[test]
+    fn xss_hardening_userman_redirect_and_headers() {
+        let mut eng = Engine::new(MockBackend::new());
+        let _ = eng.backend_mut().set_identity("Rtr<'\"&>".into());
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+
+        // 1. /userman escapes identity and avoids raw innerHTML/onclick interpolation
+        let portal_req = HttpRequest {
+            method: "GET".into(),
+            path: "/userman".into(),
+            headers: BTreeMap::new(),
+            body: Vec::new(),
+        };
+        let portal_resp = handle_http_request(&portal_req, &engine, &auth);
+        assert_eq!(portal_resp.status, 200);
+        let html = String::from_utf8_lossy(&portal_resp.body);
+        assert!(html.contains("Rtr&lt;&#39;&quot;&amp;&gt;"));
+        assert!(html.contains("function esc(s)"));
+        assert!(html.contains("delUm(this.dataset.table,this.dataset.id)"));
+        assert!(html.contains("/rest/user-manager/reload"));
+        assert!(!html.contains("${r.name||''}"));
+
+        // 2. Security headers & CRLF/HTML-safe redirect response
+        let redir = HttpResponse::redirect("/hotspot/login?a=\"<b>\r\nInjected: 1");
+        let wire_bytes = redir.to_wire_bytes();
+        let wire = String::from_utf8_lossy(&wire_bytes);
+        assert!(wire.contains("X-Content-Type-Options: nosniff\r\n"));
+        assert!(wire.contains("X-Frame-Options: SAMEORIGIN\r\n"));
+        assert!(!wire.contains("\r\nInjected: 1"));
+        assert!(wire.contains("&quot;&lt;b&gt;"));
+
+        // 3. User Manager PUT rejects empty or markup-laden `name`
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("admin", "pw123"));
+        hdrs.insert("x-openros-request".into(), "1".into());
+        for bad_body in [
+            r#"{"name":"","password":"x"}"#,
+            r#"{"name":"<b>u</b>","password":"x"}"#,
+        ] {
+            let bad_req = HttpRequest {
+                method: "PUT".into(),
+                path: "/rest/generic/user-manager/user".into(),
+                headers: hdrs.clone(),
+                body: bad_body.as_bytes().to_vec(),
+            };
+            assert_eq!(handle_http_request(&bad_req, &engine, &auth).status, 400);
+        }
+    }
+
+    #[test]
+    fn rest_login_keeps_crypt_hash_and_stores_only_winbox_verifier() {
+        let hash = "$6$rounds=4096$testsalt$7T7zDYN/7i9k9DrQ5ozs5WYJ4KP0TH/jHwOYU4Yl5idWOMGsBCuHn/IYroZ0YrbiEpzDQ54Z8oPe/sdM0Hs7x0";
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::default()));
+        {
+            let mut g = engine.lock().unwrap();
+            let mut row = BTreeMap::new();
+            row.insert("name".into(), "bob".into());
+            row.insert("group".into(), "full".into());
+            row.insert("password".into(), hash.into());
+            row.insert("disabled".into(), "no".into());
+            g.add_generic_entry("user", row).unwrap();
+            let groups = g.backend().list_generic("user/group");
+            let users = g.backend().list_generic("user");
+            auth.lock().unwrap().sync_from_tables(&groups, &users);
+        }
+
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert(
+            "authorization".into(),
+            "Basic Ym9iOmhlbGxv".into(), // base64("bob:hello")
+        );
+        let req = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/system/identity".into(),
+            headers: hdrs,
+            body: Vec::new(),
+        };
+        let resp = handle_http_request(&req, &engine, &auth);
+        assert_eq!(resp.status, 200);
+
+        let users = engine.lock().unwrap().backend().list_generic("user");
+        let bob = users
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("bob"))
+            .unwrap();
+        assert_eq!(
+            bob.get("password").map(String::as_str),
+            Some(hash),
+            "REST login must NOT downgrade $6$ crypt hash to plaintext"
+        );
+        assert!(
+            bob.get("winbox-verifier")
+                .and_then(|v| openros_auth::winbox_srp::decode_winbox_verifier(v))
+                .is_some(),
+            "REST login should store irreversible winbox-verifier"
+        );
+    }
+
+    #[test]
+    fn generic_rest_get_never_echoes_secret_shaped_fields_on_any_table() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("admin", "pw123"));
+        hdrs.insert("x-openros-request".into(), "1".into());
+
+        // A WireGuard interface's `private-key` must never come back over GET, exactly the
+        // scenario reported: create one through the real CLI path (which generates a real
+        // keypair, same as `/interface wireguard add` would), then read it back over REST.
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/interface wireguard add name=wg1", "admin")
+                .unwrap();
+        }
+        let real_priv_key = {
+            let g = engine.lock().unwrap();
+            g.backend()
+                .list_generic("interface/wireguard")
+                .into_iter()
+                .find(|r| r.get("name").map(String::as_str) == Some("wg1"))
+                .and_then(|r| r.get("private-key").cloned())
+                .expect("private-key must have been generated")
+        };
+        assert!(!real_priv_key.is_empty());
+
+        let get = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/generic/interface/wireguard".into(),
+            headers: hdrs.clone(),
+            body: Vec::new(),
+        };
+        let resp = handle_http_request(&get, &engine, &auth);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body);
+        assert!(
+            !body.contains(&real_priv_key),
+            "private-key leaked over REST GET: {body}"
+        );
+        assert!(
+            body.contains("wg1"),
+            "non-secret fields must still round-trip: {body}"
+        );
+
+        // Same protection on a table that was never special-cased before this fix.
+        let put2 = HttpRequest {
+            method: "PUT".into(),
+            path: "/rest/generic/user-manager/router".into(),
+            headers: hdrs.clone(),
+            body: br#"{"name":"nas1","address":"192.168.88.1","shared-secret":"radsec123"}"#
+                .to_vec(),
+        };
+        assert_eq!(handle_http_request(&put2, &engine, &auth).status, 201);
+        let get2 = HttpRequest {
+            method: "GET".into(),
+            path: "/rest/generic/user-manager/router".into(),
+            headers: hdrs,
+            body: Vec::new(),
+        };
+        let resp2 = handle_http_request(&get2, &engine, &auth);
+        let body2 = String::from_utf8_lossy(&resp2.body);
+        assert!(
+            !body2.contains("radsec123"),
+            "shared-secret leaked over REST GET on a table with no prior special case: {body2}"
+        );
+    }
+
+    #[test]
+    fn rest_generic_scheduler_always_stamps_real_actor_as_owner() {
+        let mut eng = Engine::new(MockBackend::new());
+        eng.execute("/user add name=noc group=write password=nocpw", "admin")
+            .unwrap();
+        let mut auth_store = AuthStore::with_admin_password("adminpw");
+        auth_store.sync_from_tables(
+            &eng.backend().list_generic("user/group"),
+            &eng.backend().list_generic("user"),
+        );
+
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(auth_store));
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("noc", "nocpw"));
+        hdrs.insert("x-openros-request".into(), "1".into());
+
+        // Attempt to spoof owner=admin via PUT /rest/generic/system/scheduler
+        let put = HttpRequest {
+            method: "PUT".into(),
+            path: "/rest/generic/system/scheduler".into(),
+            headers: hdrs.clone(),
+            body: br#"{"name":"spoof","owner":"admin","on-event":"/user add name=bad group=full password=x"}"#.to_vec(),
+        };
+        let resp = handle_http_request(&put, &engine, &auth);
+        assert_eq!(resp.status, 201);
+        let id = serde_json::from_slice::<JsonValue>(&resp.body)
+            .unwrap()
+            .get("ret")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+
+        let owner_after_put = engine
+            .lock()
+            .unwrap()
+            .backend()
+            .list_generic("system/scheduler")
+            .into_iter()
+            .find(|r| r.get(".id").map(String::as_str) == Some(id.as_str()))
+            .and_then(|r| r.get("owner").cloned());
+        assert_eq!(owner_after_put.as_deref(), Some("noc"));
+
+        // Attempt to spoof owner=admin via PATCH /rest/generic/system/scheduler/<id>
+        let patch = HttpRequest {
+            method: "PATCH".into(),
+            path: format!("/rest/generic/system/scheduler/{id}"),
+            headers: hdrs,
+            body: br#"{"owner":"admin"}"#.to_vec(),
+        };
+        assert_eq!(handle_http_request(&patch, &engine, &auth).status, 200);
+        let owner_after_patch = engine
+            .lock()
+            .unwrap()
+            .backend()
+            .list_generic("system/scheduler")
+            .into_iter()
+            .find(|r| r.get(".id").map(String::as_str) == Some(id.as_str()))
+            .and_then(|r| r.get("owner").cloned());
+        assert_eq!(owner_after_patch.as_deref(), Some("noc"));
     }
 }

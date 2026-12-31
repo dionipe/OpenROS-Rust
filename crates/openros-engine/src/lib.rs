@@ -218,8 +218,12 @@ impl<B: SystemBackend> Engine<B> {
     pub fn add_generic_entry(
         &mut self,
         table: &str,
-        fields: BTreeMap<String, String>,
+        mut fields: BTreeMap<String, String>,
     ) -> Result<String, String> {
+        if table == "user" {
+            let uname = fields.get("name").cloned().unwrap_or_default();
+            protect_user_credentials(&uname, &mut fields);
+        }
         let id = self.backend.add_generic(table, fields)?;
         self.bump_revision();
         self.persist_if_enabled()?;
@@ -230,12 +234,55 @@ impl<B: SystemBackend> Engine<B> {
         &mut self,
         table: &str,
         id: &str,
-        fields: BTreeMap<String, String>,
+        mut fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
+        if table == "user" && fields.contains_key("password") {
+            let uname = fields.get("name").cloned().unwrap_or_else(|| {
+                self.backend
+                    .list_generic("user")
+                    .into_iter()
+                    .find(|r| r.get(".id").map(String::as_str) == Some(id))
+                    .and_then(|r| r.get("name").cloned())
+                    .unwrap_or_default()
+            });
+            protect_user_credentials(&uname, &mut fields);
+        }
         self.backend.set_generic(table, id, fields)?;
         self.bump_revision();
         self.persist_if_enabled()?;
         Ok(())
+    }
+
+    /// Migrate any legacy plaintext passwords in the `user` table to salted PBKDF2 hashes
+    /// plus irreversible WinBox EC-SRP5 verifiers (`winbox-verifier`) and SSH `crypt(3)`
+    /// hashes (`ssh-crypt-hash`). Returns the number
+    /// of user rows migrated.
+    pub fn migrate_plaintext_user_passwords(&mut self) -> usize {
+        let rows = self.backend.list_generic("user");
+        let mut migrated = 0usize;
+        for r in rows {
+            let Some(id) = r.get(".id") else {
+                continue;
+            };
+            let Some(pw) = r.get("password") else {
+                continue;
+            };
+            if pw.is_empty() || openros_auth::is_stored_password_hash(pw) {
+                continue;
+            }
+            let uname = r.get("name").map(String::as_str).unwrap_or("");
+            let mut patch = BTreeMap::new();
+            patch.insert("password".into(), pw.clone());
+            protect_user_credentials(uname, &mut patch);
+            if self.backend.set_generic("user", id, patch).is_ok() {
+                migrated += 1;
+            }
+        }
+        if migrated > 0 {
+            self.bump_revision();
+            let _ = self.persist_if_enabled();
+        }
+        migrated
     }
 
     pub fn remove_generic_entry(&mut self, table: &str, id: &str) -> Result<(), String> {
@@ -379,8 +426,6 @@ impl<B: SystemBackend> Engine<B> {
                     "ospf,info"
                 } else if msg.contains("charon") || msg.contains("ipsec") {
                     "ipsec,info"
-                } else if msg.contains("kernel") {
-                    "system,info"
                 } else {
                     "system,info"
                 };
@@ -589,9 +634,18 @@ impl<B: SystemBackend> Engine<B> {
 
     /// Check whether `actor` holds `policy` according to `/user` and `/user/group`.
     pub fn actor_has_policy(&self, actor: &str, policy: openros_auth::Policy) -> bool {
+        // [security] `"scheduler"` used to be in this unconditional-bypass list: the daemon's
+        // `/system scheduler` runner passed it as a fixed, always-trusted actor for every job,
+        // regardless of who actually created or last edited that job. An actor with nothing
+        // more than `Policy::Write` -- not an admin -- could schedule `/user add ... group=full`
+        // and get a brand new full-admin account once the job fired. The daemon now passes the
+        // job's own `owner` field (the real actor who created or last edited it) instead, so
+        // this bypass is gone; it is not listed as `unreachable` since nothing stops some other
+        // caller from passing the literal string `"scheduler"` by mistake in the future, and
+        // this comment is what should stop that from quietly reopening the hole.
         if matches!(
             actor,
-            "" | "root" | "system" | "cloud-init" | "scheduler" | "startup" | "boot" | "cli"
+            "" | "root" | "system" | "cloud-init" | "startup" | "boot" | "cli"
         ) {
             return true;
         }
@@ -917,6 +971,52 @@ impl<B: SystemBackend> Engine<B> {
 
                 // [L-06] & [K-04] Reject unimplemented VPN client / MACsec interface creation
                 // loudly instead of accepting silent no-op entries.
+                // [G-22] Refuse per-interface Traffic Flow filters (conntrack lacks per-flow ifindex)
+                if matches!(v.as_str(), "add" | "set") && menu_path == "ip/traffic-flow" {
+                    let (_, kv_tf) = parse_args(&args);
+                    if let Some(ifaces) = kv_tf.get("interfaces") {
+                        let norm = ifaces.trim().to_ascii_lowercase();
+                        if !norm.is_empty() && norm != "all" {
+                            return Err(
+                                "refused: per-interface Traffic Flow filtering is not supported (nf_conntrack lacks ifindex); use interfaces=all".into(),
+                            );
+                        }
+                    }
+                }
+
+                // [I-06] Refuse veth container netns IP/gateway settings (containers use host network)
+                if matches!(v.as_str(), "add" | "set") && menu_path == "interface/veth" {
+                    let (_, kv_veth) = parse_args(&args);
+                    if kv_veth.get("address").is_some_and(|s| !s.trim().is_empty())
+                        || kv_veth.get("gateway").is_some_and(|s| !s.trim().is_empty())
+                    {
+                        return Err(
+                            "refused: per-container veth network namespace (address/gateway) is not yet implemented; containers share host networking".into(),
+                        );
+                    }
+                }
+
+                // [N-07] Refuse unsupported IKEv1 exchange-mode and custom IKE port on IPsec peers
+                if matches!(v.as_str(), "add" | "set") && menu_path == "ip/ipsec/peer" {
+                    let (_, kv_peer) = parse_args(&args);
+                    if let Some(em) = kv_peer.get("exchange-mode") {
+                        let norm = em.trim().to_ascii_lowercase();
+                        if !norm.is_empty() && norm != "ike2" {
+                            return Err(format!(
+                                "refused: IPsec exchange-mode '{em}' is not supported; only IKEv2 (exchange-mode=ike2) is supported"
+                            ));
+                        }
+                    }
+                    if let Some(port) = kv_peer.get("port")
+                        && !port.trim().is_empty()
+                        && port.trim() != "500"
+                    {
+                        return Err(format!(
+                            "refused: custom IPsec peer port '{port}' is not supported; strongSwan uses UDP 500/4500"
+                        ));
+                    }
+                }
+
                 // [S-03] Require a BGP instance or explicit local.as before adding a BGP connection
                 if v == "add" && menu_path == "routing/bgp/connection" {
                     let (_, kv_bgp) = parse_args(&args);
@@ -1082,6 +1182,12 @@ impl<B: SystemBackend> Engine<B> {
                                 {
                                     continue;
                                 }
+                                // [H-14] Reject unknown keys on core ip/address and ip/route menus (prevents silent typos)
+                                if matches!(menu_path.as_str(), "ip/address" | "ip/route") {
+                                    return Err(format!(
+                                        "unknown property '{k}' on '/{menu_path}'"
+                                    ));
+                                }
                                 if schema.is_refused(&menu_path, k) {
                                     return Err(format!(
                                         "refused: property '{k}' on '/{menu_path}' is recognized in RouterOS 7.24.8 but not supported by this backend"
@@ -1121,6 +1227,51 @@ impl<B: SystemBackend> Engine<B> {
                         self.dispatch(menu, &v, &expanded_args, actor)?
                     }
                     ResolvedMenu::Schema(ref path) => self.dispatch_schema_menu(path, &v, &args)?,
+                };
+
+                // [H-16] Apply `print where <k=v | k!=v | k~pat>` filter uniformly on CLI print output
+                let out = if v == "print"
+                    && let Some(w_idx) = args.iter().position(|t| t == "where")
+                {
+                    let conds: Vec<&String> =
+                        args[w_idx + 1..].iter().filter(|t| !t.is_empty()).collect();
+                    let filtered_rows: Vec<BTreeMap<String, String>> = out
+                        .rows
+                        .into_iter()
+                        .filter(|r| {
+                            conds.iter().all(|expr| {
+                                if let Some((k, val)) = expr.split_once("!=") {
+                                    r.get(k).map(String::as_str).unwrap_or("")
+                                        != val.trim_matches('"')
+                                } else if let Some((k, val)) = expr.split_once('~') {
+                                    r.get(k)
+                                        .map(String::as_str)
+                                        .unwrap_or("")
+                                        .contains(val.trim_matches('"'))
+                                } else if let Some((k, val)) = expr.split_once('=') {
+                                    r.get(k).map(String::as_str).unwrap_or("")
+                                        == val.trim_matches('"')
+                                } else {
+                                    true
+                                }
+                            })
+                        })
+                        .collect();
+                    let mut text = String::new();
+                    for (i, r) in filtered_rows.iter().enumerate() {
+                        let pairs: Vec<String> = r
+                            .iter()
+                            .filter(|(k, _)| k.as_str() != ".id")
+                            .map(|(k, val)| format!("{k}={val}"))
+                            .collect();
+                        text.push_str(&format!(" {i}  {}\n", pairs.join(" ")));
+                    }
+                    CommandOutput {
+                        text,
+                        rows: filtered_rows,
+                    }
+                } else {
+                    out
                 };
 
                 if is_mutation {
@@ -1363,6 +1514,12 @@ impl<B: SystemBackend> Engine<B> {
         args: &[String],
     ) -> Result<CommandOutput, String> {
         let (positional, kv) = parse_args(args);
+        // [I-07] Unify CLI `/container` with WinBox/WebFig `container/list` table
+        let path = if path == "container" {
+            "container/list"
+        } else {
+            path
+        };
         // [E-17] Serve live BGP sessions (BIRD 3) and OSPF neighbors (FRR) on CLI/REST schema menus
         if path == "routing/bgp/session" && verb == "print" {
             let live = self.backend.backend_name() != "mock";
@@ -2084,10 +2241,10 @@ impl<B: SystemBackend> Engine<B> {
                     if start > end || end >= rows.len() {
                         return Err(format!("item range '{part}' out of range"));
                     }
-                    for i in start..=end {
-                        let id = rows[i]
+                    for (i, row) in rows.iter().enumerate().take(end + 1).skip(start) {
+                        let id = row
                             .get(".id")
-                            .or_else(|| rows[i].get("name"))
+                            .or_else(|| row.get("name"))
                             .cloned()
                             .unwrap_or_else(|| i.to_string());
                         if !resolved.contains(&id) {
@@ -2365,6 +2522,36 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 Ok(CommandOutput::empty())
             }
+            ("system/license", "print") => {
+                let software_id = system_software_id();
+                let license = "MIT License";
+                let product = "OpenROS-Rust";
+                let version = env!("CARGO_PKG_VERSION");
+                let copyright = "Copyright (c) 2026 OpenROS-Rust contributors";
+                let upstream_ref = "PawanOsman/OpenROS (MIT License)";
+                let license_file = "/usr/share/doc/openros/LICENSE";
+                let notices_file = "/usr/share/doc/openros/THIRD_PARTY_NOTICES.md";
+                let notice = "Independent open-source software; not affiliated with MikroTik.";
+                let mut row = BTreeMap::new();
+                row.insert("software-id".into(), software_id.clone());
+                row.insert("license".into(), license.into());
+                row.insert("product".into(), product.into());
+                row.insert("version".into(), version.into());
+                row.insert("copyright".into(), copyright.into());
+                row.insert("upstream-reference".into(), upstream_ref.into());
+                row.insert("license-file".into(), license_file.into());
+                row.insert("third-party-notices".into(), notices_file.into());
+                row.insert("notice".into(), notice.into());
+                Ok(CommandOutput {
+                    text: format!(
+                        "          software-id: {software_id}\n              license: {license}\n              product: {product}\n              version: {version}\n            copyright: {copyright}\n   upstream-reference: {upstream_ref}\n         license-file: {license_file}\n  third-party-notices: {notices_file}\n               notice: {notice}\n"
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("system/license", "export") => Ok(CommandOutput::message(
+                "# OpenROS-Rust is open-source software under the MIT License (no license key required).\n# See /usr/share/doc/openros/LICENSE and /usr/share/doc/openros/THIRD_PARTY_NOTICES.md.\n",
+            )),
             ("system/note", "print") => {
                 let saved = self
                     .backend
@@ -3001,7 +3188,17 @@ impl<B: SystemBackend> Engine<B> {
                     "curl"
                 };
                 let mut cmd = std::process::Command::new(curl);
-                cmd.args(["-fsSL", "-o", &dst.to_string_lossy(), url]);
+                // [J-10] Bound remote fetch time so stalled servers never lock the router indefinitely
+                cmd.args([
+                    "-fsSL",
+                    "--connect-timeout",
+                    "5",
+                    "--max-time",
+                    "30",
+                    "-o",
+                    &dst.to_string_lossy(),
+                    url,
+                ]);
                 if kv.get("check-certificate").map(String::as_str) == Some("no") {
                     cmd.arg("-k");
                 }
@@ -3936,7 +4133,21 @@ impl<B: SystemBackend> Engine<B> {
                 fresh.interfaces = self.backend.list_interfaces();
                 self.backend.restore(fresh)?;
                 if self.backend.backend_name() != "mock" {
-                    let _ = openros_firewall::apply_nftables(&self.backend.snapshot());
+                    match openros_firewall::apply_nftables_resilient(&self.backend.snapshot()) {
+                        Ok((_, warnings)) => {
+                            for w in warnings {
+                                eprintln!("warning: firewall: {w}");
+                                self.record_log("firewall,warning", w);
+                            }
+                        }
+                        Err(fw_err) => {
+                            eprintln!("error: firewall apply failed after reset: {fw_err}");
+                            self.record_log(
+                                "firewall,error",
+                                format!("failed to apply firewall ruleset after reset: {fw_err}"),
+                            );
+                        }
+                    }
                 }
                 self.bump_revision();
                 self.persist_if_enabled()?;
@@ -4007,8 +4218,27 @@ impl<B: SystemBackend> Engine<B> {
                 // [H-11] Clear undo/redo history after full backup load so /undo cannot wipe restored state
                 self.history.clear();
                 if self.backend.backend_name() != "mock" {
-                    let _ = openros_firewall::apply_nftables(&self.backend.snapshot());
+                    match openros_firewall::apply_nftables_resilient(&self.backend.snapshot()) {
+                        Ok((_, warnings)) => {
+                            for w in warnings {
+                                eprintln!("warning: firewall: {w}");
+                                self.record_log("firewall,warning", w);
+                            }
+                        }
+                        Err(fw_err) => {
+                            eprintln!("error: firewall apply failed after backup load: {fw_err}");
+                            self.record_log(
+                                "firewall,error",
+                                format!(
+                                    "failed to apply firewall ruleset after backup load: {fw_err}"
+                                ),
+                            );
+                        }
+                    }
                 }
+                self.bump_revision();
+                self.persist_if_enabled()?;
+                self.record_log("system,info", format!("loaded backup '{raw_name}'"));
                 self.bump_revision();
                 self.persist_if_enabled()?;
                 self.record_log("system,info", format!("loaded backup '{raw_name}'"));
@@ -4244,6 +4474,287 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 Ok(CommandOutput {
                     text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("interface/ethernet", "monitor") => {
+                let printed = self.dispatch(menu, "print", &[], actor)?;
+                let targets = self.resolve_targets(&positional, &kv, &printed.rows, true)?;
+                if targets.is_empty() {
+                    return Err("no such item".into());
+                }
+                // Unlike `enable`/`disable`/`set`, nothing downstream of this
+                // arm fails for a name that does not exist (reading runtime
+                // stats and SFP diagnostics both resolve to "nothing to
+                // show" for any name), so a typo'd interface would otherwise
+                // print a plausible-looking but entirely fabricated block.
+                // RouterOS itself errors on `monitor` for an unknown
+                // interface; do the same.
+                let known: std::collections::BTreeSet<&str> = printed
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.get("name").map(String::as_str))
+                    .collect();
+                for name in &targets {
+                    if !known.contains(name.as_str()) {
+                        return Err(format!("no such item '{name}'"));
+                    }
+                }
+                let mut blocks = Vec::new();
+                let mut rows = Vec::new();
+                for name in &targets {
+                    let (_, _, link_info) = read_iface_runtime_stats(name);
+                    let status = if link_info == "no-link" || link_info == "link-ok" {
+                        link_info.clone()
+                    } else {
+                        "link-ok".to_string()
+                    };
+                    let rate = link_info
+                        .split('-')
+                        .next()
+                        .filter(|s| s.ends_with("Mbps"))
+                        .unwrap_or("");
+                    let full_duplex = link_info.contains("-full");
+
+                    let mut row = BTreeMap::new();
+                    row.insert("name".into(), name.clone());
+                    row.insert("status".into(), status.clone());
+                    row.insert("rate".into(), rate.to_string());
+                    row.insert(
+                        "full-duplex".into(),
+                        if full_duplex { "yes" } else { "no" }.into(),
+                    );
+
+                    let mut lines = vec![
+                        format!("          name: {name}"),
+                        format!("        status: {status}"),
+                    ];
+                    if !rate.is_empty() {
+                        lines.push(format!("          rate: {rate}"));
+                    }
+                    lines.push(format!(
+                        "   full-duplex: {}",
+                        if full_duplex { "yes" } else { "no" }
+                    ));
+
+                    // SFP/SFP+/SFP28 DDM fields: only shown when a module is
+                    // actually present, matching RouterOS's own behaviour of
+                    // never printing `sfp-*` lines for a plain copper port.
+                    // Field names and formatting below are chosen to match
+                    // real RouterOS's own `/interface ethernet monitor`
+                    // output (manual.mikrotik.com/docs/cli-reference/
+                    // interface/ethernet/monitor/), not just an approximation
+                    // of it.
+                    let push = |row: &mut BTreeMap<String, String>,
+                                lines: &mut Vec<String>,
+                                key: &str,
+                                label: &str,
+                                value: String| {
+                        row.insert(key.into(), value.clone());
+                        lines.push(format!("{label}: {value}"));
+                    };
+                    match self.backend.read_sfp_diagnostics(name) {
+                        Ok(Some(d)) => {
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-module-present",
+                                "sfp-module-present",
+                                "yes".into(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-type",
+                                "         sfp-type",
+                                d.sfp_type.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-connector-type",
+                                "sfp-connector-type",
+                                d.connector_type.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-encoding",
+                                "     sfp-encoding",
+                                d.encoding.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-vendor-name",
+                                "    sfp-vendor-name",
+                                d.vendor_name.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-vendor-part-number",
+                                "sfp-vendor-part-number",
+                                d.vendor_part_number.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-vendor-revision",
+                                " sfp-vendor-revision",
+                                d.vendor_revision.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-vendor-serial",
+                                "  sfp-vendor-serial",
+                                d.vendor_serial.clone(),
+                            );
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "sfp-manufacturing-date",
+                                "sfp-manufacturing-date",
+                                d.manufacturing_date.clone(),
+                            );
+                            if let Some(wl) = d.wavelength_nm {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-wavelength",
+                                    "     sfp-wavelength",
+                                    format!("{wl:.0}nm"),
+                                );
+                            }
+                            if let Some(km) = d.link_length_sm_km {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-sm",
+                                    "  sfp-link-length-sm",
+                                    format!("{km:.1}km"),
+                                );
+                            }
+                            if let Some(m) = d.link_length_om1_m {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-om1",
+                                    " sfp-link-length-om1",
+                                    format!("{m:.0}m"),
+                                );
+                            }
+                            if let Some(m) = d.link_length_om2_m {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-om2",
+                                    " sfp-link-length-om2",
+                                    format!("{m:.0}m"),
+                                );
+                            }
+                            if let Some(m) = d.link_length_om3_m {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-om3",
+                                    " sfp-link-length-om3",
+                                    format!("{m:.0}m"),
+                                );
+                            }
+                            if let Some(m) = d.link_length_copper_active_om4_m {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "sfp-link-length-copper-active-om4",
+                                    "sfp-link-length-copper-active-om4",
+                                    format!("{m:.0}m"),
+                                );
+                            }
+                            if d.ddm_supported {
+                                if let Some(t) = d.temperature_c {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-temperature",
+                                        "    sfp-temperature",
+                                        format!("{t:.0}C"),
+                                    );
+                                }
+                                if let Some(v) = d.supply_voltage_v {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-supply-voltage",
+                                        "sfp-supply-voltage",
+                                        format!("{v:.2}V"),
+                                    );
+                                }
+                                if let Some(b) = d.tx_bias_ma {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-tx-bias-current",
+                                        "sfp-tx-bias-current",
+                                        format!("{b:.1}mA"),
+                                    );
+                                }
+                                if let Some(p) = d.tx_power_dbm {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-tx-power",
+                                        "       sfp-tx-power",
+                                        format!("{p:.1}dBm"),
+                                    );
+                                }
+                                if let Some(p) = d.rx_power_dbm {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-rx-power",
+                                        "       sfp-rx-power",
+                                        format!("{p:.1}dBm"),
+                                    );
+                                }
+                                if let Some(rl) = d.rx_loss {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-rx-loss",
+                                        "        sfp-rx-loss",
+                                        if rl { "yes" } else { "no" }.into(),
+                                    );
+                                }
+                                if let Some(tf) = d.tx_fault {
+                                    push(
+                                        &mut row,
+                                        &mut lines,
+                                        "sfp-tx-fault",
+                                        "       sfp-tx-fault",
+                                        if tf { "yes" } else { "no" }.into(),
+                                    );
+                                }
+                            }
+                            push(
+                                &mut row,
+                                &mut lines,
+                                "eeprom-checksum",
+                                "   eeprom-checksum",
+                                if d.eeprom_checksum_ok { "good" } else { "bad" }.into(),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            lines.push(format!("WARN: sfp diagnostics unavailable: {e}"));
+                        }
+                    }
+                    blocks.push(lines.join("\n"));
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", blocks.join("\n\n")),
                     rows,
                 })
             }
@@ -6661,6 +7172,8 @@ impl<B: SystemBackend> Engine<B> {
                     ));
                     let mut sanitized = r.clone();
                     sanitized.remove("password");
+                    sanitized.remove("winbox-verifier");
+                    sanitized.remove("ssh-crypt-hash");
                     rows.push(sanitized);
                 }
                 Ok(CommandOutput {
@@ -6691,12 +7204,13 @@ impl<B: SystemBackend> Engine<B> {
                     return Err(format!("user '{name}' already exists"));
                 }
                 let mut fields = BTreeMap::new();
-                fields.insert("name".into(), name);
+                fields.insert("name".into(), name.clone());
                 fields.insert("group".into(), group);
                 fields.insert(
                     "password".into(),
                     kv.get("password").cloned().unwrap_or_default(),
                 );
+                protect_user_credentials(&name, &mut fields);
                 fields.insert(
                     "disabled".into(),
                     if kv
@@ -6737,7 +7251,20 @@ impl<B: SystemBackend> Engine<B> {
                     updates.insert("disabled".into(), if b { "yes" } else { "no" }.into());
                 }
                 for t in targets {
-                    self.backend.set_generic("user", &t, updates.clone())?;
+                    let mut row_updates = updates.clone();
+                    if row_updates.contains_key("password") {
+                        let uname = row_updates.get("name").cloned().unwrap_or_else(|| {
+                            rows.iter()
+                                .find(|r| {
+                                    r.get(".id").map(String::as_str) == Some(t.as_str())
+                                        || r.get("name").map(String::as_str) == Some(t.as_str())
+                                })
+                                .and_then(|r| r.get("name").cloned())
+                                .unwrap_or_default()
+                        });
+                        protect_user_credentials(&uname, &mut row_updates);
+                    }
+                    self.backend.set_generic("user", &t, row_updates)?;
                 }
                 Ok(CommandOutput::empty())
             }
@@ -7335,8 +7862,30 @@ impl<B: SystemBackend> Engine<B> {
                 fields
                     .entry("disabled".into())
                     .or_insert_with(|| "no".into());
+                // [security] The daemon runs `on-event` as this `owner`, not as a blanket-trusted
+                // actor -- always the real actor creating the entry, never whatever a caller
+                // might pass in `owner=` themselves (that would let a low-privilege actor claim
+                // someone else's identity for a script that runs unattended, later, with that
+                // identity's real permissions).
+                fields.insert("owner".into(), actor.to_string());
                 let id = self.backend.add_generic("system/scheduler", fields)?;
                 Ok(ret_output(id))
+            }
+            ("system/scheduler", "set") => {
+                let rows = self.backend.list_generic("system/scheduler");
+                let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
+                let mut updates = kv.clone();
+                updates.remove("numbers");
+                // [security] Re-stamp `owner` to whoever is editing this entry, same reasoning
+                // as `add`: the daemon runs `on-event` as this entry's `owner`, so an entry must
+                // never keep running with an *earlier* owner's permissions once someone else
+                // has changed what it does. Ignore any `owner=` the caller passed themselves.
+                updates.insert("owner".into(), actor.to_string());
+                for t in targets {
+                    self.backend
+                        .set_generic("system/scheduler", &t, updates.clone())?;
+                }
+                Ok(CommandOutput::empty())
             }
             ("system/ntp/client", "print") => {
                 let cur = self
@@ -9152,7 +9701,11 @@ impl<B: SystemBackend> Engine<B> {
                         .filter(|(k, v)| {
                             !k.starts_with('.')
                                 && !v.is_empty()
-                                && !(tbl == "user" && k.as_str() == "password")
+                                && !(tbl == "user"
+                                    && matches!(
+                                        k.as_str(),
+                                        "password" | "winbox-verifier" | "ssh-crypt-hash"
+                                    ))
                         })
                         .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                         .collect();
@@ -9168,16 +9721,22 @@ impl<B: SystemBackend> Engine<B> {
         out
     }
 
+    /// Resolve a user-supplied file name to a path strictly inside
+    /// [`Self::files_dir`]. Only the final path component of `raw_name` is
+    /// used, so an absolute path (`/etc/passwd`) or a `../` traversal can
+    /// never escape the Files sandbox, matching real RouterOS (file names
+    /// are a flat namespace with no directories).
     fn resolve_file_path(&self, raw_name: &str) -> PathBuf {
-        let candidate = PathBuf::from(raw_name);
-        if candidate.is_absolute() && candidate.exists() {
-            return candidate;
-        }
-        let in_dir = self.files_dir.join(raw_name);
+        let base_name = PathBuf::from(raw_name)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "fetched.dat".to_string());
+        let in_dir = self.files_dir.join(&base_name);
         if in_dir.exists() {
             return in_dir;
         }
-        let with_ext = self.files_dir.join(format!("{raw_name}.backup"));
+        let with_ext = self.files_dir.join(format!("{base_name}.backup"));
         if with_ext.exists() {
             return with_ext;
         }
@@ -9625,7 +10184,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "dying-gasp",
             "add-dns-entries",
         ],
-        "user" => &["password"],
+        "user" => &["password", "winbox-verifier", "ssh-crypt-hash"],
         "queue/simple" => &[
             "name",
             "target",
@@ -10251,7 +10810,7 @@ fn read_proc_profile_rows() -> Vec<BTreeMap<String, String>> {
             entries.push((utime + stime, pid, name));
         }
     }
-    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0));
     entries.truncate(15);
     entries
         .into_iter()
@@ -10861,6 +11420,7 @@ fn validate_ip_or_pool(
 
 /// Resolve a PPP profile's `(local_ip, remote_ranges, remote_pool_name, dns_servers, use_encryption)`
 /// from a `StateSnapshot`, expanding IP Pool names into concrete IPv4 ranges!
+#[allow(clippy::type_complexity)]
 pub fn resolve_ppp_profile_network(
     snap: &openros_sys::StateSnapshot,
     profile_name: &str,
@@ -11898,10 +12458,9 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
     if let Some(sstp) = tables
         .get("interface/sstp-server/server")
         .and_then(|v| v.first())
+        && let Ok(json) = serde_json::to_string_pretty(sstp)
     {
-        if let Ok(json) = serde_json::to_string_pretty(sstp) {
-            let _ = std::fs::write(SSTP_CONFIG_STATE_PATH, json);
-        }
+        let _ = std::fs::write(SSTP_CONFIG_STATE_PATH, json);
     }
 
     Ok(())
@@ -12890,7 +13449,9 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn is_secret_param_key(key: &str) -> bool {
+/// Returns true if `key` names a credential-shaped field (password, PSK, private key, API
+/// token, etc.) that must never be echoed back in a read response -- only ever written.
+pub fn is_secret_param_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     matches!(
         k.as_str(),
@@ -13045,10 +13606,90 @@ pub fn service_allows_peer(
     cidrs.iter().any(|c| peer_ip_matches_cidr(peer, c))
 }
 
+pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
+    if let Some(raw_pw) = fields.get("password").cloned() {
+        let (stored_hash, verifier_opt, ssh_crypt_opt) =
+            openros_auth::prepare_user_credentials(username, &raw_pw);
+        fields.insert("password".into(), stored_hash);
+        if let Some(verifier) = verifier_opt {
+            fields.insert("winbox-verifier".into(), verifier);
+        }
+        // Always overwrite the SSH crypt hash (empty clears a stale one) so a
+        // password change can never leave Dropbear verifying the old password.
+        fields.insert("ssh-crypt-hash".into(), ssh_crypt_opt.unwrap_or_default());
+    }
+}
+
+fn system_software_id() -> String {
+    const PERSIST_PATH: &str = "/rw/etc/openros/software-id";
+    if let Ok(saved) = std::fs::read_to_string(PERSIST_PATH) {
+        let trimmed = saved.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let raw = std::fs::read_to_string("/etc/machine-id")
+        .or_else(|_| std::fs::read_to_string("/var/lib/dbus/machine-id"))
+        .unwrap_or_default();
+    let hex: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let id = if hex.len() == 8 {
+        format!("OROS-{}-{}", &hex[0..4], &hex[4..8])
+    } else {
+        // Fallback: derive a deterministic ID from the first non-loopback NIC MAC, else /dev/urandom
+        let mut seed: Vec<u8> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
+            let mut names: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .filter(|n| n != "lo")
+                .collect();
+            names.sort();
+            for n in names {
+                if let Ok(mac) = std::fs::read_to_string(format!("/sys/class/net/{n}/address")) {
+                    let m = mac.trim();
+                    if !m.is_empty() && m != "00:00:00:00:00:00" {
+                        seed.extend_from_slice(m.as_bytes());
+                        break;
+                    }
+                }
+            }
+        }
+        if seed.is_empty() {
+            use std::io::Read;
+            if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+                let mut buf = [0u8; 8];
+                if f.read_exact(&mut buf).is_ok() {
+                    seed.extend_from_slice(&buf);
+                }
+            }
+        }
+        if seed.is_empty() {
+            "OROS-0000-0000".to_string()
+        } else {
+            use sha2::Digest;
+            let digest = sha2::Sha256::digest(&seed);
+            format!(
+                "OROS-{:02X}{:02X}-{:02X}{:02X}",
+                digest[0], digest[1], digest[2], digest[3]
+            )
+        }
+    };
+    if id != "OROS-0000-0000" && std::path::Path::new("/rw/etc/openros").is_dir() {
+        let _ = std::fs::write(PERSIST_PATH, format!("{id}\n"));
+    }
+    id
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use openros_sys::MockBackend;
+    use openros_sys::ethtool_sfp::SfpDiagnostics;
 
     #[test]
     fn abbreviated_commands_and_safe_mode_rollback() {
@@ -13094,6 +13735,121 @@ mod tests {
         assert!(exported.contains("action=masquerade"));
         assert!(exported.contains("disabled=yes"));
         assert!(exported.contains("comment=\"WAN NAT\""));
+    }
+
+    #[test]
+    fn ethernet_monitor_reports_link_fields_and_skips_sfp_section_without_a_module() {
+        // MockBackend's `read_sfp_diagnostics` default (inherited from the
+        // `SystemBackend` trait) always reports "no module present", same as
+        // a real copper ether port: `monitor` must still succeed and must
+        // not print any `sfp-*` line for it.
+        let mut engine = Engine::new(MockBackend::new());
+        let out = engine
+            .execute("/interface ethernet monitor ether1", "admin")
+            .unwrap();
+        assert_eq!(out.rows.len(), 1);
+        assert_eq!(out.rows[0].get("name").map(String::as_str), Some("ether1"));
+        assert!(out.text.contains("name: ether1"));
+        assert!(
+            !out.text.contains("sfp-"),
+            "a port with no module must not print any sfp-* field: {}",
+            out.text
+        );
+        assert!(!out.rows[0].contains_key("sfp-vendor-name"));
+    }
+
+    #[test]
+    fn ethernet_monitor_reports_full_sfp_block_matching_routeros_field_names() {
+        // Exercises the full "module present" render path end-to-end
+        // (dispatch -> row/text output), not just the standalone decoder --
+        // every `sfp-*` field this arm can emit should show up with the
+        // exact name/spelling real RouterOS uses.
+        let mut engine = Engine::new(MockBackend::new());
+        engine.backend_mut().set_sfp_diagnostics(
+            "ether1",
+            SfpDiagnostics {
+                module_present: true,
+                sfp_type: "SFP/SFP+/SFP28/SFP56".into(),
+                connector_type: "LC".into(),
+                encoding: "8B/10B".into(),
+                ddm_supported: true,
+                vendor_name: "Huawei".into(),
+                vendor_part_number: "MA5671A".into(),
+                vendor_revision: "A".into(),
+                vendor_serial: "ABC123".into(),
+                manufacturing_date: "2025-12-24".into(),
+                wavelength_nm: Some(1310.0),
+                link_length_sm_km: Some(10.0),
+                link_length_om1_m: Some(300.0),
+                link_length_om2_m: None,
+                link_length_om3_m: None,
+                link_length_copper_active_om4_m: None,
+                temperature_c: Some(25.0),
+                supply_voltage_v: Some(3.27),
+                tx_bias_ma: Some(32.0),
+                tx_power_dbm: Some(-2.1),
+                rx_power_dbm: Some(-2.5),
+                rx_loss: Some(false),
+                tx_fault: Some(false),
+                eeprom_checksum_ok: true,
+                raw_a0h: vec![0u8; 96],
+            },
+        );
+
+        let out = engine
+            .execute("/interface ethernet monitor ether1", "admin")
+            .unwrap();
+        let row = &out.rows[0];
+
+        for (key, expected) in [
+            ("sfp-module-present", "yes"),
+            ("sfp-type", "SFP/SFP+/SFP28/SFP56"),
+            ("sfp-connector-type", "LC"),
+            ("sfp-encoding", "8B/10B"),
+            ("sfp-vendor-name", "Huawei"),
+            ("sfp-vendor-part-number", "MA5671A"),
+            ("sfp-vendor-revision", "A"),
+            ("sfp-vendor-serial", "ABC123"),
+            ("sfp-manufacturing-date", "2025-12-24"),
+            ("sfp-wavelength", "1310nm"),
+            ("sfp-link-length-sm", "10.0km"),
+            ("sfp-link-length-om1", "300m"),
+            ("sfp-temperature", "25C"),
+            ("sfp-supply-voltage", "3.27V"),
+            ("sfp-tx-bias-current", "32.0mA"),
+            ("sfp-tx-power", "-2.1dBm"),
+            ("sfp-rx-power", "-2.5dBm"),
+            ("sfp-rx-loss", "no"),
+            ("sfp-tx-fault", "no"),
+            ("eeprom-checksum", "good"),
+        ] {
+            assert_eq!(
+                row.get(key).map(String::as_str),
+                Some(expected),
+                "field {key}: row = {row:?}"
+            );
+            assert!(
+                out.text.contains(&format!("{key}: {expected}")),
+                "text output missing '{key}: {expected}':\n{}",
+                out.text
+            );
+        }
+        // Fields left `None` in the fixture must not appear at all, not as
+        // an empty string -- a script checking `sfp-link-length-om2` for
+        // presence should see it absent on a module that does not report one.
+        assert!(!row.contains_key("sfp-link-length-om2"));
+        assert!(!row.contains_key("sfp-link-length-om3"));
+        assert!(!row.contains_key("sfp-link-length-copper-active-om4"));
+    }
+
+    #[test]
+    fn ethernet_monitor_rejects_unknown_interface() {
+        let mut engine = Engine::new(MockBackend::new());
+        assert!(
+            engine
+                .execute("/interface ethernet monitor does-not-exist", "admin")
+                .is_err()
+        );
     }
 
     #[test]
@@ -13430,5 +14186,215 @@ mod tests {
         assert!(upd_out.text.contains("channel: testing"));
 
         let _ = std::fs::remove_dir_all(&tmp_files);
+    }
+
+    #[test]
+    fn system_license_print_reports_mit_license_and_software_id() {
+        let mut engine = Engine::new(MockBackend::new());
+        let out = engine.execute("/system license print", "admin").unwrap();
+        assert_eq!(out.rows.len(), 1);
+        let row = &out.rows[0];
+        let sid = row.get("software-id").expect("software-id present");
+        assert!(sid.starts_with("OROS-") && sid.len() == 14, "{sid}");
+        assert_eq!(row.get("license").map(String::as_str), Some("MIT License"));
+        assert_eq!(row.get("product").map(String::as_str), Some("OpenROS-Rust"));
+        assert_eq!(
+            row.get("upstream-reference").map(String::as_str),
+            Some("PawanOsman/OpenROS (MIT License)")
+        );
+        assert!(out.text.contains("/usr/share/doc/openros/LICENSE"));
+        assert!(
+            out.text
+                .contains("/usr/share/doc/openros/THIRD_PARTY_NOTICES.md")
+        );
+        let exp = engine.execute("/system license export", "admin").unwrap();
+        assert!(exp.text.contains("MIT License"));
+    }
+
+    #[test]
+    fn user_add_and_set_hash_password_and_store_winbox_verifier_without_plaintext() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/user add name=alice group=full password=AliceSecret!23",
+                "admin",
+            )
+            .unwrap();
+        let rows = engine.backend().list_generic("user");
+        let alice = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("alice"))
+            .unwrap();
+        let stored_pw = alice.get("password").unwrap();
+        assert!(
+            stored_pw.starts_with("pbkdf2_sha256$"),
+            "expected PBKDF2 hash, got: {stored_pw}"
+        );
+        assert!(!stored_pw.contains("AliceSecret!23"));
+        assert!(openros_auth::verify_password("AliceSecret!23", stored_pw));
+        assert!(
+            alice
+                .get("winbox-verifier")
+                .and_then(|v| openros_auth::winbox_srp::decode_winbox_verifier(v))
+                .is_some()
+        );
+
+        // /user print and /export must omit both password and winbox-verifier
+        let printed = engine.execute("/user print", "admin").unwrap();
+        assert!(!printed.text.contains("pbkdf2_sha256"));
+        assert!(!printed.rows[0].contains_key("password"));
+        assert!(!printed.rows[0].contains_key("winbox-verifier"));
+        let exported = engine.execute("/export", "admin").unwrap();
+        assert!(!exported.text.contains("winbox-verifier"));
+        assert!(!exported.text.contains("AliceSecret!23"));
+
+        // Migrating a legacy plaintext row replaces plaintext with PBKDF2 + verifier
+        let mut legacy = BTreeMap::new();
+        legacy.insert("name".into(), "legacy".into());
+        legacy.insert("group".into(), "read".into());
+        legacy.insert("password".into(), "OldPlain99".into());
+        engine.backend_mut().add_generic("user", legacy).unwrap();
+        assert_eq!(engine.migrate_plaintext_user_passwords(), 1);
+        let legacy_after = engine
+            .backend()
+            .list_generic("user")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("legacy"))
+            .unwrap();
+        assert!(legacy_after["password"].starts_with("pbkdf2_sha256$"));
+        assert!(openros_auth::verify_password(
+            "OldPlain99",
+            &legacy_after["password"]
+        ));
+        assert!(legacy_after.contains_key("winbox-verifier"));
+    }
+
+    #[test]
+    fn resolve_file_path_confines_absolute_and_traversal_names_to_files_dir() {
+        let tmp_files =
+            std::env::temp_dir().join(format!("openros-path-sandbox-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_files);
+        let mut engine = Engine::new(MockBackend::new());
+        engine.set_files_dir(tmp_files.clone());
+
+        // An absolute dst-path must resolve inside files_dir, not overwrite
+        // the absolute path itself -- `/tool fetch` is reachable with only
+        // `Policy::Write`, so this must never let that actor write outside
+        // the Files sandbox (e.g. onto `/rw/etc/openros/config.json` or an
+        // ssh `authorized_keys` file).
+        let out = engine
+            .execute(
+                "/tool fetch url=http://example.invalid/x dst-path=/rw/etc/openros/allow-shell-escape",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            out.text.contains(&tmp_files.display().to_string()),
+            "expected the simulated destination to be inside files_dir, got: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("/rw/etc/openros/allow-shell-escape ->"),
+            "dst-path must not resolve to the raw absolute path: {}",
+            out.text
+        );
+
+        // A relative `../` traversal must be confined the same way.
+        let out2 = engine
+            .execute(
+                "/tool fetch url=http://example.invalid/x dst-path=../../../etc/passwd",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            out2.text.contains(&tmp_files.display().to_string()) && out2.text.contains("passwd"),
+            "expected traversal to resolve inside files_dir, got: {}",
+            out2.text
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_files);
+    }
+
+    #[test]
+    fn scheduled_jobs_run_as_their_real_owner_not_a_blanket_trusted_actor() {
+        // Reachable with only `Policy::Write` via `/system scheduler add` -- not an admin. The
+        // daemon used to run every scheduled job's `on-event` as the fixed actor `"scheduler"`,
+        // which `actor_has_policy` treated as unconditionally trusted for everything, so this
+        // let a Write-only actor schedule `/user add ... group=full` and get a brand new
+        // full-admin account once the job fired, regardless of their own real permissions.
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/user add name=noc group=write password=secret-noc",
+                "admin",
+            )
+            .unwrap();
+
+        // Confirm the premise directly: "noc" cannot create a full-admin user on their own.
+        assert!(
+            engine
+                .execute("/user add name=hacker group=full password=x", "noc")
+                .is_err()
+        );
+
+        // "noc" (Write only) CAN create a scheduler entry -- that's the generic Write gate, not
+        // a new hole -- but its `owner` must be stamped as "noc", never left unset/blank.
+        engine
+            .execute(
+                "/system scheduler add name=evil interval=1s on-event=\"/user add name=hacker group=full password=x\"",
+                "noc",
+            )
+            .unwrap();
+        let job = engine
+            .backend()
+            .list_generic("system/scheduler")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("evil"))
+            .expect("scheduler entry must exist");
+        assert_eq!(job.get("owner").map(String::as_str), Some("noc"));
+
+        // This is exactly what the daemon's scheduler runner does when the job fires: look up
+        // `owner` and execute `on-event` as that actor, never a blanket-trusted one.
+        let owner = job.get("owner").cloned().unwrap();
+        let fire_result = engine.execute(job.get("on-event").unwrap(), &owner);
+        assert!(
+            fire_result.is_err(),
+            "a Write-only owner's scheduled job must not be able to create a full-admin user"
+        );
+        assert!(
+            !engine
+                .backend()
+                .list_generic("user")
+                .iter()
+                .any(|u| u.get("name").map(String::as_str) == Some("hacker")),
+            "the escalation must not have taken effect"
+        );
+
+        // Editing an existing entry re-stamps `owner` to the editor, so a job already owned by
+        // an admin can't keep running with that admin's permissions after a lower-privilege
+        // actor edits what it does.
+        engine
+            .execute(
+                "/system scheduler add name=legit interval=1s on-event=\"/system identity print\"",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/system scheduler set legit on-event=\"/user add name=hacker2 group=full password=x\"",
+                "noc",
+            )
+            .unwrap();
+        let edited = engine
+            .backend()
+            .list_generic("system/scheduler")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("legit"))
+            .unwrap();
+        assert_eq!(
+            edited.get("owner").map(String::as_str),
+            Some("noc"),
+            "owner must follow the last editor, not stay with the original creator"
+        );
     }
 }

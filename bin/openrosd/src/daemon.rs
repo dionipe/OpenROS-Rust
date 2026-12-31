@@ -1006,14 +1006,16 @@ fn sync_ssh_passwd(
     if !Path::new("/bin/openrosd-ssh-shell").exists() {
         return;
     }
-    let hash_for = |pw: &str| -> String {
-        if pw.is_empty() {
-            return String::new();
-        }
-        if openros_auth::is_crypt_hash(pw) {
-            return pw.to_string();
-        }
-        openros_auth::hash_linux_sha512_crypt(pw)
+    // Dropbear verifies crypt(3) hashes from /etc/passwd. The stored user
+    // password is a PBKDF2 hash, which cannot be converted; the dedicated
+    // ssh-crypt-hash field written at password-set time is used instead.
+    // Hashing the PBKDF2 string as if it were plaintext (the old behaviour)
+    // made SSH password auth fail for every user.
+    let hash_for = |u: &BTreeMap<String, String>| -> String {
+        openros_auth::ssh_passwd_hash(
+            u.get("password").map(String::as_str).unwrap_or(""),
+            u.get("ssh-crypt-hash").map(String::as_str),
+        )
     };
 
     let admin_pw = user_rows
@@ -1109,8 +1111,7 @@ fn sync_ssh_passwd(
                 .stderr(std::process::Stdio::null())
                 .status();
         }
-        let pw = u.get("password").map(String::as_str).unwrap_or("");
-        let h = hash_for(pw);
+        let h = hash_for(u);
         lines.push(format!(
             "{name}:{h}:{uid}:1000:OpenROS User:{home_dir}:/bin/openrosd-ssh-shell"
         ));
@@ -1347,15 +1348,42 @@ fn reconcile_tcp_listeners(
 
 /// Run the unified OpenROS-Rust daemon hosting IPC, WinBox, WebFig/REST, ROSAPI, MNDP, DNS, DHCP.
 pub fn run_unified_daemon(
-    engine: Engine<Box<dyn SystemBackend>>,
+    mut engine: Engine<Box<dyn SystemBackend>>,
     socket_path: &Path,
 ) -> Result<(), String> {
+    // Protect the control-plane daemon from being killed first under memory pressure
+    #[cfg(target_os = "linux")]
+    let _ = std::fs::write("/proc/self/oom_score_adj", "-500\n");
+
+    // Migrate any legacy plaintext passwords in `/user` to PBKDF2 + WinBox EC-SRP5 verifiers
+    let migrated_users = engine.migrate_plaintext_user_passwords();
+    if migrated_users > 0 {
+        engine.record_log(
+            "system,info",
+            format!("migrated {migrated_users} legacy plaintext user password(s) to PBKDF2 + EC-SRP5 verifier"),
+        );
+    }
+
     // Apply firewall rules, IP/IPv6 sysctl settings, QoS, IPsec, and VPN/PPP services on daemon startup
     {
         let boot_snap = engine.backend().snapshot();
         // [J-03] Re-apply saved /ip/settings and /ipv6/settings sysctls on boot
         openros_engine::apply_ip_and_ipv6_settings_from_snapshot(&boot_snap);
-        let _ = openros_firewall::apply_nftables(&boot_snap);
+        match openros_firewall::apply_nftables_resilient(&boot_snap) {
+            Ok((_, warnings)) => {
+                for w in warnings {
+                    eprintln!("warning: firewall: {w}");
+                    engine.record_log("firewall,warning", w);
+                }
+            }
+            Err(fw_err) => {
+                eprintln!("error: firewall apply failed at boot: {fw_err}");
+                engine.record_log(
+                    "firewall,error",
+                    format!("failed to apply firewall ruleset at boot: {fw_err}"),
+                );
+            }
+        }
         // [D-06] Re-apply Simple Queue / Queue Tree via unified QoS compiler at boot
         let _ = openros_engine::apply_qos_from_snapshot(&boot_snap);
         let _ = openros_engine::apply_vpn_and_ppp_from_snapshot(&boot_snap);
@@ -1377,6 +1405,21 @@ pub fn run_unified_daemon(
         }
         let _ = openros_engine::apply_policy_routing_from_tables(&boot_snap.generic_tables);
         openros_engine::sync_radvd_from_snapshot(&boot_snap);
+    }
+
+    // [M-04] Clear stale Hotspot active sessions on daemon boot so reboots require fresh login
+    {
+        let stale_ids: Vec<String> = engine
+            .backend()
+            .list_generic(openros_engine::hotspot::HS_ACTIVE)
+            .into_iter()
+            .filter_map(|r| r.get(".id").cloned())
+            .collect();
+        for sid in stale_ids {
+            let _ = engine
+                .backend_mut()
+                .remove_generic(openros_engine::hotspot::HS_ACTIVE, &sid);
+        }
     }
 
     let shared = Arc::new(SharedRuntime {
@@ -1445,15 +1488,59 @@ pub fn run_unified_daemon(
                 let mut last_resolv =
                     std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
                 let mut tick = 0u32;
+                let mut last_low_mem_warn_tick: Option<u32> = None;
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     tick = tick.wrapping_add(1);
+                    // Warn early (once per ~5 minutes) when MemAvailable drops below max(16 MiB, 10% RAM)
+                    if tick.is_multiple_of(240)
+                        && let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
+                    {
+                        let mut total_kb = 0u64;
+                        let mut avail_kb = 0u64;
+                        for line in meminfo.lines() {
+                            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                                total_kb = rest
+                                    .split_whitespace()
+                                    .next()
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0);
+                            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                                avail_kb = rest
+                                    .split_whitespace()
+                                    .next()
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(0);
+                            }
+                        }
+                        if total_kb > 0 {
+                            let threshold_kb = (total_kb / 10).max(16 * 1024);
+                            if avail_kb < threshold_kb {
+                                let should_warn = last_low_mem_warn_tick
+                                    .is_none_or(|prev| tick.wrapping_sub(prev) >= 1200);
+                                if should_warn {
+                                    last_low_mem_warn_tick = Some(tick);
+                                    let msg = format!(
+                                        "low memory: {} MiB available of {} MiB total",
+                                        avail_kb / 1024,
+                                        total_kb / 1024
+                                    );
+                                    eprintln!("warning: {msg}");
+                                    let mut g =
+                                        shared_rec.engine.lock().expect("engine mutex poisoned");
+                                    g.record_log("system,warning", msg);
+                                }
+                            } else {
+                                last_low_mem_warn_tick = None;
+                            }
+                        }
+                    }
                     let cur_rev = {
                         let g = shared_rec.engine.lock().expect("engine mutex poisoned");
                         g.revision()
                     };
                     // [F-22] Periodically expire Hotspot sessions exceeding session-timeout / limit-uptime
-                    if tick % 8 == 0 {
+                    if tick.is_multiple_of(8) {
                         let expired_snap = {
                             let mut g = shared_rec.engine.lock().expect("engine mutex poisoned");
                             if openros_engine::hotspot::expire_sessions(&mut g) {
@@ -1463,12 +1550,38 @@ pub fn run_unified_daemon(
                             }
                         };
                         if let Some(snap) = expired_snap {
-                            let _ = openros_firewall::apply_nftables(&snap);
+                            match openros_firewall::apply_nftables_resilient(&snap) {
+                                Ok((_, warnings)) => {
+                                    if !warnings.is_empty() {
+                                        let mut g = shared_rec
+                                            .engine
+                                            .lock()
+                                            .expect("engine mutex poisoned");
+                                        for w in warnings {
+                                            eprintln!("warning: firewall: {w}");
+                                            g.record_log("firewall,warning", w);
+                                        }
+                                    }
+                                }
+                                Err(fw_err) => {
+                                    eprintln!(
+                                        "error: firewall apply failed after hotspot expiry: {fw_err}"
+                                    );
+                                    let mut g =
+                                        shared_rec.engine.lock().expect("engine mutex poisoned");
+                                    g.record_log(
+                                        "firewall,error",
+                                        format!(
+                                            "failed to apply firewall ruleset after hotspot expiry: {fw_err}"
+                                        ),
+                                    );
+                                }
+                            }
                             let _ = openros_engine::apply_qos_from_snapshot(&snap);
                         }
                     }
                     // [G-08] Detect DHCP client `use-peer-dns` updates to /etc/resolv.conf
-                    let resolv_changed = if tick % 8 == 0 {
+                    let resolv_changed = if tick.is_multiple_of(8) {
                         let cur_resolv =
                             std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
                         if cur_resolv != last_resolv {
@@ -2019,9 +2132,21 @@ pub fn run_unified_daemon(
                             .cloned()
                             .unwrap_or_else(|| on_event.clone());
 
-                        // [G-25] Execute full multi-statement source through ScriptVm::eval
+                        // [G-25] Execute full multi-statement source through ScriptVm::eval.
+                        // [security] Run as this entry's own `owner` (the actor who created or
+                        // last edited it -- see `("system/scheduler", "add"/"set")`), never a
+                        // blanket-trusted actor: a scheduler fires unattended, so without this
+                        // an actor with no more than `Policy::Write` could schedule `/user add
+                        // ... group=full` and get a brand new full-admin account once it ran.
+                        // Entries that predate this fix (or were seeded outside the engine, e.g.
+                        // factory defaults) have no `owner` yet; treat those as admin-owned
+                        // rather than widening the blanket bypass to cover them.
+                        let owner = job
+                            .get("owner")
+                            .cloned()
+                            .unwrap_or_else(|| "admin".to_string());
                         let mut g = eng.lock().expect("engine mutex poisoned");
-                        let run_res = vm.eval(&script_source, &mut g, "scheduler");
+                        let run_res = vm.eval(&script_source, &mut g, &owner);
                         let new_count = job
                             .get("run-count")
                             .and_then(|s| s.parse::<u64>().ok())
@@ -2509,6 +2634,51 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
 
         let mut should_sync = false;
         let resp = match req.op.as_str() {
+            "auth" => {
+                // Dedicated virtual key so console brute-force lockout never blocks
+                // unrelated REST/API requests coming from 127.0.0.1.
+                let console_key = "local-console";
+                let auth_res = {
+                    let mut guard = shared.auth.lock().expect("auth mutex poisoned");
+                    if let Some(secs) = guard.is_ip_locked(console_key) {
+                        Err(format!("too many failed login attempts (retry in {secs}s)"))
+                    } else {
+                        match guard.authenticate(&req.actor, &req.line, openros_auth::Policy::Read)
+                        {
+                            Ok(canonical) => {
+                                guard.record_login_success(console_key);
+                                Ok(canonical)
+                            }
+                            Err(_) => {
+                                guard.record_login_failure(console_key);
+                                Err("invalid user name or password".to_string())
+                            }
+                        }
+                    }
+                };
+                match auth_res {
+                    Ok(canonical) => IpcResponse {
+                        ok: true,
+                        text: canonical,
+                        error: String::new(),
+                        prompt: String::new(),
+                        backend: String::new(),
+                        safe_mode: false,
+                        context: Vec::new(),
+                        interfaces: Vec::new(),
+                    },
+                    Err(msg) => IpcResponse {
+                        ok: false,
+                        text: String::new(),
+                        error: msg,
+                        prompt: String::new(),
+                        backend: String::new(),
+                        safe_mode: false,
+                        context: Vec::new(),
+                        interfaces: Vec::new(),
+                    },
+                }
+            }
             "info" => {
                 let eng = shared.engine.lock().expect("engine mutex poisoned");
                 let ifaces = eng
@@ -2671,12 +2841,11 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
             sync_runtime_services(&shared);
         }
 
-        if let Ok(encoded) = serde_json::to_string(&resp) {
-            if write_half.write_all(encoded.as_bytes()).await.is_err()
-                || write_half.write_all(b"\n").await.is_err()
-            {
-                break;
-            }
+        if let Ok(encoded) = serde_json::to_string(&resp)
+            && (write_half.write_all(encoded.as_bytes()).await.is_err()
+                || write_half.write_all(b"\n").await.is_err())
+        {
+            break;
         }
     }
 
@@ -2693,6 +2862,46 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
         if rolled {
             sync_runtime_services(&shared);
         }
+    }
+}
+
+#[cfg(unix)]
+pub fn authenticate_over_ipc(
+    socket_path: &Path,
+    username: &str,
+    password: &str,
+) -> Result<String, String> {
+    let stream = StdUnixStream::connect(socket_path)
+        .map_err(|e| format!("cannot connect to '{}': {e}", socket_path.display()))?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("failed to clone IPC stream: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let req = IpcRequest {
+        op: "auth".into(),
+        actor: username.to_string(),
+        line: password.to_string(),
+        peer_ip: String::new(),
+    };
+    let encoded = serde_json::to_string(&req).map_err(|e| format!("encode error: {e}"))?;
+    writer
+        .write_all(encoded.as_bytes())
+        .and_then(|_| writer.write_all(b"\n"))
+        .and_then(|_| writer.flush())
+        .map_err(|e| format!("IPC write error: {e}"))?;
+    let mut resp_line = String::new();
+    let n = reader
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("IPC read error: {e}"))?;
+    if n == 0 {
+        return Err("daemon closed connection".into());
+    }
+    let resp: IpcResponse =
+        serde_json::from_str(resp_line.trim()).map_err(|e| format!("IPC decode error: {e}"))?;
+    if resp.ok {
+        Ok(resp.text)
+    } else {
+        Err(resp.error)
     }
 }
 

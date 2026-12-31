@@ -7,8 +7,7 @@
 //! - Async `tokio` TCP server (`serve_async`) and TLS 1.2/1.3 server (`serve_tls`) using `rustls`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -16,6 +15,8 @@ use openros_auth::{AuthStore, Policy};
 use openros_engine::Engine;
 use openros_sys::SystemBackend;
 pub use rustls::ServerConfig;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -200,19 +201,32 @@ async fn read_sentence_async<R: AsyncRead + Unpin>(
 }
 
 /// Load a `rustls::ServerConfig` from PEM certificate chain and private key files.
+///
+/// Uses `rustls-pki-types`'s `PemObject` trait rather than `rustls-pemfile`
+/// (RUSTSEC-2025-0134: `rustls-pemfile` is unmaintained as of its upstream
+/// archival). `rustls-pki-types` is already in the dependency tree -- it is
+/// what `CertificateDer`/`PrivateKeyDer` themselves come from, and `rustls`
+/// already depends on it -- so this removes a dependency rather than adding
+/// one.
 #[allow(deprecated)]
 pub fn load_tls_config(cert_path: &Path, key_path: &Path) -> Result<Arc<ServerConfig>, String> {
-    let cert_file = File::open(cert_path)
-        .map_err(|e| format!("failed to open cert '{}': {e}", cert_path.display()))?;
-    let key_file = File::open(key_path)
-        .map_err(|e| format!("failed to open key '{}': {e}", key_path.display()))?;
-
-    let certs: Vec<_> = rustls_pemfile::certs(&mut BufReader::new(cert_file))
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| format!("failed to open cert '{}': {e}", cert_path.display()))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("invalid PEM certs: {e}"))?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(key_file))
-        .map_err(|e| format!("invalid PEM private key: {e}"))?
-        .ok_or_else(|| "no private key found in PEM file".to_string())?;
+    if certs.is_empty() {
+        // `pem_file_iter` succeeds (as an empty iterator) for a file with no
+        // `CERTIFICATE` section at all -- rustls itself would still refuse
+        // this downstream ("peer sent no certificates"), but name the real
+        // cause here instead of a TLS error message that reads as if a
+        // client, not this file, is at fault.
+        return Err(format!(
+            "no PEM certificate found in '{}'",
+            cert_path.display()
+        ));
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| format!("invalid PEM private key '{}': {e}", key_path.display()))?;
 
     let cfg =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
@@ -317,20 +331,50 @@ fn process_sentence<B: SystemBackend>(
                         .iter()
                         .find(|r| r.get("name").map(String::as_str) == Some(canonical.as_str()))
                         .and_then(|r| r.get("password"))
-                        .filter(|pw| openros_auth::is_crypt_hash(pw))
+                        .filter(|pw| openros_auth::is_stored_password_hash(pw))
                         .cloned();
-                    if let Some(crypt_hash) = matched_hash {
+                    if let Some(stored_hash) = matched_hash {
                         for r in rows {
                             let is_actor =
                                 r.get("name").map(String::as_str) == Some(canonical.as_str());
                             let same_hash =
-                                r.get("password").map(String::as_str) == Some(crypt_hash.as_str());
+                                r.get("password").map(String::as_str) == Some(stored_hash.as_str());
                             if (is_actor || same_hash)
                                 && let Some(uid) = r.get(".id")
                             {
-                                let mut patch = BTreeMap::new();
-                                patch.insert("password".into(), pass.to_string());
-                                let _ = eng.set_generic_entry("user", uid, patch);
+                                if openros_auth::is_crypt_hash(&stored_hash) {
+                                    // Re-set from plaintext so PBKDF2 + verifier +
+                                    // ssh-crypt-hash are all derived and stored.
+                                    let mut patch = BTreeMap::new();
+                                    patch.insert("password".into(), pass.to_string());
+                                    let _ = eng.set_generic_entry("user", uid, patch);
+                                } else {
+                                    // PBKDF2 row: backfill only the irreversible
+                                    // WinBox verifier / SSH crypt hash if missing.
+                                    let mut patch = BTreeMap::new();
+                                    if !r.contains_key("winbox-verifier")
+                                        && let Some(uname) = r.get("name")
+                                    {
+                                        patch.insert(
+                                            "winbox-verifier".into(),
+                                            openros_auth::winbox_srp::encode_winbox_verifier(
+                                                uname, pass,
+                                            ),
+                                        );
+                                    }
+                                    if !r
+                                        .get("ssh-crypt-hash")
+                                        .is_some_and(|h| openros_auth::is_crypt_hash(h))
+                                    {
+                                        patch.insert(
+                                            "ssh-crypt-hash".into(),
+                                            openros_auth::hash_linux_sha512_crypt(pass),
+                                        );
+                                    }
+                                    if !patch.is_empty() {
+                                        let _ = eng.set_generic_entry("user", uid, patch);
+                                    }
+                                }
                             }
                         }
                     }
@@ -540,7 +584,12 @@ fn process_sentence<B: SystemBackend>(
                     }
                     let attrs: Vec<String> = row
                         .iter()
-                        .filter(|(k, _)| proplist.as_ref().is_none_or(|p| p.contains(*k)))
+                        .filter(|(k, _)| {
+                            !openros_engine::is_secret_param_key(k)
+                                && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-crypt-hash"
+                                && proplist.as_ref().is_none_or(|p| p.contains(*k))
+                        })
                         .map(|(k, v)| format!("={k}={v}"))
                         .collect();
                     let refs: Vec<&str> = attrs.iter().map(String::as_str).collect();
@@ -628,6 +677,116 @@ fn encode_reply(kind: &str, attrs: &[&str], tag: Option<&str>) -> Vec<u8> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    // Self-signed EC P-256 cert + PKCS#8 key, generated once with
+    // `openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1
+    // -keyout key.pem -out cert.pem -days 3650 -nodes -subj
+    // "/CN=openros-rust-test"`. Test fixture only: never used for anything
+    // that accepts real connections, and the private key below is not a
+    // secret -- it is published in this file's own git history.
+    const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBjDCCATOgAwIBAgIUFS7Hq6JJ44zCGpeKEtvlJ8oRh4UwCgYIKoZIzj0EAwIw\n\
+HDEaMBgGA1UEAwwRb3BlbnJvcy1ydXN0LXRlc3QwHhcNMjYxMjMxMTYxNTE4WhcN\n\
+MzYxMjI4MTYxNTE4WjAcMRowGAYDVQQDDBFvcGVucm9zLXJ1c3QtdGVzdDBZMBMG\n\
+ByqGSM49AgEGCCqGSM49AwEHA0IABBUpyteNJPlTuDc2XccT7HGaMT3S68pVEFfG\n\
+rCzNzzSN+G19/i5rRbRP9hKuX6PWrb5cL9CdWMUgzvMnzUeWnZyjUzBRMB0GA1Ud\n\
+DgQWBBQvw8O3lC3VLtjR9Mubm/KFLjtoMzAfBgNVHSMEGDAWgBQvw8O3lC3VLtjR\n\
+9Mubm/KFLjtoMzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIHRu\n\
+F8Mk3b6ZBZFBGOMyICDc1+lBrw3YtLQ4zA1lOpe7AiBjJDcPQJbqwh/qedAbqIP9\n\
+EY1BpgZDPLl3Y5HRVrBcAw==\n\
+-----END CERTIFICATE-----\n";
+    const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgDniqx71EP6MRgiMK\n\
+9Kv+xvwtGviV23XTBoASiV8yg2KhRANCAAQVKcrXjST5U7g3Nl3HE+xxmjE90uvK\n\
+VRBXxqwszc80jfhtff4ua0W0T/YSrl+j1q2+XC/QnVjFIM7zJ81Hlp2c\n\
+-----END PRIVATE KEY-----\n";
+
+    /// Unique scratch dir per test process, matching this workspace's own
+    /// temp-file test convention (see e.g. `packages.rs`'s
+    /// `openros-pkg-unit-<pid>`).
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "openros-rosapi-tls-test-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn load_tls_config_accepts_a_real_cert_and_key() {
+        let dir = test_dir("ok");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, TEST_CERT_PEM).unwrap();
+        std::fs::write(&key_path, TEST_KEY_PEM).unwrap();
+
+        let cfg = load_tls_config(&cert_path, &key_path);
+        assert!(cfg.is_ok(), "expected Ok, got {cfg:?}");
+    }
+
+    #[test]
+    fn load_tls_config_accepts_a_multi_certificate_chain() {
+        // The old `rustls_pemfile::certs()` iterator collected every PEM
+        // `CERTIFICATE` block in the file, not just the first -- a real TLS
+        // deployment's cert file is a leaf cert followed by intermediate CA
+        // certs. `CertificateDer::pem_file_iter` must do the same.
+        let dir = test_dir("chain");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        let chain = format!("{TEST_CERT_PEM}{TEST_CERT_PEM}");
+        std::fs::write(&cert_path, &chain).unwrap();
+        std::fs::write(&key_path, TEST_KEY_PEM).unwrap();
+
+        let cfg = load_tls_config(&cert_path, &key_path);
+        assert!(cfg.is_ok(), "expected Ok, got {cfg:?}");
+    }
+
+    #[test]
+    fn load_tls_config_reports_missing_cert_file() {
+        let dir = test_dir("missing-cert");
+        let cert_path = dir.join("does-not-exist.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&key_path, TEST_KEY_PEM).unwrap();
+
+        let err = load_tls_config(&cert_path, &key_path).unwrap_err();
+        assert!(
+            err.contains("failed to open cert"),
+            "error should name the cert path, got: {err}"
+        );
+    }
+
+    #[test]
+    fn load_tls_config_reports_missing_key_file() {
+        let dir = test_dir("missing-key");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("does-not-exist.pem");
+        std::fs::write(&cert_path, TEST_CERT_PEM).unwrap();
+
+        let err = load_tls_config(&cert_path, &key_path).unwrap_err();
+        assert!(
+            err.contains("invalid PEM private key"),
+            "error should mention the private key, got: {err}"
+        );
+    }
+
+    #[test]
+    fn load_tls_config_rejects_garbage_instead_of_panicking() {
+        let dir = test_dir("garbage");
+        let cert_path = dir.join("cert.pem");
+        let key_path = dir.join("key.pem");
+        std::fs::write(&cert_path, b"this is not a PEM file at all").unwrap();
+        std::fs::write(&key_path, TEST_KEY_PEM).unwrap();
+
+        let result = std::panic::catch_unwind(|| load_tls_config(&cert_path, &key_path));
+        let err = result
+            .expect("must not panic on malformed PEM input")
+            .unwrap_err();
+        // PEM parsing itself does not error on a file with zero
+        // `CERTIFICATE` sections (it is a valid, empty iterator) -- the
+        // dedicated empty-chain check above is what actually catches this.
+        assert!(err.contains("no PEM certificate found"), "got: {err}");
+    }
 
     #[test]
     fn roundtrip_sentence_codec() {
