@@ -44,6 +44,7 @@ OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.8.5-x86_64.qcow
 
 1. Unduh `openros-rust-0.8.5-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
 2. Pasang drive **Cloud-Init (`cidata` / `config-2`)** dan atur hostname, user, password, SSH public key, serta konfigurasi IP statis / DHCP (mendukung Cloud-Init v1 maupun Netplan v2). Jika tidak ada konfigurasi IP, DHCP Client otomatis aktif di `ether1`.
+   Hanya akun utama `user:` dan user yang meminta lewat `sudo:` atau `groups:` (`sudo`, `wheel`, `admin`) yang masuk grup `full`; user lain `read`, dan SSH key hanya berlaku untuk akun tempat ia ditulis. Bila hanya ada satu akun, akun itu tetap `full`. Sesudah upgrade dari rilis lama, baris key dipindahkan ke pemiliknya pada boot pertama selama drive masih terpasang; tanpa drive, periksa `/user ssh-keys print`. Grup akun lama tidak diubah.
 3. Boot VM — akses SSH (menggunakan password maupun SSH key) dan WebFig langsung aktif sesuai parameter Cloud-Init.
 4. **Catatan Login WinBox 4 pada Cloud-Init (`$6$` hash)**:
    Hypervisor seperti Proxmox VE dan IDVE secara default mengirim password Cloud-Init dalam bentuk hash satu arah SHA-512 (`$6$...`). Karena protokol **WinBox 4 (EC-SRP5)** tidak dapat memverifikasi password dari hash satu arah, lakukan salah satu langkah berikut sekali saja setelah boot pertama untuk membuka WinBox 4 secara permanen:
