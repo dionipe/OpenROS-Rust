@@ -691,7 +691,11 @@ impl DhcpServerState {
                             || self
                                 .leases
                                 .iter()
-                                .any(|(m, l)| *m != req.chaddr && l.ip == ip);
+                                .any(|(m, l)| *m != req.chaddr && l.ip == ip)
+                            || cfg
+                                .static_leases
+                                .iter()
+                                .any(|(m, reserved)| *m != req.chaddr && *reserved == ip);
                         if (static_ok || Self::ip_in_config(&cfg, ip)) && !taken_by_other {
                             Some(ip)
                         } else {
@@ -1202,6 +1206,53 @@ mod tests {
                 .is_none()
         );
         assert_eq!(state.active_leases(now).len(), 0);
+    }
+
+    #[test]
+    fn dhcp_request_cannot_take_static_reservation_of_another_mac() {
+        let mut state = DhcpServerState::default();
+        let static_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let reserved = Ipv4Addr::new(192, 168, 88, 105);
+        let mut static_leases = BTreeMap::new();
+        static_leases.insert(static_mac, reserved);
+        state.reconfigure(vec![DhcpServerConfig {
+            name: "lan".into(),
+            interface: "ether2".into(),
+            server_id: Ipv4Addr::new(192, 168, 88, 1),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            router: Some(Ipv4Addr::new(192, 168, 88, 1)),
+            dns_servers: vec![Ipv4Addr::new(192, 168, 88, 1)],
+            domain: None,
+            lease_secs: 600,
+            ranges: vec![(
+                Ipv4Addr::new(192, 168, 88, 100),
+                Ipv4Addr::new(192, 168, 88, 110),
+            )],
+            static_leases,
+            custom_options: vec![],
+        }]);
+        let now = Instant::now();
+        let other_mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let reply = state
+            .handle_packet(
+                &make_client_packet(DHCPREQUEST, other_mac, Some(reserved)),
+                now,
+            )
+            .unwrap();
+        let (t, _) = extract_reply_type_and_ip(&reply);
+        assert_eq!(t, DHCPNAK);
+        assert_eq!(state.active_leases(now).len(), 0);
+
+        // The reservation owner still gets its address.
+        let ack = state
+            .handle_packet(
+                &make_client_packet(DHCPREQUEST, static_mac, Some(reserved)),
+                now,
+            )
+            .unwrap();
+        let (t2, ip2) = extract_reply_type_and_ip(&ack);
+        assert_eq!(t2, DHCPACK);
+        assert_eq!(ip2, reserved);
     }
 
     #[test]
