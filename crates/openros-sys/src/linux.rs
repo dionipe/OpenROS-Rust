@@ -1158,17 +1158,10 @@ pub mod native {
         }
 
         fn set_interface_disabled(&mut self, name: &str, disabled: bool) -> Result<(), String> {
-            let resolved = self.resolve_interface_name(name)?;
-            let index = self.find_ifindex(&resolved)?;
-            let handle = self.handle.clone();
-            self.run_nl(async move {
-                let req = handle.link().set(index);
-                let req = if disabled { req.down() } else { req.up() };
-                req.execute()
-                    .await
-                    .map_err(|e| format!("netlink link state failed: {e}"))
-            })?;
-            let _ = self.shadow.set_interface_disabled(&resolved, disabled);
+            self.set_link_state(name, disabled)?;
+            if !disabled {
+                self.replay_static_l3();
+            }
             Ok(())
         }
 
@@ -1222,6 +1215,9 @@ pub mod native {
                 res
             })?;
             let _ = self.shadow.rename_interface(&resolved, new_name);
+            if was_up {
+                self.replay_static_l3();
+            }
             Ok(())
         }
 
@@ -1685,6 +1681,9 @@ pub mod native {
             }
             self.shadow
                 .update_vlan_unchecked(&old.id, &resolved_update)?;
+            if needs_recreate && !new_disabled {
+                self.replay_static_l3();
+            }
             if old.interface != new_parent {
                 self.reconcile_bridge_vlans(&old.interface);
             }
@@ -2915,6 +2914,9 @@ pub mod native {
                 let _ = self.shadow.restore(snap);
                 return Err(e);
             }
+            if table.starts_with("interface/") {
+                self.replay_static_l3();
+            }
             Ok(())
         }
         fn remove_generic(&mut self, table: &str, id_or_index: &str) -> Result<(), String> {
@@ -2933,7 +2935,11 @@ pub mod native {
             snap
         }
 
-        fn restore(&mut self, snapshot: StateSnapshot) -> Result<(), String> {
+        fn restore(&mut self, mut snapshot: StateSnapshot) -> Result<(), String> {
+            // Dynamic (DHCP/PPP) addresses belong to the daemon that installed them. Re-adding
+            // them from a snapshot would turn an expired lease into a permanent address.
+            snapshot.addresses.retain(|a| !a.dynamic);
+
             // Reconcile hostname
             if !snapshot.identity.trim().is_empty()
                 && Path::new("/proc/sys/kernel/hostname").exists()
@@ -3011,7 +3017,7 @@ pub mod native {
                         &["link", "set", "dev", &br.name, "mtu", &mtu_s],
                     );
                 }
-                let _ = self.set_interface_disabled(&br.name, br.disabled);
+                let _ = self.set_link_state(&br.name, br.disabled);
             }
             for port in &snapshot.bridge_ports {
                 if !port.disabled
@@ -3056,7 +3062,7 @@ pub mod native {
                         &["link", "set", "dev", &vlan.name, "mtu", &mtu_s],
                     );
                 }
-                let _ = self.set_interface_disabled(&vlan.name, vlan.disabled);
+                let _ = self.set_link_state(&vlan.name, vlan.disabled);
             }
             let restored_bridges: Vec<String> =
                 snapshot.bridges.iter().map(|b| b.name.clone()).collect();
@@ -3068,11 +3074,11 @@ pub mod native {
                 .filter(|a| !a.disabled)
                 .map(|a| (a.interface.clone(), a.address.clone()))
                 .collect();
-            if let Ok(current_addrs) = self.kernel_ipv4_addresses() {
-                for (iface, cidr, _) in current_addrs {
-                    if !desired_addrs.contains(&(iface.clone(), cidr.clone())) {
-                        let _ = self.del_kernel_ip(&iface, &cidr);
-                    }
+            // Only remove addresses this backend configured: kernel-only ones are dynamic.
+            for a in self.shadow.list_addresses() {
+                if !a.disabled && !desired_addrs.contains(&(a.interface.clone(), a.address.clone()))
+                {
+                    let _ = self.del_kernel_ip(&a.interface, &a.address);
                 }
             }
             for a in &snapshot.addresses {
@@ -3179,7 +3185,7 @@ pub mod native {
                     }
                 }
                 for name in disabled_ifaces {
-                    let _ = self.set_interface_disabled(&name, true);
+                    let _ = self.set_link_state(&name, true);
                 }
 
                 // [E-08] Replay non-default interface MTUs, VRFs, IPv6 addresses, IPv6 routes,
@@ -3222,82 +3228,131 @@ pub mod native {
                         );
                     }
                 }
-                for a6 in &snap_after.ipv6_addresses {
-                    if !a6.disabled && !a6.address.is_empty() && !a6.interface.is_empty() {
-                        Self::run_cmd_best_effort(
-                            ip,
-                            &["-6", "addr", "replace", &a6.address, "dev", &a6.interface],
-                        );
-                    }
-                }
-                for r6 in &snap_after.ipv6_routes {
-                    if !r6.disabled && !r6.dst_address.is_empty() && !r6.gateway.is_empty() {
-                        let metric = r6.distance.max(1).to_string();
-                        let dst = if r6.dst_address == "::/0" {
-                            "default"
-                        } else {
-                            r6.dst_address.as_str()
-                        };
-                        if r6.gateway.parse::<std::net::Ipv6Addr>().is_ok() {
-                            Self::run_cmd_best_effort(
-                                ip,
-                                &[
-                                    "-6",
-                                    "route",
-                                    "replace",
-                                    dst,
-                                    "via",
-                                    &r6.gateway,
-                                    "metric",
-                                    &metric,
-                                ],
-                            );
-                        } else {
-                            Self::run_cmd_best_effort(
-                                ip,
-                                &[
-                                    "-6",
-                                    "route",
-                                    "replace",
-                                    dst,
-                                    "dev",
-                                    &r6.gateway,
-                                    "metric",
-                                    &metric,
-                                ],
-                            );
-                        }
-                    }
-                }
-                for arp in &snap_after.arp_entries {
-                    if !arp.disabled
-                        && !arp.dynamic
-                        && !arp.address.is_empty()
-                        && !arp.mac_address.is_empty()
-                        && !arp.interface.is_empty()
-                    {
-                        Self::run_cmd_best_effort(
-                            ip,
-                            &[
-                                "neigh",
-                                "replace",
-                                &arp.address,
-                                "lladdr",
-                                &arp.mac_address,
-                                "dev",
-                                &arp.interface,
-                                "nud",
-                                "permanent",
-                            ],
-                        );
-                    }
-                }
+                self.replay_static_l3();
             }
             res
         }
     }
 
     impl LinuxBackend {
+        fn set_link_state(&mut self, name: &str, disabled: bool) -> Result<(), String> {
+            let resolved = self.resolve_interface_name(name)?;
+            let index = self.find_ifindex(&resolved)?;
+            let handle = self.handle.clone();
+            self.run_nl(async move {
+                let req = handle.link().set(index);
+                let req = if disabled { req.down() } else { req.up() };
+                req.execute()
+                    .await
+                    .map_err(|e| format!("netlink link state failed: {e}"))
+            })?;
+            let _ = self.shadow.set_interface_disabled(&resolved, disabled);
+            Ok(())
+        }
+
+        /// Put configured addresses, static routes, and static ARP entries that are missing back
+        /// into the kernel. Linux drops most of them whenever a link goes down and does not bring
+        /// them back, and on boot they cannot be installed before tunnels such as WireGuard exist.
+        fn replay_static_l3(&self) {
+            let ip = Self::ip_bin();
+            let live_addrs: BTreeSet<(String, String)> = self
+                .kernel_ipv4_addresses()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(iface, cidr, _)| (iface, cidr))
+                .collect();
+            for a in self.shadow.list_addresses() {
+                if !a.disabled && !live_addrs.contains(&(a.interface.clone(), a.address.clone())) {
+                    let peer = (!a.network.is_empty()).then_some(a.network.as_str());
+                    let _ = self.add_kernel_ipv4(&a.interface, &a.address, peer);
+                }
+            }
+            let live: BTreeSet<(String, String)> = self
+                .kernel_ipv4_routes()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.dst_address, r.gateway))
+                .collect();
+            for r in self.shadow.list_routes() {
+                if !r.disabled
+                    && !r.dynamic
+                    && !live.contains(&(r.dst_address.clone(), r.gateway.clone()))
+                {
+                    let _ = self.add_kernel_route_v4(&r.dst_address, &r.gateway, r.distance);
+                }
+            }
+            for a6 in self.shadow.list_ipv6_addresses() {
+                if !a6.disabled && !a6.address.is_empty() && !a6.interface.is_empty() {
+                    Self::run_cmd_best_effort(
+                        ip,
+                        &["-6", "addr", "replace", &a6.address, "dev", &a6.interface],
+                    );
+                }
+            }
+            for r6 in self.shadow.list_ipv6_routes() {
+                if !r6.disabled && !r6.dst_address.is_empty() && !r6.gateway.is_empty() {
+                    let metric = r6.distance.max(1).to_string();
+                    let dst = if r6.dst_address == "::/0" {
+                        "default"
+                    } else {
+                        r6.dst_address.as_str()
+                    };
+                    if r6.gateway.parse::<std::net::Ipv6Addr>().is_ok() {
+                        Self::run_cmd_best_effort(
+                            ip,
+                            &[
+                                "-6",
+                                "route",
+                                "replace",
+                                dst,
+                                "via",
+                                &r6.gateway,
+                                "metric",
+                                &metric,
+                            ],
+                        );
+                    } else {
+                        Self::run_cmd_best_effort(
+                            ip,
+                            &[
+                                "-6",
+                                "route",
+                                "replace",
+                                dst,
+                                "dev",
+                                &r6.gateway,
+                                "metric",
+                                &metric,
+                            ],
+                        );
+                    }
+                }
+            }
+            for arp in self.shadow.list_arp() {
+                if !arp.disabled
+                    && !arp.dynamic
+                    && !arp.address.is_empty()
+                    && !arp.mac_address.is_empty()
+                    && !arp.interface.is_empty()
+                {
+                    Self::run_cmd_best_effort(
+                        ip,
+                        &[
+                            "neigh",
+                            "replace",
+                            &arp.address,
+                            "lladdr",
+                            &arp.mac_address,
+                            "dev",
+                            &arp.interface,
+                            "nud",
+                            "permanent",
+                        ],
+                    );
+                }
+            }
+        }
+
         fn parse_bridge_vlan_show(raw: &str, dev: &str) -> BTreeMap<u16, (bool, bool)> {
             let mut map = BTreeMap::new();
             for line in raw.lines() {

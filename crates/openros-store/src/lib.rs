@@ -100,6 +100,8 @@ impl ConfigStore {
             ));
         }
         let mut state = parsed.state;
+        // Older versions persisted DHCP/PPP addresses, which then came back as permanent ones.
+        state.addresses.retain(|a| !a.dynamic);
         // Migrate legacy firewall rules that persisted transient `place-before` parameters.
         for rule in &mut state.firewall_rules {
             rule.params.remove("place-before");
@@ -135,9 +137,11 @@ impl ConfigStore {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
 
+        let mut state = snapshot.clone();
+        state.addresses.retain(|a| !a.dynamic);
         let payload = PersistedConfig {
             schema_version: CURRENT_SCHEMA_VERSION,
-            state: snapshot.clone(),
+            state,
         };
         let encoded = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("failed to serialize config: {e}"))?;
@@ -287,6 +291,41 @@ mod tests {
         store.save(&snap).unwrap();
         let loaded = store.load().unwrap().expect("config should exist");
         assert_eq!(loaded, snap);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dynamic_addresses_are_not_persisted() {
+        let dir =
+            std::env::temp_dir().join(format!("openros-store-dynamic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ConfigStore::new(dir.join("config.json"));
+
+        let mut backend = MockBackend::new();
+        backend
+            .add_address("192.168.88.1/24".into(), "ether1".into(), "LAN".into())
+            .unwrap();
+        let mut snap = backend.snapshot();
+        let mut lease = snap.addresses[0].clone();
+        lease.id = "*D1".into();
+        lease.address = "10.9.9.50/24".into();
+        lease.dynamic = true;
+        snap.addresses.push(lease);
+
+        store.save(&snap).unwrap();
+        let raw = fs::read_to_string(store.path()).unwrap();
+        assert!(!raw.contains("10.9.9.50"));
+
+        // A config written by an older version still holds the dynamic entry.
+        let legacy = PersistedConfig {
+            schema_version: CURRENT_SCHEMA_VERSION,
+            state: snap,
+        };
+        fs::write(store.path(), serde_json::to_string(&legacy).unwrap()).unwrap();
+        let loaded = store.load().unwrap().unwrap();
+        assert_eq!(loaded.addresses.len(), 1);
+        assert_eq!(loaded.addresses[0].address, "192.168.88.1/24");
 
         let _ = fs::remove_dir_all(&dir);
     }
