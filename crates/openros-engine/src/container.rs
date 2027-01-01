@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value as JsonValue, json};
@@ -620,6 +620,45 @@ pub fn realm_allows_credentials(realm: &str, registry: &str) -> bool {
     false
 }
 
+/// A `curl -K` line. The value is quoted so that it cannot add options.
+fn curl_config(option: &str, value: &str) -> String {
+    let mut quoted = String::new();
+    for c in value.chars() {
+        match c {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            _ => quoted.push(c),
+        }
+    }
+    format!("{option} = \"{quoted}\"\n")
+}
+
+/// The `-K` line that sends `token`. curl leaves this header out when a redirect goes to
+/// another host.
+fn bearer_config(token: Option<&str>) -> String {
+    token.map_or_else(String::new, |t| {
+        curl_config("header", &format!("Authorization: Bearer {t}"))
+    })
+}
+
+/// Run a curl that was given `-K -`, passing `secrets` on stdin so that they never appear
+/// in the process list.
+fn run_curl(cmd: &mut Command, secrets: &str, stdout: Stdio) -> std::io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(stdout)
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A curl that gives up early closes the pipe; its status says why.
+        let _ = std::io::Write::write_all(&mut stdin, secrets.as_bytes());
+    }
+    child.wait_with_output()
+}
+
 fn fetch_registry_token(
     curl: &str,
     registry: &str,
@@ -684,12 +723,13 @@ fn fetch_registry_token(
         "--max-time",
         "20",
     ]);
+    let mut secrets = String::new();
     // OR-61: Only transmit Basic Auth credentials if `realm` belongs to the configured registry.
     if !user.is_empty() && realm_allows_credentials(&realm, registry) {
-        cmd.args(["-u", &format!("{user}:{pass}")]);
+        secrets = curl_config("user", &format!("{user}:{pass}"));
     }
-    cmd.args(["--", &token_url]);
-    let out = cmd.output().ok()?;
+    cmd.args(["-K", "-", "--", &token_url]);
+    let out = run_curl(&mut cmd, &secrets, Stdio::piped()).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -697,6 +737,8 @@ fn fetch_registry_token(
     v.get("token")
         .or_else(|| v.get("access_token"))
         .and_then(|t| t.as_str())
+        // It goes into a request header; a line break would add another one.
+        .filter(|t| !t.chars().any(char::is_control))
         .map(String::from)
 }
 
@@ -721,12 +763,8 @@ fn curl_get_json(
         "-H",
         &format!("Accept: {accept}"),
     ]);
-    if let Some(t) = token {
-        cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
-    }
-    cmd.arg(url);
-    let out = cmd
-        .output()
+    cmd.args(["-K", "-", "--", url]);
+    let out = run_curl(&mut cmd, &bearer_config(token), Stdio::piped())
         .map_err(|e| format!("failed to run curl: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1108,12 +1146,11 @@ fn pull_remote_image(
                 "--max-time",
                 "300",
             ]);
-            if let Some(t) = token.as_deref() {
-                cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
-            }
-            cmd.args(["--", &blob_url]);
+            cmd.args(["-K", "-", "--", &blob_url]);
             let _ = fs::remove_file(&tmp_path);
-            let out = crate::downloader::save_stdout(&mut cmd, &tmp_path)
+            // The daemon opens the file, so curl needs no write access to the cache.
+            let out = fs::File::create_new(&tmp_path)
+                .and_then(|file| run_curl(&mut cmd, &bearer_config(token.as_deref()), file.into()))
                 .map_err(|e| format!("failed to run curl for layer: {e}"))?;
             if !out.status.success() {
                 let _ = fs::remove_file(&tmp_path);
@@ -1377,6 +1414,19 @@ pub fn repull_container(spec: ContainerSpec) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curl_config_values_stay_one_option() {
+        assert_eq!(
+            curl_config("user", "a:b\"c\\d\noutput = x"),
+            "user = \"a:b\\\"c\\\\d\\noutput = x\"\n"
+        );
+        assert_eq!(bearer_config(None), "");
+        assert_eq!(
+            bearer_config(Some("t0k")),
+            "header = \"Authorization: Bearer t0k\"\n"
+        );
+    }
 
     #[cfg(unix)]
     #[test]
