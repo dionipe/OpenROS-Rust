@@ -913,11 +913,73 @@ pub fn render_nftables_resilient(state: &StateSnapshot) -> Result<(String, Vec<S
     render_nftables_inner(state, true)
 }
 
+/// Jump rules whose target chain can jump back to the source chain. nftables
+/// refuses to load a ruleset with looping chains, so rendering one would fail
+/// the whole firewall apply instead of just the offending rule.
+fn cyclic_jump_rules(state: &StateSnapshot) -> Vec<(String, String)> {
+    type Node<'a> = (&'a str, &'a str);
+    let mut edges: BTreeMap<Node<'_>, Vec<Node<'_>>> = BTreeMap::new();
+    let mut jumps: Vec<(&FirewallRuleRecord, Node<'_>, Node<'_>)> = Vec::new();
+    for rule in state.firewall_rules.iter().filter(|r| !r.disabled) {
+        if rule.action != "jump"
+            || !matches!(rule.table.as_str(), "filter" | "mangle" | "raw" | "nat")
+        {
+            continue;
+        }
+        let Some(target) = rule.params.get("jump-target") else {
+            continue;
+        };
+        let from = (rule.table.as_str(), rule.chain.as_str());
+        let to = (rule.table.as_str(), target.as_str());
+        edges.entry(from).or_default().push(to);
+        jumps.push((rule, from, to));
+    }
+    // A jump edge is cyclic when its target can reach its source again.
+    // Chain counts are small, so plain iterative reachability is plenty and
+    // avoids recursion depth surprises on hostile configs.
+    let reaches = |start: Node<'_>, goal: Node<'_>| -> bool {
+        let mut seen: BTreeSet<Node<'_>> = BTreeSet::new();
+        let mut stack = vec![start];
+        while let Some(node) = stack.pop() {
+            if node == goal {
+                return true;
+            }
+            if seen.insert(node)
+                && let Some(next) = edges.get(&node)
+            {
+                stack.extend(next.iter().copied());
+            }
+        }
+        false
+    };
+    jumps
+        .into_iter()
+        .filter(|&(_, from, to)| reaches(to, from))
+        .map(|(rule, from, to)| {
+            (
+                rule.id.clone(),
+                format!(
+                    "jump loop in {} table: chain '{}' jumps to '{}', which jumps back",
+                    from.0, from.1, to.1
+                ),
+            )
+        })
+        .collect()
+}
+
 fn render_nftables_inner(
     state: &StateSnapshot,
     skip_invalid: bool,
 ) -> Result<(String, Vec<String>), String> {
     let mut warnings: Vec<String> = Vec::new();
+    let cyclic = cyclic_jump_rules(state);
+    if !skip_invalid && let Some((id, msg)) = cyclic.first() {
+        return Err(format!("{msg} (rule '{id}')"));
+    }
+    let cyclic_ids: BTreeSet<&str> = cyclic.iter().map(|(id, _)| id.as_str()).collect();
+    for (id, msg) in &cyclic {
+        warnings.push(format!("skipped {msg} (rule '{id}')"));
+    }
     let mut sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in &state.address_lists {
         if entry.disabled {
@@ -1084,6 +1146,9 @@ fn render_nftables_inner(
             .iter()
             .filter(|r| !r.disabled && r.table == *tbl && r.chain == *ch)
         {
+            if cyclic_ids.contains(rule.id.as_str()) {
+                continue;
+            }
             match compile_rule_expr(rule, state, &defined_sets) {
                 Ok(expr) => out.push_str(&format!("    {expr}\n")),
                 Err(e) if skip_invalid => warnings.push(format!(
@@ -1106,6 +1171,9 @@ fn render_nftables_inner(
             .iter()
             .filter(|r| !r.disabled && r.table == table && r.chain == ros_chain)
         {
+            if cyclic_ids.contains(rule.id.as_str()) {
+                continue;
+            }
             match compile_rule_expr(rule, state, &defined_sets) {
                 Ok(expr) => out.push_str(&format!("    {expr}\n")),
                 Err(e) if skip_invalid => warnings.push(format!(
@@ -1246,6 +1314,9 @@ fn render_nftables_inner(
             .iter()
             .filter(|r| !r.disabled && r.table == "nat" && r.chain == *ch)
         {
+            if cyclic_ids.contains(rule.id.as_str()) {
+                continue;
+            }
             match compile_rule_expr(rule, state, &defined_sets) {
                 Ok(expr) => out.push_str(&format!("    {expr}\n")),
                 Err(e) if skip_invalid => warnings.push(format!(
@@ -1267,6 +1338,9 @@ fn render_nftables_inner(
             .iter()
             .filter(|r| !r.disabled && r.table == "nat" && r.chain == ros_chain)
         {
+            if cyclic_ids.contains(rule.id.as_str()) {
+                continue;
+            }
             match compile_rule_expr(rule, state, &defined_sets) {
                 Ok(expr) => out.push_str(&format!("    {expr}\n")),
                 Err(e) if skip_invalid => warnings.push(format!(
@@ -2518,6 +2592,74 @@ mod tests {
         let sample_json = r#"{"nftables":[{"rule":{"table":"openros","comment":"*1","expr":[{"counter":{"packets":42,"bytes":4096}}]}}]}"#;
         let cnt = parse_nft_counters_json(sample_json);
         assert_eq!(cnt.get("*1"), Some(&(42, 4096)));
+    }
+
+    #[test]
+    fn jump_loop_between_custom_chains_is_rejected_not_rendered() {
+        let mut backend = MockBackend::new();
+        let jump = |target: &str| {
+            let mut p = BTreeMap::new();
+            p.insert("jump-target".into(), target.into());
+            p
+        };
+        // Entry jump into the loop, then a -> b -> a, plus a self-jump in b.
+        backend
+            .add_firewall_rule(
+                "filter",
+                "input".into(),
+                "jump".into(),
+                jump("loop-a"),
+                String::new(),
+            )
+            .unwrap();
+        backend
+            .add_firewall_rule(
+                "filter",
+                "loop-a".into(),
+                "jump".into(),
+                jump("loop-b"),
+                String::new(),
+            )
+            .unwrap();
+        backend
+            .add_firewall_rule(
+                "filter",
+                "loop-b".into(),
+                "jump".into(),
+                jump("loop-a"),
+                String::new(),
+            )
+            .unwrap();
+        backend
+            .add_firewall_rule(
+                "filter",
+                "loop-b".into(),
+                "jump".into(),
+                jump("loop-b"),
+                String::new(),
+            )
+            .unwrap();
+        backend
+            .add_firewall_rule(
+                "filter",
+                "loop-a".into(),
+                "accept".into(),
+                BTreeMap::new(),
+                String::new(),
+            )
+            .unwrap();
+
+        // nftables refuses to load a ruleset whose chains jump in a loop, so
+        // rendering one would take the whole firewall down at apply time.
+        let err = render_nftables(&backend.snapshot()).unwrap_err();
+        assert!(err.contains("loop"), "unexpected error: {err}");
+
+        // Resilient rendering keeps the rest of the firewall enforced: the
+        // cyclic jumps are skipped with warnings, entry jump and accept stay.
+        let (script, warnings) = render_nftables_resilient(&backend.snapshot()).unwrap();
+        assert!(warnings.iter().any(|w| w.contains("loop")), "{warnings:?}");
+        assert_eq!(script.matches("jump usr_filter_").count(), 1, "{script}");
+        assert!(script.contains("counter accept"), "{script}");
     }
 
     #[test]
