@@ -846,6 +846,15 @@ fn find_tc() -> Option<&'static str> {
         .map(|v| v as _)
 }
 
+/// OR-45: Validate all Simple Queues, Queue Trees, and Queue Types before persisting or mutating tc.
+pub fn validate_qos_config(
+    simple: &[SimpleQueue],
+    tree: &[TreeQueue],
+    types: &[QueueType],
+) -> Result<(), String> {
+    render_tc_batch("eth0", simple, tree, types).map(|_| ())
+}
+
 /// Apply all Simple Queues, Queue Trees, and Queue Types to live Linux interfaces via `tc`.
 pub fn apply_tc_qos(
     ifaces: &[String],
@@ -856,13 +865,17 @@ pub fn apply_tc_qos(
     let Some(tc) = find_tc() else {
         return Ok(());
     };
+    // OR-45: Pre-render all interface tc batches BEFORE deleting any existing qdisc so a single
+    // invalid queue parameter never wipes shaping on any interface.
+    let mut rendered: Vec<(&str, String)> = Vec::new();
     for iface in ifaces {
         if iface == "lo" || iface.is_empty() {
             continue;
         }
-        // Render first: a configuration error must not tear down the
-        // shaping that is currently enforcing limits on this interface.
         let batch = render_tc_batch(iface, simple, tree, types)?;
+        rendered.push((iface.as_str(), batch));
+    }
+    for (iface, batch) in rendered {
         // Always clear previous root/ingress qdisc cleanly (ignore errors if none existed)
         let _ = Command::new(tc)
             .args(["qdisc", "del", "dev", iface, "root"])
