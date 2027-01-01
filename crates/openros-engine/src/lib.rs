@@ -15213,10 +15213,14 @@ fn read_iface_runtime_stats(iface: &str) -> (u64, u64, String) {
 }
 
 fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
-    let mut rows = Vec::new();
     let Ok(text) = std::fs::read_to_string("/proc/net/nf_conntrack") else {
-        return rows;
+        return Vec::new();
     };
+    parse_kernel_conntrack(&text)
+}
+
+fn parse_kernel_conntrack(text: &str) -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
     for line in text.lines().take(200) {
         let toks: Vec<&str> = line.split_whitespace().collect();
         if toks.len() < 6 {
@@ -15228,37 +15232,85 @@ fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
         let mut dst_ip = "";
         let mut sport = "";
         let mut dport = "";
+        let mut reply_src_ip = "";
+        let mut reply_dst_ip = "";
+        let mut reply_sport = "";
+        let mut reply_dport = "";
+        let mut icmp_id = "";
+        let mut orig_packets: u64 = 0;
+        let mut orig_bytes: u64 = 0;
+        let mut repl_packets: u64 = 0;
+        let mut repl_bytes: u64 = 0;
+        let mut tuple_idx = 0u8; // 0 = original tuple, 1 = reply tuple
         let mut state = "";
         for &t in &toks[5..] {
-            if let Some(v) = t.strip_prefix("src=")
-                && src_ip.is_empty()
+            if let Some(v) = t.strip_prefix("src=") {
+                if tuple_idx == 0 && src_ip.is_empty() {
+                    src_ip = v;
+                } else if tuple_idx == 0 {
+                    tuple_idx = 1;
+                    reply_src_ip = v;
+                } else if reply_src_ip.is_empty() {
+                    reply_src_ip = v;
+                }
+            } else if let Some(v) = t.strip_prefix("dst=") {
+                if tuple_idx == 0 && dst_ip.is_empty() {
+                    dst_ip = v;
+                } else if tuple_idx == 0 {
+                    tuple_idx = 1;
+                    reply_dst_ip = v;
+                } else if reply_dst_ip.is_empty() {
+                    reply_dst_ip = v;
+                }
+            } else if let Some(v) = t.strip_prefix("sport=") {
+                if tuple_idx == 0 && sport.is_empty() {
+                    sport = v;
+                } else if tuple_idx == 0 {
+                    tuple_idx = 1;
+                    reply_sport = v;
+                } else if reply_sport.is_empty() {
+                    reply_sport = v;
+                }
+            } else if let Some(v) = t.strip_prefix("dport=") {
+                if tuple_idx == 0 && dport.is_empty() {
+                    dport = v;
+                } else if tuple_idx == 0 {
+                    tuple_idx = 1;
+                    reply_dport = v;
+                } else if reply_dport.is_empty() {
+                    reply_dport = v;
+                }
+            } else if let Some(v) = t.strip_prefix("packets=") {
+                if tuple_idx == 0 {
+                    orig_packets = v.parse().unwrap_or(0);
+                } else {
+                    repl_packets = v.parse().unwrap_or(0);
+                }
+            } else if let Some(v) = t.strip_prefix("bytes=") {
+                if tuple_idx == 0 {
+                    orig_bytes = v.parse().unwrap_or(0);
+                } else {
+                    repl_bytes = v.parse().unwrap_or(0);
+                }
+            } else if let Some(v) = t.strip_prefix("id=")
+                && icmp_id.is_empty()
             {
-                src_ip = v;
-            } else if let Some(v) = t.strip_prefix("dst=")
-                && dst_ip.is_empty()
-            {
-                dst_ip = v;
-            } else if let Some(v) = t.strip_prefix("sport=")
-                && sport.is_empty()
-            {
-                sport = v;
-            } else if let Some(v) = t.strip_prefix("dport=")
-                && dport.is_empty()
-            {
-                dport = v;
-            } else if matches!(
-                t,
-                "ESTABLISHED"
-                    | "SYN_SENT"
-                    | "SYN_RECV"
-                    | "TIME_WAIT"
-                    | "CLOSE_WAIT"
-                    | "FIN_WAIT"
-                    | "UNREPLIED"
-                    | "ASSURED"
-            ) && state.is_empty()
-            {
-                state = t;
+                icmp_id = v;
+            } else {
+                let st = t.trim_matches(['[', ']']);
+                if matches!(
+                    st,
+                    "ESTABLISHED"
+                        | "SYN_SENT"
+                        | "SYN_RECV"
+                        | "TIME_WAIT"
+                        | "CLOSE_WAIT"
+                        | "FIN_WAIT"
+                        | "UNREPLIED"
+                ) && state.is_empty()
+                {
+                    state = st;
+                }
             }
         }
         let mut row = BTreeMap::new();
@@ -15279,6 +15331,33 @@ fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
                 format!("{dst_ip}:{dport}")
             },
         );
+        if !reply_src_ip.is_empty() {
+            row.insert(
+                "reply-src-address".into(),
+                if reply_sport.is_empty() {
+                    reply_src_ip.into()
+                } else {
+                    format!("{reply_src_ip}:{reply_sport}")
+                },
+            );
+        }
+        if !reply_dst_ip.is_empty() {
+            row.insert(
+                "reply-dst-address".into(),
+                if reply_dport.is_empty() {
+                    reply_dst_ip.into()
+                } else {
+                    format!("{reply_dst_ip}:{reply_dport}")
+                },
+            );
+        }
+        if !icmp_id.is_empty() {
+            row.insert("icmp-id".into(), icmp_id.into());
+        }
+        row.insert("orig-packets".into(), orig_packets.to_string());
+        row.insert("orig-bytes".into(), orig_bytes.to_string());
+        row.insert("repl-packets".into(), repl_packets.to_string());
+        row.insert("repl-bytes".into(), repl_bytes.to_string());
         row.insert(
             "state".into(),
             if state.is_empty() { "active" } else { state }.into(),
@@ -15287,6 +15366,45 @@ fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
         rows.push(row);
     }
     rows
+}
+
+#[cfg(test)]
+mod conntrack_parse_tests {
+    use super::parse_kernel_conntrack;
+
+    #[test]
+    fn parses_orig_and_reply_counters() {
+        let text = "\
+ipv4     2 udp      17 29 src=172.18.0.3 dst=8.8.8.8 sport=36798 dport=53 packets=2 bytes=166 src=8.8.8.8 dst=172.18.0.3 sport=53 dport=36798 packets=1 bytes=40 mark=0 zone=0 use=2
+ipv4     2 icmp     1 29 src=192.168.44.2 dst=192.168.44.1 type=8 code=0 id=114 packets=60 bytes=3240 src=192.168.44.1 dst=192.168.44.2 type=0 code=0 id=114 packets=60 bytes=3240 mark=0 zone=0 use=2
+";
+        let rows = parse_kernel_conntrack(text);
+        assert_eq!(rows.len(), 2);
+        let r = &rows[0];
+        assert_eq!(r.get("protocol").map(String::as_str), Some("udp"));
+        assert_eq!(r.get("orig-bytes").map(String::as_str), Some("166"));
+        assert_eq!(r.get("repl-bytes").map(String::as_str), Some("40"));
+        assert_eq!(r.get("orig-packets").map(String::as_str), Some("2"));
+        assert_eq!(r.get("repl-packets").map(String::as_str), Some("1"));
+        assert_eq!(
+            r.get("reply-src-address").map(String::as_str),
+            Some("8.8.8.8:53")
+        );
+        assert_eq!(
+            r.get("reply-dst-address").map(String::as_str),
+            Some("172.18.0.3:36798")
+        );
+        assert_eq!(r.get("state").map(String::as_str), Some("active"));
+        let icmp = &rows[1];
+        assert_eq!(icmp.get("protocol").map(String::as_str), Some("icmp"));
+        assert_eq!(icmp.get("icmp-id").map(String::as_str), Some("114"));
+        assert_eq!(icmp.get("orig-bytes").map(String::as_str), Some("3240"));
+        assert_eq!(icmp.get("repl-bytes").map(String::as_str), Some("3240"));
+        assert_eq!(
+            icmp.get("reply-src-address").map(String::as_str),
+            Some("192.168.44.1")
+        );
+    }
 }
 
 fn read_wg_peer_dump() -> BTreeMap<(String, String), (String, u64, u64, u64)> {
@@ -16186,6 +16304,9 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
     ) && let Some(name) = fields.get("name").filter(|n| !n.is_empty())
     {
         validate_safe_object_name(table, name)?;
+    }
+    if table == "tool/proxy-lb" || table.starts_with("tool/proxy-lb/") {
+        proxy_lb::validate_fields(fields)?;
     }
     if table == "container/mounts"
         && let Some(src) = fields.get("src").filter(|s| !s.is_empty())

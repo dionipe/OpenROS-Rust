@@ -2466,6 +2466,12 @@ pub fn run_unified_daemon(
         {
             let eng = Arc::clone(&shared.engine);
             tokio::spawn(async move {
+                // [idpanyoet #46] Keyed by monitor *name*, not interface: two monitors watching
+                // the same interface within one tick must each track their own previous-total
+                // baseline. Keying by interface meant the second monitor processed in a tick
+                // would `.insert()` over the first monitor's fresh reading from moments earlier
+                // (not 2 seconds ago), so its own `prev` came back as essentially "now", always
+                // computing a near-zero bps and never firing.
                 let mut prev_bytes: BTreeMap<String, u64> = BTreeMap::new();
                 let mut monitors: BTreeMap<String, openros_ebpf::TrafficMonitor> = BTreeMap::new();
                 loop {
@@ -2527,7 +2533,7 @@ pub fn run_unified_daemon(
                         .and_then(|s| s.trim().parse().ok())
                         .unwrap_or(0);
                         let total = rx.saturating_add(tx);
-                        let prev = prev_bytes.insert(iface.clone(), total).unwrap_or(total);
+                        let prev = prev_bytes.insert(name.clone(), total).unwrap_or(total);
                         let bps = total.saturating_sub(prev).saturating_mul(4); // bytes/2s -> bits/s
                         let mon = monitors.entry(name.clone()).or_insert_with(|| {
                             openros_ebpf::TrafficMonitor::new(
@@ -2537,6 +2543,12 @@ pub fn run_unified_daemon(
                                 trig,
                             )
                         });
+                        // [idpanyoet #46] Apply the freshly re-read config on every tick instead
+                        // of only at creation -- `/tool traffic-monitor set` editing
+                        // threshold/trigger/interface previously had no effect until a daemon
+                        // restart, since `or_insert_with` never re-runs its closure for a name
+                        // already present in `monitors`.
+                        mon.update_config(iface.clone(), thr, trig);
                         if mon.observe(bps) {
                             let on_event = r.get("on-event").cloned().unwrap_or_default();
                             let mut g = eng.lock().expect("engine mutex poisoned");
