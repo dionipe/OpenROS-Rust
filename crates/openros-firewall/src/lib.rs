@@ -2415,14 +2415,21 @@ mod tests {
         row.insert("target".into(), "192.168.44.2/32".into());
         row.insert("max-limit".into(), "10000000/10000000".into());
         let mut state = backend.snapshot();
-        state.generic_tables.entry("queue/simple".into()).or_default().push(row);
+        state
+            .generic_tables
+            .entry("queue/simple".into())
+            .or_default()
+            .push(row);
         let out = render_nftables(&state).unwrap();
         assert!(
-            out.contains("ip saddr 192.168.44.2/32 counter meta mark set 0x71000011 comment \"sq-up-11\""),
+            out.contains(
+                "ip saddr 192.168.44.2/32 counter meta mark set 0x71000011 comment \"sq-up-11\""
+            ),
             "{out}"
         );
         assert!(
-            out.contains("chain sq_stats") && out.contains("ip daddr 192.168.44.2/32 counter comment \"sq-down-10\""),
+            out.contains("chain sq_stats")
+                && out.contains("ip daddr 192.168.44.2/32 counter comment \"sq-down-10\""),
             "{out}"
         );
     }

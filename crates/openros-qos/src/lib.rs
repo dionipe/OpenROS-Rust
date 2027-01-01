@@ -843,9 +843,7 @@ fn parse_nft_queue_counters_text(
                 "packets" => packets = toks.get(i + 1).and_then(|s| s.parse::<u64>().ok()),
                 "bytes" => bytes = toks.get(i + 1).and_then(|s| s.parse::<u64>().ok()),
                 "comment" => {
-                    tag = toks
-                        .get(i + 1)
-                        .map(|s| s.trim_matches('"').to_string());
+                    tag = toks.get(i + 1).map(|s| s.trim_matches('"').to_string());
                 }
                 _ => {}
             }
@@ -891,7 +889,11 @@ static RATE_SAMPLES: OnceLock<Mutex<BTreeMap<u16, ClassSample>>> = OnceLock::new
 const RATE_MIN_INTERVAL_SECS: f64 = 0.5;
 
 fn apply_rate_samples(totals: &mut BTreeMap<u16, TcClassStats>) {
-    let Some(lock) = RATE_SAMPLES.get_or_init(|| Mutex::new(BTreeMap::new())).lock().ok() else {
+    let Some(lock) = RATE_SAMPLES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .ok()
+    else {
         return;
     };
     let mut samples = lock;
@@ -1041,7 +1043,15 @@ table inet openros {
             lock.lock().unwrap().remove(&cid);
         }
         let mut first = BTreeMap::new();
-        first.insert(cid, TcClassStats { bytes: 1000, packets: 1, dropped: 0, rate_bps: 0 });
+        first.insert(
+            cid,
+            TcClassStats {
+                bytes: 1000,
+                packets: 1,
+                dropped: 0,
+                rate_bps: 0,
+            },
+        );
         apply_rate_samples(&mut first);
         assert_eq!(first[&cid].rate_bps, 0, "first sample has no baseline");
         {
@@ -1050,7 +1060,15 @@ table inet openros {
             m.get_mut(&cid).unwrap().at = Instant::now() - std::time::Duration::from_secs(2);
         }
         let mut second = BTreeMap::new();
-        second.insert(cid, TcClassStats { bytes: 3_000, packets: 3, dropped: 0, rate_bps: 0 });
+        second.insert(
+            cid,
+            TcClassStats {
+                bytes: 3_000,
+                packets: 3,
+                dropped: 0,
+                rate_bps: 0,
+            },
+        );
         apply_rate_samples(&mut second);
         let r = second[&cid].rate_bps;
         assert!((6_000..=12_000).contains(&r), "unexpected rate {r}");
@@ -1063,7 +1081,15 @@ table inet openros {
             m.get_mut(&cid).unwrap().at = Instant::now() - std::time::Duration::from_secs(2);
         }
         let mut third = BTreeMap::new();
-        third.insert(cid, TcClassStats { bytes: 100, packets: 1, dropped: 0, rate_bps: 0 });
+        third.insert(
+            cid,
+            TcClassStats {
+                bytes: 100,
+                packets: 1,
+                dropped: 0,
+                rate_bps: 0,
+            },
+        );
         apply_rate_samples(&mut third);
         assert_eq!(third[&cid].bytes, 3_100);
         assert_eq!(third[&cid].packets, 4);
