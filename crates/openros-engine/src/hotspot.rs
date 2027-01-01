@@ -27,7 +27,7 @@ pub fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-/// [F-22] Parse RouterOS duration strings (`5s`, `10m`, `1h`, `1d2h30m`, `00:05:00`, or plain seconds).
+/// [F-22] Parse RouterOS duration strings (`5s`, `10m`, `1h`, `1d2h30m`, `00:05:00`, `1d02:00:00`, or plain seconds).
 pub fn parse_duration_secs(raw: &str) -> u64 {
     let s = raw.trim();
     if s.is_empty() || s == "none" || s == "0" {
@@ -37,12 +37,49 @@ pub fn parse_duration_secs(raw: &str) -> u64 {
         return n;
     }
     if s.contains(':') {
-        let parts: Vec<u64> = s.split(':').filter_map(|p| p.parse::<u64>().ok()).collect();
-        return match parts.len() {
-            3 => parts[0] * 3600 + parts[1] * 60 + parts[2],
-            2 => parts[0] * 60 + parts[1],
-            _ => 0,
+        // Canonical RouterOS form prefixes whole weeks/days to the clock
+        // part, e.g. `1w2d03:04:05`; the digits before the first ':' are
+        // the hours (or minutes in the short `MM:SS` form).
+        let mut parts = s.split(':');
+        let Some(first) = parts.next() else {
+            return 0;
         };
+        let mut prefix = 0u64;
+        let mut cur = 0u64;
+        let mut had_digit = false;
+        for ch in first.chars() {
+            if let Some(d) = ch.to_digit(10) {
+                cur = cur.saturating_mul(10).saturating_add(d as u64);
+                had_digit = true;
+            } else if had_digit {
+                let mult = match ch {
+                    'w' | 'W' => 7 * 86_400,
+                    'd' | 'D' => 86_400,
+                    _ => return 0,
+                };
+                prefix = prefix.saturating_add(cur.saturating_mul(mult));
+                cur = 0;
+                had_digit = false;
+            } else {
+                return 0;
+            }
+        }
+        if !had_digit {
+            return 0;
+        }
+        let rest: Option<Vec<u64>> = parts.map(|p| p.parse::<u64>().ok()).collect();
+        let Some(rest) = rest else {
+            return 0;
+        };
+        let clock = match rest.len() {
+            2 => cur
+                .saturating_mul(3600)
+                .saturating_add(rest[0].saturating_mul(60))
+                .saturating_add(rest[1]),
+            1 => cur.saturating_mul(60).saturating_add(rest[0]),
+            _ => return 0,
+        };
+        return prefix.saturating_add(clock);
     }
     let mut total = 0u64;
     let mut cur = 0u64;
@@ -535,4 +572,23 @@ button{{width:100%;padding:11px;border-radius:8px;border:1px solid #7f1d1d;backg
         mac = html_esc(mac),
         uptime = uptime_secs,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_duration_secs_accepts_canonical_routeros_formats() {
+        assert_eq!(parse_duration_secs("1d02:00:00"), 93_600);
+        assert_eq!(parse_duration_secs("1w2d03:04:05"), 788_645);
+        assert_eq!(parse_duration_secs("01:00:00"), 3_600);
+        assert_eq!(parse_duration_secs("00:05:00"), 300);
+        assert_eq!(parse_duration_secs("1h30m"), 5_400);
+        assert_eq!(parse_duration_secs("90s"), 90);
+        assert_eq!(parse_duration_secs("45"), 45);
+        assert_eq!(parse_duration_secs("none"), 0);
+        assert_eq!(parse_duration_secs("bogus"), 0);
+        assert_eq!(parse_duration_secs("1x02:00:00"), 0);
+    }
 }

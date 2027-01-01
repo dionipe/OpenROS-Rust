@@ -328,42 +328,9 @@ pub fn render_freeradius_users(
     out
 }
 
-/// [F-19] Parse RouterOS duration strings (`1h`, `30m`, `1d2h30m`, `45s`, or plain seconds).
+/// [F-19] Parse RouterOS duration strings (`1h`, `30m`, `1d2h30m`, `45s`, `01:00:00`, `1d02:00:00`, or plain seconds).
 fn parse_routeros_duration_secs(raw: &str) -> u32 {
-    let s = raw.trim();
-    if s.is_empty() {
-        return 0;
-    }
-    if let Ok(n) = s.parse::<u32>() {
-        return n;
-    }
-    let mut total = 0u32;
-    let mut cur = 0u32;
-    let mut had_digit = false;
-    for ch in s.chars() {
-        if let Some(d) = ch.to_digit(10) {
-            cur = cur.saturating_mul(10).saturating_add(d);
-            had_digit = true;
-        } else if had_digit {
-            let mult = match ch {
-                'w' | 'W' => 7 * 86400,
-                'd' | 'D' => 86400,
-                'h' | 'H' => 3600,
-                'm' | 'M' => 60,
-                's' | 'S' => 1,
-                _ => return 0,
-            };
-            total = total.saturating_add(cur.saturating_mul(mult));
-            cur = 0;
-            had_digit = false;
-        } else {
-            return 0;
-        }
-    }
-    if had_digit {
-        total = total.saturating_add(cur);
-    }
-    total
+    crate::hotspot::parse_duration_secs(raw).min(u32::MAX as u64) as u32
 }
 
 /// [F-19] Parse RouterOS rate strings (`10M`, `512k`, `1G`, or plain bps).
@@ -712,5 +679,15 @@ mod tests {
         assert!(users_cfg.contains("Framed-Pool = \"ppp-pool\""));
         assert!(users_cfg.contains("bob Cleartext-Password := \"secret\""));
         assert!(users_cfg.contains("Framed-IP-Address = 10.50.0.22"));
+    }
+
+    #[test]
+    fn parse_routeros_duration_secs_accepts_canonical_routeros_formats() {
+        assert_eq!(parse_routeros_duration_secs("1d02:00:00"), 93_600);
+        assert_eq!(parse_routeros_duration_secs("1w2d03:04:05"), 788_645);
+        assert_eq!(parse_routeros_duration_secs("01:00:00"), 3_600);
+        assert_eq!(parse_routeros_duration_secs("1h30m"), 5_400);
+        assert_eq!(parse_routeros_duration_secs("90s"), 90);
+        assert_eq!(parse_routeros_duration_secs("bogus"), 0);
     }
 }
