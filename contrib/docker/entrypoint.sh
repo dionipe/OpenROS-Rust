@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-RW_DIR="${OPENROS_RW_DIR:-/rw}"
+RW_DIR="/rw"
 
 mkdir -p \
     "/run/openros-ssh/admin/.ssh" \
@@ -25,25 +25,28 @@ if [ -f /etc/shells ] && ! grep -qx '/bin/openrosd-ssh-shell' /etc/shells; then
     printf '%s\n' '/bin/openrosd-ssh-shell' >> /etc/shells
 fi
 
-# Self-signed WebFig HTTPS certificate (mirrors the appliance image builder).
-if [ ! -s /etc/openros/webfig.crt ] || [ ! -s /etc/openros/webfig.key ]; then
+# Self-signed WebFig HTTPS certificate, persisted on /rw (openrosd reads /rw first).
+if [ ! -s "$RW_DIR/etc/openros/webfig.crt" ] || [ ! -s "$RW_DIR/etc/openros/webfig.key" ]; then
     if command -v openssl >/dev/null 2>&1; then
         openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
             -subj "/CN=OpenROS-Rust" \
-            -keyout /etc/openros/webfig.key \
-            -out /etc/openros/webfig.crt >/dev/null 2>&1
-        chmod 600 /etc/openros/webfig.key
+            -keyout "$RW_DIR/etc/openros/webfig.key" \
+            -out "$RW_DIR/etc/openros/webfig.crt" >/dev/null 2>&1
+        chmod 600 "$RW_DIR/etc/openros/webfig.key"
     fi
+fi
+
+# Generate the Dropbear host key even when SSH is disabled initially, so enabling
+# it later from /ip service still gets a persistent identity.
+SSH_KEY="$RW_DIR/etc/dropbear/dropbear_ed25519_host_key"
+if [ ! -s "$SSH_KEY" ] && [ -x /usr/bin/dropbearkey ]; then
+    dropbearkey -t ed25519 -f "$SSH_KEY" >/dev/null 2>&1 || true
 fi
 
 # Native Dropbear SSH. Root login and blank passwords are disabled by default.
 # Set OPENROS_ENABLE_SSH=0 to run without SSH, or OPENROS_SSH_ALLOW_BLANK=1
 # only for a trusted local bootstrap network before setting an admin password.
 if [ "${OPENROS_ENABLE_SSH:-1}" = "1" ] && [ -x /sbin/dropbear ]; then
-    SSH_KEY="$RW_DIR/etc/dropbear/dropbear_ed25519_host_key"
-    if [ ! -s "$SSH_KEY" ] && [ -x /usr/bin/dropbearkey ]; then
-        dropbearkey -t ed25519 -f "$SSH_KEY" >/dev/null 2>&1 || true
-    fi
     DB_FLAGS="-F -E -R -w -p ${OPENROS_SSH_PORT:-22}"
     if [ ! -f "$RW_DIR/etc/openros/.admin-password-set" ] \
         && [ "${OPENROS_SSH_ALLOW_BLANK:-0}" = "1" ]; then

@@ -50,7 +50,7 @@ COPY contrib/docker/entrypoint.sh /usr/local/bin/openros-entrypoint
 RUN chmod 0755 /bin/openrosd /bin/openrosd-ssh-shell /usr/local/bin/openros-entrypoint \
     && mkdir -p /rw /run/openros-ssh/admin/.ssh /etc/openros/packages.d /etc/dropbear
 
-EXPOSE 22 80 443 8291 8728
+EXPOSE 22 53/udp 80 443 8291 8728 8729
 
 ENTRYPOINT ["/usr/local/bin/openros-entrypoint"]
 CMD ["openrosd", "serve"]

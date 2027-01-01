@@ -36,7 +36,7 @@ cd contrib/docker
 docker compose build
 ```
 
-`RUST_IMAGE` can be overridden with `--build-arg RUST_IMAGE=rust:1.90-bookworm`.
+`RUST_IMAGE` can be overridden with `--build-arg RUST_IMAGE=<tag>` to pin a different Rust builder image.
 The default image builds for the host's `x86_64` architecture; adjust the Rust
 target and base image for ARM hosts.
 
@@ -49,14 +49,17 @@ docker compose logs -f openros
 docker compose ps
 ```
 
-The example exposes the default service ports. If you change a port in
-`/ip service`, update the matching mapping in `docker-compose.yml`.
+The example exposes the default service ports on all interfaces. If you change
+a port in `/ip service`, update the matching mapping in `docker-compose.yml`.
+On an untrusted network, restrict the published ports to localhost (for example
+`"127.0.0.1:8291:8291"`) or firewall them on the host until the admin password
+is set.
 
 Persistent state is stored in `./rw` on the host:
 
 ```text
 rw/
-├── etc/openros/       # config.json, certificates, authorized_keys
+├── etc/openros/       # config.json, TLS certificates, authorized_keys
 ├── etc/dropbear/      # SSH host keys
 ├── files/             # RouterOS /file storage
 ├── packages/          # optional .orospkg packages
@@ -88,11 +91,9 @@ Environment options supported by `entrypoint.sh`:
 | `OPENROS_ENABLE_SSH` | `1` | Start Dropbear SSH inside the container |
 | `OPENROS_SSH_PORT` | `22` | Initial Dropbear port; `/ip service ssh` can change it at runtime |
 | `OPENROS_SSH_ALLOW_BLANK` | `0` | Allow blank-password SSH bootstrap; use only on a trusted network |
-| `OPENROS_TZ_OFFSET_MINUTES` | unset | Firewall `time=` timezone fallback (e.g. `420` for UTC+7); prefer `/system clock` |
-| `OPENROS_RW_DIR` | `/rw` | Persistent state directory |
 
-Do not mount `./rw` to a path different from `/rw` without also updating
-`OPENROS_CONFIG` and the compose volume target.
+Persistent state must be mounted at `/rw`; `openrosd` reads its config, keys,
+and marker files from that fixed path.
 
 ## Capabilities and networking
 
@@ -116,6 +117,12 @@ not installed here by default: FRR, BIRD 3, strongSwan, accel-ppp, `crun`, and
 the optional `.orospkg` package set. Those features remain available only if
 their binaries are added to the image; the core CLI, WinBox, WebFig, firewall,
 queues, WireGuard, and DNS features run without them.
+
+## Shutdown
+
+Compose sets `init: true` so PID 1 forwards `SIGTERM` to `openrosd`. Without an
+init process, `openrosd serve` does not install a signal handler and `docker stop`
+would wait for the grace period before `SIGKILL`.
 
 ## Healthcheck
 

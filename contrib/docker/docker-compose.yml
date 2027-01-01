@@ -5,6 +5,7 @@ services:
       dockerfile: contrib/docker/Dockerfile
     image: openros-rust:local
     container_name: openros
+    init: true
     restart: unless-stopped
     cap_add:
       - NET_ADMIN
