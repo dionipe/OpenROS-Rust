@@ -3514,6 +3514,11 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
     engine: &Arc<Mutex<Engine<B>>>,
     auth: &Arc<Mutex<AuthStore>>,
 ) -> io::Result<()> {
+    // This endpoint does not go through `handle_http_request`, so it repeats its Host check.
+    if let Err(resp) = validate_host_and_origin(req, engine) {
+        stream.write_all(&resp.to_wire_bytes()).await?;
+        return stream.flush().await;
+    }
     let actor = match authorize_rest_request(req, engine, auth, true) {
         Ok(canonical) => canonical,
         Err(resp) => {
@@ -4663,6 +4668,59 @@ mod tests {
                 body: Vec::new(),
             };
             assert_eq!(handle_http_request(&rest_req, &engine, &auth).status, 429);
+        });
+    }
+
+    #[test]
+    fn streaming_exec_rejects_foreign_host_and_origin() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+            engine
+                .lock()
+                .unwrap()
+                .execute("/system identity set name=edge1", "admin")
+                .unwrap();
+            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("secret123")));
+            for (host, origin, allowed) in [
+                ("192.168.88.1", Some("http://192.168.88.1"), true),
+                ("[fd00::1]", Some("http://[fd00::1]"), true),
+                ("[fd00::1]:8080", Some("http://[fd00::1]:8080"), true),
+                ("edge1", Some("http://edge1"), true),
+                ("192.168.88.1", None, true),
+                ("evil.example", Some("http://evil.example"), false),
+                ("evil.example", None, false),
+                ("192.168.88.1", Some("http://evil.example"), false),
+            ] {
+                let mut headers = BTreeMap::new();
+                headers.insert("host".into(), host.into());
+                if let Some(origin) = origin {
+                    headers.insert("origin".into(), origin.into());
+                }
+                // admin:secret123
+                headers.insert("authorization".into(), "Basic YWRtaW46c2VjcmV0MTIz".into());
+                headers.insert("x-openros-request".into(), "1".into());
+                let req = HttpRequest {
+                    method: "POST".into(),
+                    path: "/rest/exec/stream".into(),
+                    headers,
+                    body: br#"{"command":"/system identity print"}"#.to_vec(),
+                };
+                let mut buf = Vec::new();
+                handle_streaming_exec(&req, &mut buf, &engine, &auth)
+                    .await
+                    .unwrap();
+                let wire = String::from_utf8_lossy(&buf);
+                let status = if allowed {
+                    "HTTP/1.1 200 "
+                } else {
+                    "HTTP/1.1 403 "
+                };
+                assert!(wire.starts_with(status), "{host} {origin:?}: {wire}");
+            }
         });
     }
 
