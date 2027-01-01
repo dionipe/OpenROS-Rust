@@ -180,6 +180,20 @@ impl<B: SystemBackend> Engine<B> {
         self.backend.snapshot().management_tls_only
     }
 
+    /// Give this router its own HTTPS key when it has none. Boot goes on if that fails.
+    pub fn ensure_tls_certificate(&mut self) {
+        if !std::path::Path::new("/rw").is_dir() {
+            return;
+        }
+        let dir = std::path::Path::new(DEVICE_TLS_DIR);
+        if let Err(e) = make_self_signed(dir) {
+            self.record_log(
+                "system,error",
+                format!("no HTTPS certificate could be made ({e}); www-ssl and api-ssl may be off"),
+            );
+        }
+    }
+
     /// Tell the log about plaintext management that an older configuration leaves open.
     pub fn warn_open_plaintext_management(&mut self) {
         if self.management_tls_only() {
@@ -16709,6 +16723,79 @@ pub fn plaintext_lan_allowed(
         .is_some_and(|a| !a.is_empty() && !(tls_only && a == "0.0.0.0/0"))
 }
 
+/// Where a router keeps the certificate and key made for it, or installed by its administrator.
+const DEVICE_TLS_DIR: &str = "/rw/etc/openros";
+
+/// Write `webfig.crt` and `webfig.key` into `dir` unless either is already there: what is there
+/// may be the administrator's and is never replaced. A key shipped inside an image lives in
+/// `/etc/openros` and does not count.
+fn make_self_signed(dir: &std::path::Path) -> Result<(), String> {
+    let (cert, key) = (dir.join("webfig.crt"), dir.join("webfig.key"));
+    let (new_cert, new_key) = (dir.join("webfig.crt.new"), dir.join("webfig.key.new"));
+    let present = |p: &std::path::Path| std::fs::symlink_metadata(p).is_ok();
+    // Power was lost between the two renames of an earlier start.
+    if present(&key) && !present(&cert) && present(&new_cert) {
+        return std::fs::rename(&new_cert, &cert).map_err(|e| e.to_string());
+    }
+    if present(&cert) || present(&key) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&new_cert);
+    let _ = std::fs::remove_file(&new_key);
+    // The key file exists with its final mode before openssl writes into it.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(&new_key).map_err(|e| e.to_string())?;
+
+    // No config file (not every image has one), and a lifetime long enough that a clock still
+    // at its epoch on first boot gives a certificate that is valid once the time is set.
+    let mut child = std::process::Command::new("openssl")
+        .env("OPENSSL_CONF", "/dev/null")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "36500",
+        ])
+        .args(["-subj", "/CN=OpenROS-Rust"])
+        .args(["-addext", "basicConstraints=critical,CA:TRUE"])
+        .arg("-keyout")
+        .arg(&new_key)
+        .arg("-out")
+        .arg(&new_cert)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("openssl: {e}"))?;
+    let mut waited = 0;
+    let status = loop {
+        match child.try_wait().map_err(|e| e.to_string())? {
+            Some(status) => break status,
+            None if waited >= 600 => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("openssl did not finish".into());
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+        waited += 1;
+    };
+    if !status.success() {
+        let _ = std::fs::remove_file(&new_cert);
+        let _ = std::fs::remove_file(&new_key);
+        return Err(format!("openssl: {status}"));
+    }
+    // On disk before they get their names: after a power cut an empty file would count as there.
+    for path in [&new_key, &new_cert] {
+        std::fs::File::open(path)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&new_key, &key).map_err(|e| e.to_string())?;
+    std::fs::rename(&new_cert, &cert).map_err(|e| e.to_string())
+}
+
 pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
     if let Some(raw_pw) = fields.get("password").cloned() {
         let was_hashed = openros_auth::is_stored_password_hash(&raw_pw);
@@ -16843,6 +16930,29 @@ mod tests {
             words.push(word);
         }
         words
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn device_certificate_is_private_and_never_replaces_one_already_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("openros-own-tls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        make_self_signed(&dir).unwrap();
+        let key = dir.join("webfig.key");
+        let mode = std::fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let first = std::fs::read(&key).unwrap();
+        make_self_signed(&dir).unwrap();
+        assert_eq!(std::fs::read(&key).unwrap(), first);
+
+        // An administrator's certificate waiting for its key stays as it is.
+        std::fs::remove_file(&key).unwrap();
+        std::fs::write(dir.join("webfig.crt"), "mine").unwrap();
+        make_self_signed(&dir).unwrap();
+        assert!(!key.exists());
+        assert_eq!(std::fs::read(dir.join("webfig.crt")).unwrap(), b"mine");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

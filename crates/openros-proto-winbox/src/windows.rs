@@ -13665,7 +13665,7 @@ verb 3\n"
             );
             let crt_candidates = [
                 g.files_dir().join("certs").join(format!("{cert_name}.crt")),
-                std::path::PathBuf::from("/etc/openros/webfig.crt"),
+                std::path::PathBuf::from(openros_engine::resolve_vpn_cert_paths("none").0),
             ];
             if let Some(pem) = crt_candidates
                 .iter()
