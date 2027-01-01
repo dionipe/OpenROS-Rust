@@ -11,6 +11,7 @@ use std::path::PathBuf;
 pub mod accel_ppp;
 pub mod cloud_init;
 pub mod container;
+mod downloader;
 pub mod hotspot;
 pub mod packages;
 pub mod proxy_lb;
@@ -4106,9 +4107,10 @@ impl<B: SystemBackend> Engine<B> {
                 } else {
                     "curl"
                 };
-                let mut cmd = std::process::Command::new(curl);
+                let mut cmd = downloader::command(curl);
                 // [J-10] Bound remote fetch time so stalled servers never lock the router indefinitely
                 cmd.args([
+                    "-q",
                     "-fsSL",
                     "--proto",
                     "=http,https",
@@ -4118,15 +4120,12 @@ impl<B: SystemBackend> Engine<B> {
                     "5",
                     "--max-time",
                     "30",
-                    "-o",
-                    &dst.to_string_lossy(),
                 ]);
                 if kv.get("check-certificate").map(String::as_str) == Some("no") {
                     cmd.arg("-k");
                 }
                 cmd.arg("--").arg(url);
-                let out = cmd
-                    .output()
+                let out = downloader::save_stdout(&mut cmd, &dst)
                     .map_err(|e| format!("failed to run {curl}: {e}"))?;
                 if !out.status.success() {
                     return Err(format!(
@@ -12933,8 +12932,9 @@ fn reload_adlists(
             } else {
                 "curl"
             };
-            let mut cmd = std::process::Command::new(curl);
+            let mut cmd = downloader::command(curl);
             cmd.args([
+                "-q",
                 "-fsSL",
                 "--proto",
                 "=http,https",

@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -179,18 +179,22 @@ fn run_curl_download_with_progress(
     args.push("600".into());
     args.push("-D".into());
     args.push(header_path.to_string_lossy().to_string());
-    args.push("-o".into());
-    args.push(part_path.to_string_lossy().to_string());
     push_url(&mut args, url)?;
 
     state.state = 2;
     state.status = format!("connecting to download {label}...");
     on_progress(state);
 
-    let mut child = Command::new(curl)
+    crate::downloader::create_writable(&header_path)
+        .map_err(|e| format!("create download header file failed: {e}"))?;
+    let part = fs::File::create(part_path).map_err(|e| {
+        let _ = fs::remove_file(&header_path);
+        format!("create {label} download failed: {e}")
+    })?;
+    let mut child = crate::downloader::command(curl)
         .args(&args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(part)
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| {
@@ -1060,7 +1064,7 @@ pub fn check_for_updates_with_progress(
     args.push("30".into());
     push_url(&mut args, &url)?;
 
-    let out = Command::new(curl)
+    let out = crate::downloader::command(curl)
         .args(&args)
         .output()
         .map_err(|e| format!("failed to run curl: {e}"))?;
@@ -1199,7 +1203,7 @@ fn verify_checksum(
         "--".into(),
         state.sha256_url.clone(),
     ]);
-    let out = Command::new(curl)
+    let out = crate::downloader::command(curl)
         .args(&args)
         .output()
         .map_err(|e| format!("failed to download SHA256SUMS: {e}"))?;
