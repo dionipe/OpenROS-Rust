@@ -1066,6 +1066,40 @@ fn ssh_passwd_hash_for_user(u: &BTreeMap<String, String>) -> String {
     openros_auth::hash_linux_sha512_crypt(pw)
 }
 
+/// Bits per second for one traffic monitor over the 2s sampling tick,
+/// measuring only the configured direction (`traffic=received` uses rx,
+/// anything else tx, matching the RouterOS default of transmitted).
+/// The baseline is keyed by monitor name and reset when the interface or
+/// direction changes, so counters from different sources are never
+/// compared against each other.
+fn traffic_monitor_bps(
+    prev_bytes: &mut BTreeMap<String, (String, String, u64)>,
+    name: &str,
+    iface: &str,
+    traffic: Option<&str>,
+    rx: u64,
+    tx: u64,
+) -> u64 {
+    let direction = if traffic == Some("received") {
+        "received"
+    } else {
+        "transmitted"
+    };
+    let total = if direction == "received" { rx } else { tx };
+    let prev = match prev_bytes.insert(
+        name.to_string(),
+        (iface.to_string(), direction.to_string(), total),
+    ) {
+        Some((prev_iface, prev_direction, prev_total))
+            if prev_iface == iface && prev_direction == direction =>
+        {
+            prev_total
+        }
+        _ => total,
+    };
+    total.saturating_sub(prev).saturating_mul(4) // bytes/2s -> bits/s
+}
+
 fn script_touches_user_mgmt(script: &str) -> bool {
     for raw_stmt in script.split([';', '\n']) {
         let normalized = raw_stmt.trim().trim_start_matches('/').replace('/', " ");
@@ -2472,7 +2506,7 @@ pub fn run_unified_daemon(
                 // would `.insert()` over the first monitor's fresh reading from moments earlier
                 // (not 2 seconds ago), so its own `prev` came back as essentially "now", always
                 // computing a near-zero bps and never firing.
-                let mut prev_bytes: BTreeMap<String, u64> = BTreeMap::new();
+                let mut prev_bytes: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
                 let mut monitors: BTreeMap<String, openros_ebpf::TrafficMonitor> = BTreeMap::new();
                 loop {
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2480,6 +2514,13 @@ pub fn run_unified_daemon(
                         let g = eng.lock().expect("engine mutex poisoned");
                         g.backend().list_generic("tool/traffic-monitor")
                     };
+                    let active: Vec<String> = rows
+                        .iter()
+                        .filter(|r| r.get("disabled").map(String::as_str) != Some("yes"))
+                        .filter_map(|r| r.get("name").cloned())
+                        .collect();
+                    prev_bytes.retain(|name, _| active.contains(name));
+                    monitors.retain(|name, _| active.contains(name));
                     if rows.is_empty() {
                         continue;
                     }
@@ -2532,9 +2573,14 @@ pub fn run_unified_daemon(
                         .ok()
                         .and_then(|s| s.trim().parse().ok())
                         .unwrap_or(0);
-                        let total = rx.saturating_add(tx);
-                        let prev = prev_bytes.insert(name.clone(), total).unwrap_or(total);
-                        let bps = total.saturating_sub(prev).saturating_mul(4); // bytes/2s -> bits/s
+                        let bps = traffic_monitor_bps(
+                            &mut prev_bytes,
+                            name,
+                            iface,
+                            r.get("traffic").map(String::as_str),
+                            rx,
+                            tx,
+                        );
                         let mon = monitors.entry(name.clone()).or_insert_with(|| {
                             openros_ebpf::TrafficMonitor::new(
                                 name.clone(),
@@ -3401,5 +3447,89 @@ mod tests {
         assert!(!script_touches_user_mgmt(
             "/log info message=\"user login\""
         ));
+    }
+
+    #[test]
+    fn traffic_monitor_measures_configured_direction_only() {
+        let mut prev: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
+        // First sample only sets the baseline.
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "rx-mon",
+                "ether1",
+                Some("received"),
+                1_000,
+                5_000
+            ),
+            0
+        );
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "tx-mon",
+                "ether1",
+                Some("transmitted"),
+                1_000,
+                5_000
+            ),
+            0
+        );
+        assert_eq!(
+            traffic_monitor_bps(&mut prev, "def-mon", "ether1", None, 1_000, 5_000),
+            0
+        );
+        // rx grows by 500, tx by 250 over the 2s tick: bps = delta * 4.
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "rx-mon",
+                "ether1",
+                Some("received"),
+                1_500,
+                5_250
+            ),
+            2_000
+        );
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "tx-mon",
+                "ether1",
+                Some("transmitted"),
+                1_500,
+                5_250
+            ),
+            1_000
+        );
+        // Absent traffic= defaults to transmitted, as on RouterOS.
+        assert_eq!(
+            traffic_monitor_bps(&mut prev, "def-mon", "ether1", None, 1_500, 5_250),
+            1_000
+        );
+        // Switching direction or interface resets the baseline instead of
+        // comparing counters from different sources.
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "rx-mon",
+                "ether1",
+                Some("transmitted"),
+                9_999,
+                5_250
+            ),
+            0
+        );
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "tx-mon",
+                "ether2",
+                Some("transmitted"),
+                0,
+                99_999
+            ),
+            0
+        );
     }
 }
