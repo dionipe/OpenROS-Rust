@@ -159,7 +159,7 @@ pub async fn serve_listener<B: SystemBackend + 'static>(
 ) -> io::Result<()> {
     let local = listener.local_addr()?;
     // OR-17: Cap concurrent WinBox connections and recover on transient accept errors (EMFILE/ENFILE).
-    let sem = Arc::new(tokio::sync::Semaphore::new(128));
+    let limiter = openros_engine::conn_limit::ConnLimiter::default();
     eprintln!("openros-winbox ({VERSION_BANNER}) listening on {local}");
     loop {
         let (stream, peer) = match listener.accept().await {
@@ -180,7 +180,7 @@ pub async fn serve_listener<B: SystemBackend + 'static>(
             drop(stream);
             continue;
         }
-        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+        let Some(permit) = limiter.try_acquire(peer.ip()) else {
             drop(stream);
             continue;
         };

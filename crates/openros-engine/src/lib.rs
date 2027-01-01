@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 pub mod accel_ppp;
 pub mod cloud_init;
+pub mod conn_limit;
 pub mod container;
 pub mod hotspot;
 pub mod packages;

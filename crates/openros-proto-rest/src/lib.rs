@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use base64::Engine as _;
 use openros_auth::{AuthStore, Policy};
 use openros_engine::Engine;
+use openros_engine::conn_limit::{ConnLimiter, PRE_AUTH_LIMIT, WRITE_STALL_LIMIT};
 use openros_sys::SystemBackend;
 use rustls::ServerConfig;
 use serde_json::{Value as JsonValue, json};
@@ -3224,10 +3225,11 @@ where
         )
     };
     if !enabled {
-        stream
-            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
-            .await?;
-        stream.flush().await?;
+        send(
+            &mut stream,
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -3331,15 +3333,22 @@ where
     const MAX_HEADER_BYTES: usize = 32 * 1024;
     const MAX_PREAUTH_BODY_BYTES: usize = 64 * 1024;
 
+    // Cleared only for a large upload whose credentials have been checked.
+    let mut deadline = Some(tokio::time::Instant::now() + PRE_AUTH_LIMIT);
+
     while raw.len() < max_bytes {
+        let mut wait = std::time::Duration::from_secs(15);
+        if let Some(end) = deadline {
+            wait = wait.min(end.saturating_duration_since(tokio::time::Instant::now()));
+            if wait.is_zero() {
+                return Ok(());
+            }
+        }
         // OR-17: Enforce read timeout so slowloris/stalled clients cannot hold FDs forever.
-        let n =
-            match tokio::time::timeout(std::time::Duration::from_secs(15), stream.read(&mut chunk))
-                .await
-            {
-                Ok(Ok(n)) => n,
-                _ => return Ok(()),
-            };
+        let n = match tokio::time::timeout(wait, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) => n,
+            _ => return Ok(()),
+        };
         if n == 0 {
             break;
         }
@@ -3350,8 +3359,7 @@ where
                 "Request Header Fields Too Large",
                 &json!({"error": 431, "message": "HTTP headers exceed 32 KiB limit"}),
             );
-            let _ = stream.write_all(&resp.to_wire_bytes()).await;
-            let _ = stream.flush().await;
+            let _ = send(&mut stream, &resp.to_wire_bytes()).await;
             return Ok(());
         }
         if expected_total.is_none()
@@ -3411,10 +3419,10 @@ where
                 );
                 if !preauth_ok {
                     let resp = HttpResponse::unauthorized();
-                    let _ = stream.write_all(&resp.to_wire_bytes()).await;
-                    let _ = stream.flush().await;
+                    let _ = send(&mut stream, &resp.to_wire_bytes()).await;
                     return Ok(());
                 }
+                deadline = None;
             }
             if head.starts_with("POST /rest/files/upload") {
                 max_bytes = MAX_UPLOAD_BYTES;
@@ -3427,8 +3435,7 @@ where
                     "Payload Too Large",
                     &json!({"error": 413, "message": format!("payload exceeds {} byte limit", max_bytes)}),
                 );
-                let _ = stream.write_all(&resp.to_wire_bytes()).await;
-                let _ = stream.flush().await;
+                let _ = send(&mut stream, &resp.to_wire_bytes()).await;
                 return Ok(());
             }
             expected_total = Some(total);
@@ -3448,8 +3455,7 @@ where
             "Bad Request",
             &json!({"error": 400, "message": "incomplete request body (connection closed before Content-Length bytes received)"}),
         );
-        let _ = stream.write_all(&resp.to_wire_bytes()).await;
-        let _ = stream.flush().await;
+        let _ = send(&mut stream, &resp.to_wire_bytes()).await;
         return Ok(());
     }
     if raw.is_empty() {
@@ -3473,8 +3479,7 @@ where
             &json!({"error": 400, "message": "malformed HTTP request"}),
         ),
     };
-    stream.write_all(&resp.to_wire_bytes()).await?;
-    stream.flush().await
+    send(&mut stream, &resp.to_wire_bytes()).await
 }
 
 struct ChildKillGuard(Arc<Mutex<Option<std::process::Child>>>);
@@ -3494,11 +3499,24 @@ async fn write_http_chunk<S: AsyncWriteExt + Unpin>(stream: &mut S, data: &[u8])
     if data.is_empty() {
         return Ok(());
     }
-    let hdr = format!("{:x}\r\n", data.len());
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.write_all(data).await?;
-    stream.write_all(b"\r\n").await?;
-    stream.flush().await
+    let mut frame = format!("{:x}\r\n", data.len()).into_bytes();
+    frame.extend_from_slice(data);
+    frame.extend_from_slice(b"\r\n");
+    send(stream, &frame).await
+}
+
+/// Write and flush, giving up on a peer that stops reading. TLS holds data back until the flush, so
+/// both are under the limit; the limit applies per piece, so a slow download still completes.
+async fn send<S: AsyncWriteExt + Unpin>(stream: &mut S, data: &[u8]) -> io::Result<()> {
+    for piece in data.chunks(16 * 1024) {
+        tokio::time::timeout(WRITE_STALL_LIMIT, async {
+            stream.write_all(piece).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    }
+    Ok(())
 }
 
 /// `true` when `/rest/exec/stream` will stream `cmd` live instead of returning one result.
@@ -3517,8 +3535,7 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
     let actor = match authorize_rest_request(req, engine, auth, true) {
         Ok(canonical) => canonical,
         Err(resp) => {
-            stream.write_all(&resp.to_wire_bytes()).await?;
-            return stream.flush().await;
+            return send(stream, &resp.to_wire_bytes()).await;
         }
     };
     if req.headers.get("x-openros-request").map(String::as_str) != Some("1") {
@@ -3527,8 +3544,7 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
             "Forbidden",
             &json!({"error": 403, "message": "Missing X-OpenROS-Request header"}),
         );
-        stream.write_all(&resp.to_wire_bytes()).await?;
-        return stream.flush().await;
+        return send(stream, &resp.to_wire_bytes()).await;
     }
     let Ok(val) = serde_json::from_slice::<JsonValue>(&req.body) else {
         let resp = HttpResponse::json(
@@ -3536,8 +3552,7 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
             "Bad Request",
             &json!({"error": 400, "message": "expected JSON {\"command\":\"...\"}"}),
         );
-        stream.write_all(&resp.to_wire_bytes()).await?;
-        return stream.flush().await;
+        return send(stream, &resp.to_wire_bytes()).await;
     };
     let cmd = val
         .get("command")
@@ -3560,8 +3575,7 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
     let hdr = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\n{live_hdr}Connection: close\r\n\r\n"
     );
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.flush().await?;
+    send(stream, hdr.as_bytes()).await?;
     if !is_mock
         && let Some(action) = openros_engine::packages::parse_update_stream_action(&cmd, &[])
     {
@@ -3650,8 +3664,7 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
         };
         if !allowed_stream {
             let _ = write_http_chunk(stream, b"error: not enough permissions\n").await;
-            let _ = stream.write_all(b"0\r\n\r\n").await;
-            let _ = stream.flush().await;
+            let _ = send(stream, b"0\r\n\r\n").await;
             return Ok(());
         }
         use std::io::Read;
@@ -3721,8 +3734,7 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
         }
     }
 
-    stream.write_all(b"0\r\n\r\n").await?;
-    stream.flush().await
+    send(stream, b"0\r\n\r\n").await
 }
 
 /// Start the async HTTP/HTTPS REST + WebFig server.
@@ -3735,7 +3747,7 @@ pub async fn serve_async<B: SystemBackend + 'static>(
     let listener = TcpListener::bind(addr).await?;
     let acceptor = tls.map(TlsAcceptor::from);
     // OR-17: Cap concurrent HTTP/HTTPS connections and recover on transient accept errors (EMFILE/ENFILE).
-    let sem = Arc::new(tokio::sync::Semaphore::new(128));
+    let limiter = ConnLimiter::default();
     eprintln!(
         "openros-rest ({}) listening on {addr}",
         if acceptor.is_some() { "HTTPS" } else { "HTTP" }
@@ -3749,7 +3761,7 @@ pub async fn serve_async<B: SystemBackend + 'static>(
                 continue;
             }
         };
-        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+        let Some(permit) = limiter.try_acquire(peer.ip()) else {
             drop(stream);
             continue;
         };
@@ -5310,5 +5322,48 @@ mod tests {
         // A query on a secret must not confirm a guessed value.
         let body = get("/rest/ip/ipsec/identity?secret=rahasia-uji-123");
         assert!(!body.contains("cabang"), "{body}");
+    }
+
+    #[test]
+    fn a_connection_is_not_held_by_dripping_headers_or_unread_replies() {
+        use tokio::io::AsyncWriteExt as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("secret123")));
+            let limit = std::time::Duration::from_secs(60);
+            let open = |room| {
+                let (client, server) = tokio::io::duplex(room);
+                let conn = tokio::spawn(handle_conn(
+                    server,
+                    "192.0.2.1".into(),
+                    "www",
+                    Arc::clone(&engine),
+                    Arc::clone(&auth),
+                ));
+                (client, conn)
+            };
+
+            // A header that never ends, each byte well inside the per-read limit.
+            let (mut client, conn) = open(1024);
+            tokio::spawn(async move {
+                while client.write_all(b"x").await.is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                }
+            });
+            assert!(tokio::time::timeout(limit, conn).await.is_ok(), "header");
+
+            // A peer that asks for a page and never reads it.
+            let (mut client, conn) = open(64);
+            client
+                .write_all(b"GET /webfig/ HTTP/1.1\r\n\r\n")
+                .await
+                .unwrap();
+            assert!(tokio::time::timeout(limit, conn).await.is_ok(), "reply");
+        });
     }
 }

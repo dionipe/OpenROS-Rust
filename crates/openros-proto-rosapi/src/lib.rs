@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use openros_auth::{AuthStore, Policy};
 use openros_engine::Engine;
+use openros_engine::conn_limit::{ConnLimiter, PRE_AUTH_LIMIT, WRITE_STALL_LIMIT};
 use openros_sys::SystemBackend;
 pub use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
@@ -255,7 +256,7 @@ pub async fn serve_async<B: SystemBackend + 'static>(
     );
     let svc_name = if acceptor.is_some() { "api-ssl" } else { "api" };
     // OR-17: Cap concurrent ROSAPI connections and recover on transient accept errors (EMFILE/ENFILE).
-    let sem = Arc::new(tokio::sync::Semaphore::new(128));
+    let limiter = ConnLimiter::default();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -276,7 +277,7 @@ pub async fn serve_async<B: SystemBackend + 'static>(
             drop(stream);
             continue;
         }
-        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+        let Some(permit) = limiter.try_acquire(peer.ip()) else {
             drop(stream);
             continue;
         };
@@ -708,6 +709,7 @@ where
         actor: String::from("anonymous"),
         peer_ip: peer_ip.to_string(),
     };
+    let login_deadline = tokio::time::Instant::now() + PRE_AUTH_LIMIT;
     loop {
         // OR-18: Tight pre-auth sentence caps (8 words, 1 KiB each, 15s login timeout).
         let (max_w, max_len, timeout_secs) = if state.logged_in {
@@ -715,18 +717,29 @@ where
         } else {
             (8, 1024, 15)
         };
-        let words = match tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            read_sentence_async_bounded(reader, max_w, max_len),
-        )
-        .await
-        {
-            Ok(Ok(Some(w))) => w,
-            Ok(Ok(None)) => break,
-            _ => break,
-        };
+        let mut wait = std::time::Duration::from_secs(timeout_secs);
+        if !state.logged_in {
+            // Sentences that arrive in time must not keep an anonymous session open.
+            wait = wait.min(login_deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if wait.is_zero() {
+                break;
+            }
+        }
+        let words =
+            match tokio::time::timeout(wait, read_sentence_async_bounded(reader, max_w, max_len))
+                .await
+            {
+                Ok(Ok(Some(w))) => w,
+                Ok(Ok(None)) => break,
+                _ => break,
+            };
         for frame in process_sentence(&words, &mut state, &engine, &auth) {
-            writer.write_all(&frame).await?;
+            tokio::time::timeout(WRITE_STALL_LIMIT, async {
+                writer.write_all(&frame).await?;
+                writer.flush().await
+            })
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         }
     }
     Ok(())
@@ -984,5 +997,33 @@ VRBXxqwszc80jfhtff4ua0W0T/YSrl+j1q2+XC/QnVjFIM7zJ81Hlp2c\n\
         );
         assert_eq!(replies[8], vec!["!done", ".tag=6"]);
         assert_eq!(replies[9], vec!["!done", ".tag=7"]);
+    }
+
+    #[test]
+    fn sentences_do_not_keep_an_anonymous_session_open() {
+        use tokio::io::AsyncWriteExt as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let backend = openros_sys::MockBackend::new();
+            let engine = Arc::new(Mutex::new(Engine::new(backend)));
+            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("secret123")));
+            let (mut client, server) = tokio::io::duplex(65536);
+            let (mut reader, mut writer) = tokio::io::split(server);
+            let session = handle_session_async(&mut reader, &mut writer, engine, auth);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    if client.write_all(&[2, b'/', b'x', 0]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(60), session).await;
+            assert!(ended.is_ok(), "anonymous session still open after 60 s");
+        });
     }
 }
