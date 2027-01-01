@@ -1469,31 +1469,56 @@ pub fn apply_cloud_init_and_default_dhcp(
     }
 
     // 3. OR-01: Default WAN-blocking input firewall on fresh installations (when no filter rules exist yet)
-    if engine.backend().list_firewall_rules("filter").is_empty() {
+    // Only a new or reset router gets it, so an upgrade keeps the saved ruleset as it is and rules
+    // removed by the administrator stay removed.
+    if engine.default_firewall_pending() {
+        let existing = engine.backend().list_firewall_rules("filter");
+        // Only default rules present means an earlier boot did not finish: start over.
+        let install = existing.iter().all(|r| r.comment.starts_with("defconf:"));
+        if install {
+            for _ in &existing {
+                engine.execute("/ip firewall filter remove 0", "boot")?;
+            }
+        }
         let mut installed = 0usize;
+        let mut failure = None;
         let base_rules = [
             "/ip firewall filter add chain=input connection-state=established,related,untracked action=accept comment=\"defconf: accept established,related,untracked\"",
             "/ip firewall filter add chain=input connection-state=invalid action=drop comment=\"defconf: drop invalid\"",
             "/ip firewall filter add chain=input protocol=icmp action=accept comment=\"defconf: accept ICMP\"",
             "/ip firewall filter add chain=input in-interface=lo action=accept comment=\"defconf: accept loopback\"",
         ];
-        for rule in base_rules {
-            if engine.execute(rule, "boot").is_ok() {
-                installed += 1;
+        for rule in base_rules.into_iter().filter(|_| install) {
+            match engine.execute(rule, "boot") {
+                Ok(_) => installed += 1,
+                Err(e) => failure = Some(e),
             }
         }
-        if let Some(iface) = wan_iface.as_ref() {
+        // With a single wired port that port is also the management path: never close it.
+        let wired_ports = live_ifaces
+            .iter()
+            .filter(|(n, _)| (n.starts_with("eth") || n.starts_with("en")) && !n.contains('.'))
+            .count();
+        if let Some(iface) = wan_iface.as_ref().filter(|_| install && wired_ports > 1) {
             let drop_wan = format!(
                 "/ip firewall filter add chain=input in-interface={iface} action=drop comment=\"defconf: drop all not coming from LAN\""
             );
-            if engine.execute(&drop_wan, "boot").is_ok() {
-                installed += 1;
+            match engine.execute(&drop_wan, "boot") {
+                Ok(_) => installed += 1,
+                Err(e) => failure = Some(e),
             }
         }
         if installed > 0 {
             actions.push(format!(
                 "default-firewall: installed {installed} defconf input protection rule(s)"
             ));
+        }
+        // Keep the marker until every rule is in place, so the next boot tries again.
+        match failure {
+            Some(e) => actions.push(format!(
+                "default-firewall: a rule could not be installed, retrying on the next boot: {e}"
+            )),
+            None => engine.finish_default_firewall()?,
         }
     }
 
@@ -1698,5 +1723,147 @@ users:
                 .any(|r| r.chain == "input" && r.action == "drop" && r.comment.contains("defconf")),
             "default input drop rule for WAN must exist: {rules:?}"
         );
+    }
+
+    fn boot(store: &std::path::Path, ports: usize) -> Engine<Box<dyn SystemBackend>> {
+        let mut mock = openros_sys::MockBackend::new();
+        let mut state = mock.snapshot();
+        state.interfaces.truncate(ports);
+        mock.restore(state).unwrap();
+        let backend: Box<dyn SystemBackend> = Box::new(mock);
+        let mut engine =
+            Engine::with_store(backend, openros_store::ConfigStore::new(store)).unwrap();
+        apply_cloud_init_and_default_dhcp(&mut engine).unwrap();
+        engine
+    }
+
+    fn temp_store(tag: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("openros-defconf-{tag}-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn filter_rules(engine: &Engine<Box<dyn SystemBackend>>) -> usize {
+        engine.backend().list_firewall_rules("filter").len()
+    }
+
+    #[test]
+    fn default_firewall_is_installed_once_on_a_new_install() {
+        let store = temp_store("once");
+        let first = filter_rules(&boot(&store, 2));
+        assert_eq!(first, 5);
+        assert_eq!(filter_rules(&boot(&store, 2)), first);
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn default_firewall_is_not_added_to_an_existing_configuration() {
+        let store = temp_store("upgrade");
+        let backend: Box<dyn SystemBackend> = Box::new(openros_sys::MockBackend::new());
+        // A configuration written by an earlier release has no pending flag.
+        openros_store::ConfigStore::new(&store)
+            .save(&backend.snapshot())
+            .unwrap();
+        assert_eq!(filter_rules(&boot(&store, 2)), 0);
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn default_firewall_rules_removed_by_the_admin_stay_removed() {
+        let store = temp_store("removed");
+        let mut engine = boot(&store, 2);
+        while filter_rules(&engine) > 0 {
+            engine
+                .execute("/ip firewall filter remove 0", "admin")
+                .unwrap();
+        }
+        assert_eq!(filter_rules(&boot(&store, 2)), 0);
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn default_firewall_never_closes_the_only_wired_port() {
+        let store = temp_store("one-port");
+        let engine = boot(&store, 1);
+        let rules = engine.backend().list_firewall_rules("filter");
+        assert!(
+            rules
+                .iter()
+                .all(|r| r.action != "drop" || !r.comment.contains("LAN")),
+            "{rules:?}"
+        );
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn default_firewall_returns_after_a_configuration_reset() {
+        let store = temp_store("reset");
+        let mut engine = boot(&store, 2);
+        engine
+            .execute("/system reset-configuration", "admin")
+            .unwrap();
+        assert_eq!(filter_rules(&engine), 0);
+        assert_eq!(filter_rules(&boot(&store, 2)), 5);
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn default_firewall_is_completed_after_an_interrupted_first_boot() {
+        let store = temp_store("interrupted");
+        let backend: Box<dyn SystemBackend> = Box::new(openros_sys::MockBackend::new());
+        let mut cut = Engine::with_store(backend, openros_store::ConfigStore::new(&store)).unwrap();
+        cut.execute(
+            "/ip firewall filter add chain=input protocol=icmp action=accept comment=\"defconf: accept ICMP\"",
+            "admin",
+        )
+        .unwrap();
+        let engine = boot(&store, 2);
+        assert_eq!(filter_rules(&engine), 5);
+        assert!(!engine.default_firewall_pending());
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn default_firewall_leaves_rules_written_before_the_first_boot() {
+        let store = temp_store("own-rules");
+        let backend: Box<dyn SystemBackend> = Box::new(openros_sys::MockBackend::new());
+        let mut first =
+            Engine::with_store(backend, openros_store::ConfigStore::new(&store)).unwrap();
+        first
+            .execute(
+                "/ip firewall filter add chain=input action=accept comment=mine",
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(filter_rules(&boot(&store, 2)), 1);
+        assert_eq!(filter_rules(&boot(&store, 2)), 1);
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn default_firewall_is_retried_after_a_failed_installation() {
+        let store = temp_store("retry");
+        let config = openros_store::ConfigStore::new(&store);
+        let rename_wan = |name: &str| {
+            let mut state = config.load().unwrap().unwrap();
+            state.interfaces[0].name = name.into();
+            config.save(&state).unwrap();
+        };
+        let mut state = openros_sys::MockBackend::new().snapshot();
+        state.default_firewall_pending = true;
+        config.save(&state).unwrap();
+
+        // A quote in the port name makes the WAN drop rule fail.
+        rename_wan("ether\"1");
+        let engine = boot(&store, 2);
+        assert_eq!(filter_rules(&engine), 4);
+        assert!(engine.default_firewall_pending());
+
+        rename_wan("ether1");
+        let engine = boot(&store, 2);
+        assert_eq!(filter_rules(&engine), 5);
+        assert!(!engine.default_firewall_pending());
+        let _ = std::fs::remove_file(&store);
     }
 }

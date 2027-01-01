@@ -2,7 +2,7 @@
 # Minimal BusyBox initramfs init for OpenROS-Rust (Linux 7.3 LTS).
 # - Locates boot medium (prefers installed writable disk partition p1 over CD-ROM unless liveiso=1)
 # - Mounts persistent ext4 volume OPENROS-DATA (p2) on /mnt/rw
-# - Applies atomic in-place system/package upgrades (.orospkg or raw system.sqfs) & downgrades before mount
+# - Applies atomic in-place system/package upgrades (.orospkg, Ed25519-signed) & downgrades before mount
 # - Rolls back automatically to system.sqfs.bak if a newly upgraded rootfs fails to mount
 # - Stacks enabled modular extra packages (/rw/packages/*.sqfs) via OverlayFS multi-lowerdir
 set -e
@@ -154,6 +154,9 @@ apply_system_file() {
 # 3. Apply scheduled extra package operations, downgrades, and staged/drop-in .orospkg updates
 if [ -n "$DATA_DEV" ]; then
     mkdir -p /mnt/rw/etc/openros /mnt/rw/files /mnt/rw/packages /mnt/rw/upgrade
+    # Upgrade & extra-package staging dirs are root-only: PID 1 applies their
+    # contents as root, so they must never be writable by non-root users.
+    chmod 700 /mnt/rw/upgrade /mnt/rw/packages 2>/dev/null || true
     echo "$DATA_DEV" > /run/openros-persistent
 
     # 3a. Scheduled extra package enable / disable / uninstall
@@ -234,6 +237,14 @@ if [ -n "$DATA_DEV" ]; then
         # OR-12: Fail-closed SHA256SUMS verification (required inside every .orospkg)
         if [ ! -f "$STAGE_DIR/SHA256SUMS" ] || ! (cd "$STAGE_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
             log_upgrade "ERROR: missing or invalid SHA256SUMS in ${PFILE}"
+            rm -rf "$STAGE_DIR"
+            mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+            continue
+        fi
+        # Mandatory Ed25519 signature over SHA256SUMS (pubkey embedded in the initramfs).
+        if [ ! -f /pkg-pubkey ] || [ ! -f "$STAGE_DIR/SHA256SUMS.sig" ] || [ ! -x /bin/openros-verify ] || \
+            ! /bin/openros-verify /pkg-pubkey "$STAGE_DIR/SHA256SUMS.sig" "$STAGE_DIR/SHA256SUMS" >/dev/null 2>&1; then
+            log_upgrade "ERROR: invalid or missing Ed25519 signature for ${PFILE}"
             rm -rf "$STAGE_DIR"
             mv "$pkg" "${pkg}.failed" 2>/dev/null || true
             continue

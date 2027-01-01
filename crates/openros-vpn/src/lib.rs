@@ -235,6 +235,9 @@ pub struct IpsecPeer {
     pub pools: Vec<String>,
     #[serde(default)]
     pub passive: bool,
+    /// Dead Peer Detection interval in seconds (`0` disables DPD).
+    #[serde(default)]
+    pub dpd_interval_secs: u64,
     #[serde(default)]
     pub disabled: bool,
 }
@@ -335,7 +338,18 @@ pub fn render_swanctl_config_with_pools(
         out.push_str(&format!("    proposals = {}\n", p.ike_proposal));
         out.push_str("    local { auth = psk }\n");
         out.push_str("    remote { auth = psk }\n");
-        let start_action = if p.passive { "none" } else { "start" };
+        // Keep retrying a peer that is down (strongSwan gives up after one try by default).
+        if !p.passive {
+            out.push_str("    keyingtries = 0\n");
+        }
+        if p.dpd_interval_secs > 0 {
+            out.push_str(&format!("    dpd_delay = {}s\n", p.dpd_interval_secs));
+        }
+        let (start_action, dpd_action) = if p.passive {
+            ("none", "clear")
+        } else {
+            ("start", "start")
+        };
         out.push_str("    children {\n");
         if p.children.is_empty() {
             out.push_str(&format!("      {} {{\n", p.name));
@@ -343,6 +357,7 @@ pub fn render_swanctl_config_with_pools(
             out.push_str(&format!("        remote_ts = {}\n", p.remote_ts));
             out.push_str(&format!("        esp_proposals = {}\n", p.esp_proposal));
             out.push_str(&format!("        start_action = {start_action}\n"));
+            out.push_str(&format!("        dpd_action = {dpd_action}\n"));
             out.push_str("      }\n");
         } else {
             for ch in &p.children {
@@ -351,6 +366,7 @@ pub fn render_swanctl_config_with_pools(
                 out.push_str(&format!("        remote_ts = {}\n", ch.remote_ts));
                 out.push_str(&format!("        esp_proposals = {}\n", ch.esp_proposal));
                 out.push_str(&format!("        start_action = {start_action}\n"));
+                out.push_str(&format!("        dpd_action = {dpd_action}\n"));
                 out.push_str("      }\n");
             }
         }
@@ -379,7 +395,7 @@ pub fn render_swanctl_config_with_pools(
         }
         out.push_str(&format!(
             "    secret = \"{}\"\n",
-            p.psk.replace('"', "\\\"")
+            p.psk.replace('\\', "\\\\").replace('"', "\\\"")
         ));
         out.push_str("  }\n");
     }
@@ -479,6 +495,7 @@ mod tests {
             children: Vec::new(),
             pools: Vec::new(),
             passive: false,
+            dpd_interval_secs: 8,
             disabled: false,
         };
         assert!(render_swanctl_config(std::slice::from_ref(&good)).is_ok());
@@ -558,6 +575,7 @@ mod tests {
             children: Vec::new(),
             pools: Vec::new(),
             passive: false,
+            dpd_interval_secs: 8,
             disabled: false,
         };
         assert!(render_swanctl_config(&[weak]).is_err());
@@ -574,10 +592,27 @@ mod tests {
             children: Vec::new(),
             pools: Vec::new(),
             passive: false,
+            dpd_interval_secs: 8,
             disabled: false,
         };
-        let conf = render_swanctl_config(&[strong]).unwrap();
+        let conf = render_swanctl_config(std::slice::from_ref(&strong)).unwrap();
         assert!(conf.contains("branch1 {"));
         assert!(conf.contains("esp_proposals = aes256gcm16-ecp384"));
+        assert!(conf.contains("keyingtries = 0"));
+        assert!(conf.contains("dpd_delay = 8s"));
+        assert!(conf.contains("dpd_action = start"));
+
+        // A trailing backslash must not escape the closing quote of `secret`.
+        let tricky = IpsecPeer {
+            psk: r#"rahasia"uji\coba\"#.into(),
+            passive: true,
+            dpd_interval_secs: 0,
+            ..strong
+        };
+        let conf = render_swanctl_config(&[tricky]).unwrap();
+        assert!(conf.contains(r#"secret = "rahasia\"uji\\coba\\""#));
+        assert!(conf.contains("dpd_action = clear"));
+        assert!(!conf.contains("keyingtries"));
+        assert!(!conf.contains("dpd_delay"));
     }
 }
