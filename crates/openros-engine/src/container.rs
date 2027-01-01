@@ -22,6 +22,11 @@ pub const CONTAINERS_DIR: &str = "/rw/containers";
 pub const LAYERS_DIR: &str = "/rw/containers/layers";
 pub const CRUN_ROOT: &str = "/run/crun";
 
+/// Host ids behind the ids `0..USERNS_SIZE` of a container, so that no container user, root
+/// included, is a user of the router.
+const USERNS_BASE: u32 = 100_000;
+const USERNS_SIZE: u32 = 65_536;
+
 #[derive(Debug, Clone)]
 pub struct ContainerSpec {
     pub name: String,
@@ -503,8 +508,11 @@ pub fn build_oci_config_json(
                 { "type": "pid" },
                 { "type": "ipc" },
                 { "type": "uts" },
-                { "type": "mount" }
+                { "type": "mount" },
+                { "type": "user" }
             ],
+            "uidMappings": [{ "containerID": 0, "hostID": USERNS_BASE, "size": USERNS_SIZE }],
+            "gidMappings": [{ "containerID": 0, "hostID": USERNS_BASE, "size": USERNS_SIZE }],
             "resources": {
                 "pids": { "limit": 256 },
                 "devices": [{ "allow": false, "access": "rwm" }]
@@ -1188,6 +1196,73 @@ fn pull_remote_image(
     Ok((img_ep, img_cmd, img_env, img_wd))
 }
 
+/// A rootfs directory that still belongs to a host id has not been given to the user namespace.
+#[cfg(unix)]
+fn needs_shift(rootfs: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    rootfs.is_dir() && rootfs.uid() < USERNS_SIZE
+}
+
+/// Give a tree to the container's user namespace: image id N becomes host id `USERNS_BASE + N`.
+/// Links are not followed, and a directory is shifted after its content so that an interrupted
+/// run is done again.
+#[cfg(unix)]
+fn shift_ownership(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, lchown};
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            shift_ownership(&entry?.path())?;
+        }
+    }
+    // An id that is already shifted, such as a second name of the same file, stays.
+    let shifted = |id: u32| {
+        if id < USERNS_SIZE {
+            USERNS_BASE + id
+        } else {
+            id
+        }
+    };
+    let (uid, gid) = (shifted(meta.uid()), shifted(meta.gid()));
+    if (uid, gid) != (meta.uid(), meta.gid()) {
+        lchown(path, Some(uid), Some(gid))?;
+        // Changing the owner clears the set-id bits.
+        if !meta.is_symlink() {
+            fs::set_permissions(path, meta.permissions())?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `dir` or an entry right under it belongs to uid 1000, as a container without the user
+/// namespace left it.
+#[cfg(unix)]
+fn has_data_of_earlier_release(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let old = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.uid() == 1000);
+    old(dir)
+        || fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| old(&entry.path()))
+}
+
+#[cfg(not(unix))]
+fn has_data_of_earlier_release(_dir: &Path) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn needs_shift(_rootfs: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+fn shift_ownership(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Ensure `<root_dir>/rootfs` and `<root_dir>/config.json` are ready.
 pub fn prepare_bundle(spec: &ContainerSpec, force_repull: bool) -> Result<(), String> {
     fs::create_dir_all(&spec.root_dir)
@@ -1239,6 +1314,29 @@ pub fn prepare_bundle(spec: &ContainerSpec, force_repull: bool) -> Result<(), St
                 "No remote image specified; scaffolding minimal BusyBox rootfs...",
             );
             scaffold_minimal_rootfs(&spec.root_dir)?;
+        }
+    }
+
+    let owner = fs::symlink_metadata(&rootfs).map_err(|e| format!("stat rootfs: {e}"))?;
+    if needs_shift(&owner) {
+        // An instance started without the user namespace must not change the tree meanwhile.
+        stop_container(&spec.name, &spec.root_dir);
+        shift_ownership(&rootfs).map_err(|e| format!("shift rootfs ownership: {e}"))?;
+    }
+
+    // Data in mounts is the user's: its owner is reported, never changed.
+    for (src, _, read_only) in &spec.mounts {
+        if !read_only
+            && let Ok(dir) = validate_mount_src(src, Path::new("/rw/containers"))
+            && has_data_of_earlier_release(&dir)
+        {
+            let id = USERNS_BASE + 1000;
+            eprintln!(
+                "warning: container '{}' cannot write '{}', its files belong to uid 1000; run: chown -R {id}:{id} {}",
+                spec.name.escape_debug(),
+                dir.display(),
+                dir.display()
+            );
         }
     }
 
@@ -1529,6 +1627,48 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn rootfs_is_given_to_the_user_namespace_once() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
+        let dir = std::env::temp_dir().join(format!("openros-shift-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let root = dir.join("rootfs");
+        fs::create_dir_all(&root).unwrap();
+        // Changing owners needs root.
+        if fs::metadata(&root).unwrap().uid() != 0 {
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        fs::write(dir.join("outside"), "host").unwrap();
+        fs::write(root.join("su"), "x").unwrap();
+        fs::set_permissions(root.join("su"), fs::Permissions::from_mode(0o4755)).unwrap();
+        fs::hard_link(root.join("su"), root.join("su2")).unwrap();
+        fs::write(root.join("app"), "x").unwrap();
+        chown(root.join("app"), Some(1000), Some(1000)).unwrap();
+        symlink("../outside", root.join("link")).unwrap();
+
+        assert!(has_data_of_earlier_release(&root));
+        assert!(needs_shift(&fs::symlink_metadata(&root).unwrap()));
+        shift_ownership(&root).unwrap();
+        let owner = |name: &str| {
+            let meta = fs::symlink_metadata(root.join(name)).unwrap();
+            (meta.uid(), meta.gid())
+        };
+        for name in [".", "su", "su2", "link"] {
+            assert_eq!(owner(name), (USERNS_BASE, USERNS_BASE), "{name}");
+        }
+        assert_eq!(owner("app"), (USERNS_BASE + 1000, USERNS_BASE + 1000));
+        assert_eq!(
+            fs::metadata(root.join("su")).unwrap().mode() & 0o7777,
+            0o4755
+        );
+        assert_eq!(fs::metadata(dir.join("outside")).unwrap().uid(), 0);
+        assert!(!needs_shift(&fs::symlink_metadata(&root).unwrap()));
+        assert!(!has_data_of_earlier_release(&root));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn odd_names_and_link_targets_cannot_write_outside_rootfs() {
         use std::os::unix::fs::symlink;
         let dir = std::env::temp_dir().join(format!("openros-odd-{}", std::process::id()));
@@ -1718,6 +1858,8 @@ mod tests {
             "OR-23: maskedPaths must include /proc/kcore"
         );
         assert_eq!(parsed["linux"]["resources"]["pids"]["limit"], 256);
+        assert_eq!(parsed["linux"]["uidMappings"][0]["hostID"], USERNS_BASE);
+        assert_eq!(parsed["linux"]["gidMappings"][0]["hostID"], USERNS_BASE);
 
         // OR-22: OCI digest validation
         assert!(validate_oci_digest("sha256:../../etc/passwd").is_err());
