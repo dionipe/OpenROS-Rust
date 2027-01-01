@@ -11,6 +11,7 @@ pub mod hotspot;
 pub mod ipsec;
 pub mod m2;
 pub mod routing_mpls;
+mod secrets;
 pub mod transport;
 mod windows;
 
@@ -1382,6 +1383,15 @@ fn collect_subscription_events<B: SystemBackend + 'static>(
     session: &mut SessionState,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> Vec<M2Message> {
+    let mut events = subscription_events(session, engine);
+    secrets::withhold(&mut events, None, &session.username, engine);
+    events
+}
+
+fn subscription_events<B: SystemBackend + 'static>(
+    session: &mut SessionState,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> Vec<M2Message> {
     if session.subscriptions.is_empty() {
         return Vec::new();
     }
@@ -1492,6 +1502,18 @@ fn collect_subscription_events<B: SystemBackend + 'static>(
 }
 
 fn dispatch_message<B: SystemBackend + 'static>(
+    session: &mut SessionState,
+    msg: &M2Message,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> Vec<M2Message> {
+    let msg = secrets::keep_stored(msg, &session.username, engine);
+    let path = msg.get_u32_array(SYS_TO).unwrap_or(&[]).to_vec();
+    let mut replies = dispatch_unmasked(session, &msg, engine);
+    secrets::withhold(&mut replies, Some(&path), &session.username, engine);
+    replies
+}
+
+fn dispatch_unmasked<B: SystemBackend + 'static>(
     session: &mut SessionState,
     msg: &M2Message,
     engine: &Arc<Mutex<Engine<B>>>,
@@ -9627,6 +9649,212 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Text, list and raw fields, at any depth, that contain `needle`.
+    fn fields_with(msg: &M2Message, needle: &str, out: &mut Vec<u32>) {
+        use crate::m2::M2Value;
+        for (id, value) in &msg.fields {
+            let found = match value {
+                M2Value::Str(s) => s.contains(needle),
+                M2Value::StrArray(a) => a.iter().any(|s| s.contains(needle)),
+                M2Value::Raw(b) => b.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                M2Value::Msg(m) => {
+                    fields_with(m, needle, out);
+                    false
+                }
+                M2Value::MsgArray(all) => {
+                    for m in all {
+                        fields_with(m, needle, out);
+                    }
+                    false
+                }
+                _ => false,
+            };
+            if found {
+                out.push(*id);
+            }
+        }
+    }
+
+    #[test]
+    fn winbox_secret_columns_stay_with_accounts_holding_the_sensitive_policy() {
+        const MARK: &str = "hunter2SECRET";
+        let mut engine = Engine::new(MockBackend::new());
+        for line in [
+            "/user add name=wr group=write password=Pw-123456",
+            "/interface gre add name=gre1 remote-address=192.0.2.3 ipsec-secret=hunter2SECRET",
+            "/interface ipip add name=ipip1 remote-address=192.0.2.4 ipsec-secret=hunter2SECRET",
+            "/interface wireguard add name=wg0 listen-port=51820 private-key=QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+        let hex: String = MARK.bytes().map(|b| format!("{b:02x}")).collect();
+        for (table, keys) in [
+            ("interface/macsec", &["cak"][..]),
+            (
+                "interface/wireguard/peers",
+                &["private-key", "preshared-key"],
+            ),
+            ("interface/l2tp-server/server", &["ipsec-secret"]),
+            ("interface/l2tp-server/l2tp-secret", &["secret"]),
+            ("ppp/secret", &["password"]),
+            ("tool/e-mail", &["password"]),
+            ("ip/hotspot/user", &["password"]),
+            ("ip/ipsec/identity", &["secret", "password"]),
+            ("caps-man/interface", &["security.passphrase"]),
+            ("caps-man/security", &["passphrase"]),
+            ("caps-man/configuration", &["security.passphrase"]),
+            ("caps-man/access-list", &["private-passphrase"]),
+            ("user-manager/advanced", &["private-password"]),
+            ("user-manager/router", &["shared-secret"]),
+            ("user-manager/user", &["password", "otp-secret"]),
+            ("tool/romon", &["secrets"]),
+            ("tool/romon/port", &["secrets"]),
+            ("iot/mqtt/brokers", &["password"]),
+            ("container/envs", &["value"]),
+            ("container/config", &["password"]),
+        ] {
+            let mut row = BTreeMap::from([("name".to_string(), "row1".to_string())]);
+            for key in keys {
+                let value = if *key == "cak" { &hex } else { MARK };
+                row.insert((*key).to_string(), value.to_string());
+            }
+            let backend = engine.backend_mut();
+            let existing = backend.list_generic(table);
+            match existing.first().and_then(|r| r.get(".id")) {
+                Some(id) => backend.set_generic(table, id, row).unwrap(),
+                None => {
+                    backend.add_generic(table, row).unwrap();
+                }
+            }
+        }
+        let engine = Arc::new(Mutex::new(engine));
+        let paths: [&[u32]; 22] = [
+            &[20, 0],
+            &[20, 110],
+            &[27, 31],
+            &[27, 33],
+            &[27, 101],
+            &[40],
+            &[63, 1],
+            &[85, 14],
+            &[88, 150],
+            &[88, 152],
+            &[100, 2],
+            &[100, 3],
+            &[100, 4],
+            &[127, 1],
+            &[127, 2],
+            &[130, 6],
+            &[143, 2],
+            &[146, 3],
+            &[146, 5],
+            &[88, 161],
+            &[88, 153],
+            &[27, 100],
+        ];
+        let seen = |user: &str| {
+            let mut session = SessionState::new(user.into());
+            let mut leaks = Vec::new();
+            for path in paths {
+                for cmd in [STD_LIST, STD_GET, STD_ITEM_GET, STD_SUBSCRIBE] {
+                    let mut msg = M2Message::new();
+                    msg.add_u32_array(SYS_TO, path.to_vec());
+                    msg.add_u32(SYS_CMD, cmd);
+                    for reply in dispatch_message(&mut session, &msg, &engine) {
+                        let mut ids = Vec::new();
+                        fields_with(&reply, MARK, &mut ids);
+                        leaks.extend(ids.into_iter().map(|id| (path.to_vec(), id)));
+                    }
+                }
+            }
+            leaks.sort();
+            leaks.dedup();
+            leaks
+        };
+        let admin_windows: std::collections::BTreeSet<Vec<u32>> =
+            seen("admin").into_iter().map(|(path, _)| path).collect();
+        assert!(
+            admin_windows.len() >= 17,
+            "fixtures reach too few windows: {admin_windows:?}"
+        );
+        assert_eq!(seen("wr"), Vec::new());
+
+        // The WireGuard interface key has its own column, which also carries MAC addresses.
+        let mut session = SessionState::new("wr".into());
+        let mut list = M2Message::new();
+        list.add_u32_array(SYS_TO, vec![20, 0]);
+        list.add_u32(SYS_CMD, STD_LIST);
+        let mut subscribe = M2Message::new();
+        subscribe.add_u32_array(SYS_TO, vec![27, 101]);
+        subscribe.add_u32_array(SYS_FROM, vec![0, 8]);
+        subscribe.add_u32(SYS_CMD, STD_SUBSCRIBE);
+        dispatch_message(&mut session, &subscribe, &engine);
+        for reply in dispatch_message(&mut session, &list, &engine) {
+            let mut ids = Vec::new();
+            fields_with(&reply, "QUJDREVGR0hJSktM", &mut ids);
+            assert_eq!(ids, Vec::<u32>::new());
+        }
+        // Live updates go through the same filter.
+        engine
+            .lock()
+            .unwrap()
+            .execute("/ppp secret set row1 comment=changed", "admin")
+            .unwrap();
+        let events = collect_subscription_events(&mut session, &engine);
+        assert!(!events.is_empty(), "the change must reach the subscriber");
+        for event in events {
+            let mut ids = Vec::new();
+            fields_with(&event, MARK, &mut ids);
+            assert_eq!(ids, Vec::<u32>::new());
+        }
+
+        // Saving a window sends the withheld column back empty.
+        let stored = || engine.lock().unwrap().backend().list_generic("ppp/secret")[0].clone();
+        let mut session = SessionState::new("wr".into());
+        let mut save = M2Message::new();
+        save.add_u32_array(SYS_TO, vec![27, 101]);
+        save.add_u32(SYS_CMD, STD_SET);
+        save.add_u32(STD_ID, stable_obj_id(&stored()[".id"]));
+        save.add_string(0x02, "");
+        save.add_string(crate::m2::STD_COMMENT, "edited");
+        dispatch_message(&mut session, &save, &engine);
+        assert_eq!(stored().get("comment").map(String::as_str), Some("edited"));
+        assert_eq!(stored().get("password").map(String::as_str), Some(MARK));
+
+        // The peer window can also say "no key" as a mode instead of an empty string.
+        let peer = || {
+            engine
+                .lock()
+                .unwrap()
+                .backend()
+                .list_generic("interface/wireguard/peers")[0]
+                .clone()
+        };
+        let before = peer();
+        let mut save = M2Message::new();
+        save.add_u32_array(SYS_TO, vec![20, 110]);
+        save.add_u32(SYS_CMD, STD_SET);
+        save.add_u32(STD_ID, stable_obj_id(&before[".id"]));
+        save.add_u32(0x401, 0);
+        save.add_u32(0x402, 0);
+        save.add_u32_array(0x00FF_0014, vec![0x400, 0x401, 0x3F1, 0x402]);
+        save.add_string(crate::m2::STD_COMMENT, "edited");
+        dispatch_message(&mut session, &save, &engine);
+        assert_eq!(peer().get("private-key"), before.get("private-key"));
+        assert_eq!(peer().get("preshared-key"), before.get("preshared-key"));
+
+        // The configuration text of a container is only sent on a real router.
+        let mut reply = M2Message::new();
+        let mut container = M2Message::new();
+        container.add_string(0x1E, MARK);
+        reply.add_msg_array(STD_OBJECTS, vec![container]);
+        let mut replies = [reply];
+        crate::secrets::withhold(&mut replies, Some(&[146, 1]), "wr", &engine);
+        let mut ids = Vec::new();
+        fields_with(&replies[0], MARK, &mut ids);
+        assert_eq!(ids, Vec::<u32>::new());
     }
 }
 
