@@ -16170,6 +16170,9 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
     {
         validate_safe_object_name(table, name)?;
     }
+    if table == "tool/proxy-lb" || table.starts_with("tool/proxy-lb/") {
+        proxy_lb::validate_fields(fields)?;
+    }
     if table == "container/mounts"
         && let Some(src) = fields.get("src").filter(|s| !s.is_empty())
     {
