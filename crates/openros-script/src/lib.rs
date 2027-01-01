@@ -397,11 +397,23 @@ impl ScriptVm {
             return Ok(ScriptVal::Array(arr));
         }
 
-        // Binary operators by ascending precedence
-        for op in [
-            "||", "&&", "!=", "<=", ">=", "=", "<", ">", ".", "+", "-", "*", "/", "%",
+        // Binary operators by ascending precedence; `*`, `/` and `%` share one
+        // level and associate left-to-right, as in RouterOS.
+        for ops in [
+            &["||"][..],
+            &["&&"],
+            &["!="],
+            &["<="],
+            &[">="],
+            &["="],
+            &["<"],
+            &[">"],
+            &["."],
+            &["+"],
+            &["-"],
+            &["*", "/", "%"],
         ] {
-            if let Some((lhs_s, rhs_s)) = split_binary_op(s, op) {
+            if let Some((op, lhs_s, rhs_s)) = split_binary_op(s, ops) {
                 let lhs = self.eval_expr(lhs_s, locals, engine, actor)?;
                 let rhs = self.eval_expr(rhs_s, locals, engine, actor)?;
                 return apply_binary_op(op, lhs, rhs);
@@ -767,20 +779,61 @@ impl ScriptVm {
 }
 
 /// Replay a declarative `.rsc` export file against `engine`.
+///
+/// OR-47: Atomic rollback on any line failure + multi-line quoted string support.
 pub fn import_rsc<B: SystemBackend>(
     engine: &mut Engine<B>,
     source: &str,
     actor: &str,
 ) -> Result<usize, String> {
-    let mut applied = 0usize;
+    // Coalesce physical lines when a double-quoted string spans multiple lines (e.g. multi-line comments).
+    let mut logical_lines: Vec<(usize, String)> = Vec::new();
+    let mut buf = String::new();
+    let mut start_line = 1usize;
+    let mut in_quote = false;
+    let mut escaped = false;
     for (idx, raw_line) in source.lines().enumerate() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+        let line_no = idx + 1;
+        if !in_quote {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            start_line = line_no;
+            buf.clear();
+            buf.push_str(trimmed);
+        } else {
+            buf.push_str("\\n");
+            buf.push_str(raw_line);
         }
-        engine
-            .execute(line, actor)
-            .map_err(|e| format!("import line {}: {e}", idx + 1))?;
+        for ch in raw_line.chars() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && in_quote {
+                escaped = true;
+            } else if ch == '"' {
+                in_quote = !in_quote;
+            }
+        }
+        if !in_quote {
+            logical_lines.push((start_line, std::mem::take(&mut buf)));
+        }
+    }
+    if in_quote {
+        return Err(format!(
+            "import line {start_line}: unterminated double quote"
+        ));
+    }
+
+    let before = engine.backend().snapshot();
+    let saved_ctx = engine.context().to_vec();
+    let mut applied = 0usize;
+    for (line_no, line) in logical_lines {
+        if let Err(e) = engine.execute(&line, actor) {
+            let _ = engine.backend_mut().restore(before);
+            engine.set_context(saved_ctx);
+            return Err(format!("import line {line_no}: {e}"));
+        }
         applied += 1;
     }
     Ok(applied)
@@ -1095,17 +1148,17 @@ fn extract_kv_value<'a>(s: &'a str, key: &str) -> Result<&'a str, String> {
     Ok(&after[..end])
 }
 
-fn split_binary_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+fn split_binary_op<'a>(s: &'a str, ops: &[&'a str]) -> Option<(&'a str, &'a str, &'a str)> {
     let bytes = s.as_bytes();
-    let op_bytes = op.as_bytes();
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
     let mut in_quotes = false;
 
     // [H-12] Split on the RIGHTMOST top-level operator so `-`, `/`, `%`, etc. are left-associative
-    // (e.g. `10-4-3` -> `(10-4)-3 = 3`, `100/5/2` -> `(100/5)/2 = 10`).
-    let mut best: Option<usize> = None;
+    // (e.g. `10-4-3` -> `(10-4)-3 = 3`, `100/5/2` -> `(100/5)/2 = 10`). Operators in
+    // `ops` share one precedence level, so `2*3/2` splits at `/` -> `(2*3)/2 = 3`.
+    let mut best: Option<(usize, &'a str)> = None;
     for i in 0..bytes.len() {
         match bytes[i] {
             b'"' => in_quotes = !in_quotes,
@@ -1117,13 +1170,10 @@ fn split_binary_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
             b'}' if !in_quotes => brace = brace.saturating_sub(1),
             _ => {}
         }
-        if !in_quotes
-            && paren == 0
-            && bracket == 0
-            && brace == 0
-            && i > 0
-            && bytes[i..].starts_with(op_bytes)
-        {
+        let Some(&op) = ops.iter().find(|op| bytes[i..].starts_with(op.as_bytes())) else {
+            continue;
+        };
+        if !in_quotes && paren == 0 && bracket == 0 && brace == 0 && i > 0 {
             // Avoid splitting `!=`, `<=`, `>=` when searching for `=`, `<`, `>`
             if op == "="
                 && (bytes[i - 1] == b'!'
@@ -1143,10 +1193,20 @@ fn split_binary_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
             {
                 continue;
             }
-            best = Some(i);
+            // A `+`/`-` right after another operator is unary (`6/-2`, `2*-3`)
+            if (op == "+" || op == "-")
+                && s[..i]
+                    .trim_end()
+                    .bytes()
+                    .next_back()
+                    .is_some_and(|b| b"*/%+-=<>!&|(".contains(&b))
+            {
+                continue;
+            }
+            best = Some((i, op));
         }
     }
-    best.map(|i| (s[..i].trim(), s[i + op.len()..].trim()))
+    best.map(|(i, op)| (op, s[..i].trim(), s[i + op.len()..].trim()))
 }
 
 fn apply_binary_op(op: &str, lhs: ScriptVal, rhs: ScriptVal) -> Result<ScriptVal, String> {
@@ -1313,6 +1373,25 @@ mod tests {
     }
 
     #[test]
+    fn mixed_multiplicative_operators_are_left_associative() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        let mut vm = ScriptVm::new();
+        let out = vm
+            .eval(
+                ":put (2*3/2); :put (2*3%2); :put (100/5*2); :put (2%3*4); \
+                 :put (3*4/2%5); :put (2+3*4); :put ((2+3)*4); :put (7/2); \
+                 :put (7%3); :put (-2*3); :put (6/-2)",
+                &mut engine,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec!["3", "0", "40", "8", "1", "14", "20", "3", "1", "-6", "-3"]
+        );
+    }
+
+    #[test]
     fn script_builtins_len_typeof_pick() {
         let mut engine = Engine::new(openros_sys::MockBackend::default());
         let mut vm = ScriptVm::new();
@@ -1354,5 +1433,24 @@ mod tests {
             .eval(":put [:find \"abc\"]", &mut engine, "admin")
             .unwrap_err();
         assert!(err.contains("usage: [:find"), "{err}");
+    }
+
+    #[test]
+    fn or47_import_handles_multiline_comments_and_rolls_back_atomically() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        // 1. Multi-line double-quoted comment in .rsc imports cleanly
+        let rsc_ok =
+            "/ip firewall address-list\nadd list=mgmt address=10.0.0.1 comment=\"line1\nline2\"\n";
+        let n = import_rsc(&mut engine, rsc_ok, "admin").unwrap();
+        assert_eq!(n, 2);
+        let list = engine.backend().list_address_lists();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].address, "10.0.0.1");
+
+        // 2. Error mid-file rolls back earlier lines atomically
+        let rsc_bad = "/system identity set name=partial-bad\n/ip firewall filter add chain=input action=drop place-before=bogus\n";
+        assert!(import_rsc(&mut engine, rsc_bad, "admin").is_err());
+        assert_ne!(engine.identity(), "partial-bad");
+        assert!(engine.backend().list_firewall_rules("filter").is_empty());
     }
 }

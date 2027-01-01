@@ -174,6 +174,7 @@ pub async fn serve_listener<B: SystemBackend + 'static>(
             let g = engine.lock().expect("engine mutex poisoned");
             let svcs = g.backend().list_generic("ip/service");
             openros_engine::service_allows_peer(&svcs, "winbox", peer.ip())
+                && openros_engine::plaintext_lan_allowed(&svcs, "winbox", peer.ip())
         };
         if !allowed {
             drop(stream);
@@ -667,7 +668,24 @@ async fn handle_client<B: SystemBackend + 'static>(
         }
     }
 
-    let mut session = SessionState::new(canonical_user);
+    let mut session = SessionState::new(canonical_user.clone());
+    // OR-40: Automatically roll back Safe Mode held by this user if the WinBox session disconnects
+    // (including early return on I/O error or abrupt TCP close).
+    struct SafeModeDropGuard<B: SystemBackend> {
+        engine: Arc<Mutex<Engine<B>>>,
+        owner: String,
+    }
+    impl<B: SystemBackend> Drop for SafeModeDropGuard<B> {
+        fn drop(&mut self) {
+            if let Ok(mut g) = self.engine.lock() {
+                g.rollback_safe_mode_if_owner(&self.owner);
+            }
+        }
+    }
+    let _safe_mode_guard = SafeModeDropGuard {
+        engine: Arc::clone(&engine),
+        owner: canonical_user,
+    };
     let mut last_poll = Instant::now();
     let mut last_sub_poll = Instant::now();
 
@@ -828,6 +846,22 @@ pub(crate) fn stable_obj_id(raw: &str) -> u32 {
     let h = Sha256::digest(raw.as_bytes());
     let n = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x7FFF_FFFF;
     if n == 0 { 1 } else { n }
+}
+
+/// OR-53: Stable interface object ID derived from the interface name (never positional).
+/// Stays in `0x0100..=0xFFFE` so it never collides with `CAP_IFACE_ID_BASE` (`0x0001_0000`)
+/// or `MACSEC_IFACE_ID_BASE` (`0x0002_0000`).
+pub(crate) fn stable_iface_id(name: &str) -> u32 {
+    let h = stable_obj_id(&format!("if:{name}"));
+    0x0100 | (h & 0xFEFF)
+}
+
+/// OR-53: Resolve an interface by its stable ID without falling back to a shifted positional index.
+pub(crate) fn find_iface_by_id(
+    ifaces: &[openros_sys::InterfaceRecord],
+    id: u32,
+) -> Option<&openros_sys::InterfaceRecord> {
+    ifaces.iter().find(|i| stable_iface_id(&i.name) == id)
 }
 
 /// [B-02] Split any oversized `STD_OBJECTS` list reply (> 44 KB) into sequential WinBox chunks
@@ -2082,7 +2116,7 @@ fn encode_arp_obj(
         o.add_raw(0x02, mac_bytes);
     }
     if let Some(pos) = ifaces.iter().position(|i| i.name == a.interface) {
-        o.add_u32(0x03, (pos + 1) as u32);
+        o.add_u32(0x03, crate::stable_iface_id(&ifaces[pos].name));
     }
     // VRF ID (ua / 0x0A): 1 = built-in 'main' VRF, or matching custom VRF ID
     let vrf_name = if a.vrf.is_empty() {
@@ -2230,7 +2264,7 @@ fn handle_arp<B: SystemBackend>(
                     ));
                 }
                 if let Some(if_id) = msg.get_u32(0x03)
-                    && let Some(iface) = ifaces.get(if_id.saturating_sub(1) as usize)
+                    && let Some(iface) = crate::find_iface_by_id(&ifaces, if_id)
                 {
                     parts.push(format!("interface={}", iface.name));
                 }
@@ -3210,7 +3244,7 @@ fn append_bridge_vlan_fields(
     {
         o.add_u32(0x07D1, u32::from(v.vlan_id));
         if let Some(pos) = ifaces.iter().position(|i| i.name == v.interface) {
-            o.add_u32(0x07D2, (pos + 1) as u32);
+            o.add_u32(0x07D2, crate::stable_iface_id(&ifaces[pos].name));
         }
         o.add_bool(0x07D3, false); // use-service-tag
         o.add_bool(0x07D4, false); // mvrp
@@ -3285,7 +3319,7 @@ fn encode_macsec_interface<B: SystemBackend>(
     o.add_bool(STD_DISABLED, disabled);
     let parent = r.get("interface").map(String::as_str).unwrap_or("ether1");
     if let Some(pos) = ifaces.iter().position(|i| i.name == parent) {
-        o.add_u32(0x01, (pos + 1) as u32);
+        o.add_u32(0x01, crate::stable_iface_id(&ifaces[pos].name));
         let mac_bytes: Vec<u8> = ifaces[pos]
             .mac
             .split(':')
@@ -3340,7 +3374,7 @@ fn extract_macsec_fields<B: SystemBackend>(
         out.insert("name".into(), n);
     }
     if let Some(if_id) = msg.get_u32(0x01)
-        && let Some(p) = ifaces.get(if_id.saturating_sub(1) as usize)
+        && let Some(p) = crate::find_iface_by_id(&ifaces, if_id)
     {
         out.insert("interface".into(), p.name.clone());
     }
@@ -3484,7 +3518,7 @@ fn append_tunnel_and_macvlan_fields(
         if let Some(parent) = mv.get("interface")
             && let Some(pos) = ifaces.iter().position(|i| i.name == *parent)
         {
-            o.add_u32(0x07D1, (pos + 1) as u32);
+            o.add_u32(0x07D1, crate::stable_iface_id(&ifaces[pos].name));
         }
         let mode_code = match mv.get("mode").map(String::as_str) {
             Some("bridge") => 4,
@@ -3538,9 +3572,10 @@ fn handle_interfaces<B: SystemBackend>(
             };
             let now = Instant::now();
             let mut objs = Vec::new();
-            for (idx, iface) in ifaces.iter().enumerate() {
+            for iface in &ifaces {
+                let if_id = stable_iface_id(&iface.name);
                 let mut o = M2Message::new();
-                o.add_u32(STD_ID, (idx + 1) as u32);
+                o.add_u32(STD_ID, if_id);
                 o.add_string(STD_NAME, &iface.name);
                 o.add_string(0x10006, &iface.name);
                 o.add_string(0x10031, &iface.name);
@@ -3553,7 +3588,7 @@ fn handle_interfaces<B: SystemBackend>(
                 let kind_code = iface_kind_to_code(&iface.kind, is_vrrp, is_eoip);
                 o.add_u32(0x10001, kind_code);
                 o.add_u32(0x10002, iface_caps_mask(&iface.kind));
-                o.add_u32(0x10004, (idx + 1) as u32);
+                o.add_u32(0x10004, if_id);
                 o.add_u32(0x10064, iface.mtu);
                 o.add_u32(0x10069, iface.mtu);
                 o.add_u32(0x10065, iface.mtu);
@@ -3722,7 +3757,7 @@ fn handle_interfaces<B: SystemBackend>(
                     b.resources().uptime_secs.min(u32::MAX as u64) as u32,
                 )
             };
-            let Some(iface) = ifaces.get(id.saturating_sub(1) as usize) else {
+            let Some(iface) = find_iface_by_id(&ifaces, id) else {
                 return error_reply(msg, ERR_NO_ITEM, "Interface not found");
             };
             let kind_code = iface_kind_to_code(&iface.kind, false, false);
@@ -3856,7 +3891,7 @@ fn handle_interfaces<B: SystemBackend>(
                     let vid = msg.get_u32(0x07D1).filter(|&v| v > 0).unwrap_or(1);
                     let parent_id = msg.get_u32(0x07D2).unwrap_or(1);
                     let ifaces = guard.backend().list_interfaces();
-                    let Some(parent) = ifaces.get(parent_id.saturating_sub(1) as usize) else {
+                    let Some(parent) = crate::find_iface_by_id(&ifaces, parent_id) else {
                         return error_reply(msg, ERR_NO_ITEM, "Parent interface not found");
                     };
                     let mut parts = vec![
@@ -4020,7 +4055,7 @@ fn handle_interfaces<B: SystemBackend>(
                 75 => {
                     let parent_id = msg.get_u32(0x07D1).unwrap_or(1);
                     let ifaces = guard.backend().list_interfaces();
-                    let Some(parent) = ifaces.get(parent_id.saturating_sub(1) as usize) else {
+                    let Some(parent) = crate::find_iface_by_id(&ifaces, parent_id) else {
                         return error_reply(msg, ERR_NO_ITEM, "Parent interface not found");
                     };
                     let mode = match msg.get_u32(0x07D2).unwrap_or(1) {
@@ -4073,13 +4108,7 @@ fn handle_interfaces<B: SystemBackend>(
             if let Err(e) = guard.execute(&cmd_str, &session.username) {
                 return error_reply(msg, ERR_FAILED, &e);
             }
-            let new_id = guard
-                .backend()
-                .list_interfaces()
-                .iter()
-                .position(|i| i.name == name)
-                .map(|p| (p + 1) as u32)
-                .unwrap_or(1);
+            let new_id = stable_iface_id(&name);
             let mut rep = base_reply(msg);
             rep.add_u32(STD_ID, new_id);
             rep
@@ -4108,8 +4137,8 @@ fn handle_interfaces<B: SystemBackend>(
                     capsman::remove_cap_interface(id, &mut guard);
                     continue;
                 }
-                let Some(iface) = ifaces.get(id.saturating_sub(1) as usize) else {
-                    continue;
+                let Some(iface) = find_iface_by_id(&ifaces, id) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Interface not found");
                 };
                 let cmd_str = match iface.kind.as_str() {
                     "bridge" => format!("/interface bridge remove {}", iface.name),
@@ -4162,8 +4191,8 @@ fn handle_interfaces<B: SystemBackend>(
                     capsman::set_cap_interface(id, msg, &mut guard);
                     continue;
                 }
-                let Some(iface) = ifaces.get(id.saturating_sub(1) as usize) else {
-                    continue;
+                let Some(iface) = find_iface_by_id(&ifaces, id) else {
+                    return error_reply(msg, ERR_NO_ITEM, "Interface not found");
                 };
                 let name = iface.name.clone();
                 if matches!(iface.kind.as_str(), "gre" | "ipip" | "eoip" | "macvlan") {
@@ -4314,7 +4343,7 @@ fn handle_interfaces<B: SystemBackend>(
                         parts.push(format!("vlan-id={vid}"));
                     }
                     if let Some(parent_id) = msg.get_u32(0x07D2)
-                        && let Some(parent) = ifaces.get(parent_id.saturating_sub(1) as usize)
+                        && let Some(parent) = crate::find_iface_by_id(&ifaces, parent_id)
                     {
                         parts.push(format!("interface={}", parent.name));
                     }
@@ -4431,7 +4460,7 @@ fn handle_interfaces<B: SystemBackend>(
                 }
             } else {
                 for &id in &ids {
-                    if let Some(iface) = ifaces.get(id.saturating_sub(1) as usize) {
+                    if let Some(iface) = crate::find_iface_by_id(&ifaces, id) {
                         session
                             .iface_counter_offsets
                             .insert(iface.name.clone(), read_sys_net_stats(&iface.name));
@@ -4479,7 +4508,7 @@ fn handle_ip_addresses<B: SystemBackend>(
                     o.add_u32(0x02, ipv4_to_le_u32(net_ip));
                 }
                 if let Some(pos) = ifaces.iter().position(|i| i.name == a.interface) {
-                    o.add_u32(0x0A, (pos + 1) as u32);
+                    o.add_u32(0x0A, crate::stable_iface_id(&ifaces[pos].name));
                 }
                 o.add_u32(0x06, 1); // VRF = main (id=1)
                 o.add_string(STD_NAME, &a.address);
@@ -4519,7 +4548,7 @@ fn handle_ip_addresses<B: SystemBackend>(
                 rep.add_u32(0x02, ipv4_to_le_u32(net_ip));
             }
             if let Some(pos) = ifaces.iter().position(|i| i.name == a.interface) {
-                rep.add_u32(0x0A, (pos + 1) as u32);
+                rep.add_u32(0x0A, crate::stable_iface_id(&ifaces[pos].name));
             }
             rep.add_u32(0x06, 1); // VRF = main (id=1)
             rep.add_bool(STD_DISABLED, a.disabled);
@@ -4543,7 +4572,7 @@ fn handle_ip_addresses<B: SystemBackend>(
             let mut guard = engine.lock().expect("engine mutex poisoned");
             let ifaces = guard.backend().list_interfaces();
             let iface_id = msg.get_u32(0x0A).unwrap_or(1);
-            let Some(iface) = ifaces.get(iface_id.saturating_sub(1) as usize) else {
+            let Some(iface) = crate::find_iface_by_id(&ifaces, iface_id) else {
                 return error_reply(msg, ERR_NO_ITEM, "Interface not found");
             };
             let comment = msg.get_text(STD_COMMENT).unwrap_or_default();
@@ -4698,7 +4727,7 @@ fn handle_ip_routes<B: SystemBackend>(
         } else if let Some(pos) = ifaces.iter().position(|i| i.name == gw_target) {
             let mut m = M2Message::new();
             m.add_u32(0xFEFF1F, 9); // FAMILY = LINK
-            m.add_u32(0xFEFF22, (pos + 1) as u32); // Interface ID (0xFEFF22)
+            m.add_u32(0xFEFF22, crate::stable_iface_id(&ifaces[pos].name)); // Interface ID (0xFEFF22)
             o.add_msg(0x10D, m);
         }
         o.add_u32(0x04, u32::from(r.distance));
@@ -4757,7 +4786,7 @@ fn handle_ip_routes<B: SystemBackend>(
                 if let Some((ip, _)) = extract_addr_msg_v4(m) {
                     ip
                 } else if let Some(if_id) = m.get_u32(0xFEFF22).or_else(|| m.get_u32(0xFEFF24))
-                    && let Some(iface) = ifaces.get(if_id.saturating_sub(1) as usize)
+                    && let Some(iface) = crate::find_iface_by_id(&ifaces, if_id)
                 {
                     iface.name.clone()
                 } else {
@@ -4828,7 +4857,7 @@ fn handle_ip_routes<B: SystemBackend>(
                     if let Some((ip, _)) = extract_addr_msg_v4(m) {
                         parts.push(format!("gateway={ip}"));
                     } else if let Some(if_id) = m.get_u32(0xFEFF22).or_else(|| m.get_u32(0xFEFF24))
-                        && let Some(iface) = ifaces.get(if_id.saturating_sub(1) as usize)
+                        && let Some(iface) = crate::find_iface_by_id(&ifaces, if_id)
                     {
                         parts.push(format!("gateway={}", iface.name));
                     }
@@ -6992,7 +7021,7 @@ mod tests {
         let mut add_p = M2Message::new();
         add_p.add_u32_array(SYS_TO, vec![16, 2]);
         add_p.add_u32(SYS_CMD, STD_ADD);
-        add_p.add_u32(0x03, 1); // ether1
+        add_p.add_u32(0x03, stable_iface_id("ether1")); // ether1
         add_p.add_u32(0x04, br_id);
         add_p.add_u32(0x13, 1);
         let rep = dispatch_message(&mut session, &add_p, &engine);
@@ -7945,7 +7974,7 @@ mod tests {
 
         // 2. Step through WinBox 4 DHCP Setup wizard on ether2 (index 2)
         let mut cur_state = M2Message::new();
-        cur_state.add_u32(0x0B, 2); // ether2
+        cur_state.add_u32(0x0B, stable_iface_id("ether2")); // ether2
         let mut cur_page = 1u32;
         let mut finished = false;
         for _ in 0..10 {
@@ -8763,7 +8792,7 @@ mod tests {
         let mut ldp_if = M2Message::new();
         ldp_if.add_u32_array(SYS_TO, vec![44, 145]);
         ldp_if.add_u32(SYS_CMD, STD_ADD);
-        ldp_if.add_u32(0x2C9101, 1); // ether1
+        ldp_if.add_u32(0x2C9101, stable_iface_id("ether1")); // ether1
         assert!(
             dispatch_message(&mut session, &ldp_if, &engine)[0]
                 .get_u32(SYS_ERRNO)
@@ -8907,7 +8936,7 @@ mod tests {
         add.add_u32_array(SYS_TO, vec![23, 4]);
         add.add_u32(SYS_CMD, STD_ADD);
         add.add_string(0x02, "relay1");
-        add.add_u32(0x01, 1); // ether1
+        add.add_u32(0x01, stable_iface_id("ether1")); // ether1
         add.add_u32(0x08, 1); // VRF main
         add.add_u32_array(
             0x03,
@@ -9137,7 +9166,7 @@ mod tests {
         ms_add.add_u32(SYS_CMD, STD_ADD);
         ms_add.add_u32(0x10001, 65);
         ms_add.add_string(0x10006, "macsec1");
-        ms_add.add_u32(0x01, 1); // ether1
+        ms_add.add_u32(0x01, stable_iface_id("ether1")); // ether1
         ms_add.add_u32(0x05, mp_id);
         let ms_rep = dispatch_message(&mut session, &ms_add, &engine);
         assert!(ms_rep[0].get_u32(SYS_ERRNO).is_none());
@@ -9150,7 +9179,7 @@ mod tests {
         mv_add.add_u32(SYS_CMD, STD_ADD);
         mv_add.add_u32(0x10001, 75);
         mv_add.add_string(0x10006, "macvlan1");
-        mv_add.add_u32(0x07D1, 1); // ether1
+        mv_add.add_u32(0x07D1, stable_iface_id("ether1")); // ether1
         mv_add.add_u32(0x07D2, 1); // private
         assert!(
             dispatch_message(&mut session, &mv_add, &engine)[0]
