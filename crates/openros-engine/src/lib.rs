@@ -219,6 +219,7 @@ impl<B: SystemBackend> Engine<B> {
         table: &str,
         fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
+        validate_generic_fields(table, &fields)?;
         let existing = self.backend.list_generic(table);
         if let Some(id) = existing.first().and_then(|r| r.get(".id")).cloned() {
             self.backend.set_generic(table, &id, fields)?;
@@ -16816,6 +16817,23 @@ mod tests {
             words.push(word);
         }
         words
+    }
+
+    #[test]
+    fn singleton_writes_reject_control_characters() {
+        let mut engine = Engine::new(MockBackend::new());
+        let row =
+            |value: &str| BTreeMap::from([("timeout-connect".to_string(), value.to_string())]);
+        // Both a table without a row and one that already has it.
+        for _ in 0..2 {
+            let bad = row("5s\nglobal");
+            assert!(engine.set_generic_singleton("tool/proxy-lb", bad).is_err());
+            engine
+                .set_generic_singleton("tool/proxy-lb", row("5s"))
+                .unwrap();
+        }
+        let note = BTreeMap::from([("note".to_string(), "two\nlines".to_string())]);
+        engine.set_generic_singleton("system/note", note).unwrap();
     }
 
     #[test]
