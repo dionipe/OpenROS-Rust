@@ -164,7 +164,10 @@ pub fn render_freeradius_users(
             .map(String::as_str)
             .unwrap_or("")
             .replace('"', "\\\"");
-        let shared = parse_u32_field(u, "shared-users", 1);
+        let shared = match u.get("shared-users").map(|s| s.trim()) {
+            Some(s) if s.eq_ignore_ascii_case("unlimited") => 0,
+            _ => parse_u32_field(u, "shared-users", 1),
+        };
         let caller_id = u.get("caller-id").map(String::as_str).unwrap_or("").trim();
 
         let mut check_items = vec![format!("Cleartext-Password := \"{pass}\"")];
@@ -711,5 +714,17 @@ mod tests {
             true,
             "Sent Access-Request Id 1 from 0.0.0.0:12345 to 127.0.0.1:1812\nReceived Access-Accept Id 1 from 127.0.0.1:1812"
         ));
+    }
+    #[test]
+    fn shared_users_unlimited_omits_simultaneous_use() {
+        let mut u = BTreeMap::new();
+        u.insert("name".into(), "carol".into());
+        u.insert("password".into(), "secret".into());
+        u.insert("shared-users".into(), "unlimited".into());
+        let cfg = render_freeradius_users(&[u], &[], &[], &[], &[]);
+        assert!(
+            !cfg.contains("Simultaneous-Use"),
+            "unlimited shared-users rendered a session cap: {cfg}"
+        );
     }
 }
