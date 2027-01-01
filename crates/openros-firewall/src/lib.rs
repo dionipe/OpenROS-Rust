@@ -1762,6 +1762,10 @@ fn render_nftables_inner(
         let mut blocked_ips: Vec<String> = Vec::new();
         let mut auth_macs: Vec<String> = Vec::new();
         let mut blocked_macs: Vec<String> = Vec::new();
+        // Entries carrying both address and mac-address match only the pair,
+        // like RouterOS; neither half may authorize or block on its own.
+        let mut auth_pairs: Vec<(String, String)> = Vec::new();
+        let mut blocked_pairs: Vec<(String, String)> = Vec::new();
 
         let valid_mac = |raw: &str| -> Option<String> {
             let clean = raw.trim().to_ascii_lowercase();
@@ -1794,9 +1798,28 @@ fn render_nftables_inner(
                     continue;
                 }
                 let bind_type = r.get("type").map(String::as_str).unwrap_or("regular");
-                if let Some(ip) = r.get("address")
-                    && let Ok(clean) = validate_ipv4_or_cidr_or_range(ip)
-                {
+                let address = r
+                    .get("address")
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|ip| validate_ipv4_or_cidr_or_range(ip).ok());
+                let mac = r
+                    .get("mac-address")
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|m| valid_mac(m));
+                let has_address = r.get("address").is_some_and(|s| !s.trim().is_empty());
+                let has_mac = r.get("mac-address").is_some_and(|s| !s.trim().is_empty());
+                // An entry naming both halves only counts when both parse;
+                // never degrade it to an address-only or MAC-only match.
+                if has_address && has_mac {
+                    if let (Some(ip), Some(mac)) = (address, mac) {
+                        let pair = (ip, mac);
+                        match bind_type {
+                            "bypassed" if !auth_pairs.contains(&pair) => auth_pairs.push(pair),
+                            "blocked" if !blocked_pairs.contains(&pair) => blocked_pairs.push(pair),
+                            _ => {}
+                        }
+                    }
+                } else if let Some(clean) = address {
                     match bind_type {
                         "bypassed" => {
                             if !auth_ips.contains(&clean) {
@@ -1808,7 +1831,7 @@ fn render_nftables_inner(
                         }
                         _ => {}
                     }
-                } else if let Some(mac) = r.get("mac-address").and_then(|m| valid_mac(m)) {
+                } else if let Some(mac) = mac {
                     // [F-24] Support MAC-only ip-binding entries (`bypassed` / `blocked`)
                     match bind_type {
                         "bypassed" => {
@@ -1865,6 +1888,11 @@ fn render_nftables_inner(
             for mac in &blocked_macs {
                 out.push_str(&format!(
                     "    iifname \"{iface}\" ether saddr {mac} return\n"
+                ));
+            }
+            for (ip, mac) in auth_pairs.iter().chain(blocked_pairs.iter()) {
+                out.push_str(&format!(
+                    "    iifname \"{iface}\" ether saddr {mac} ip saddr {ip} return\n"
                 ));
             }
             // Allow walled-garden IP accept destinations without redirecting ([C-10] honors protocol & dst-port/src-port)
@@ -1948,6 +1976,11 @@ fn render_nftables_inner(
                     "    iifname \"{iface}\" ether saddr {mac} counter drop\n"
                 ));
             }
+            for (ip, mac) in &blocked_pairs {
+                out.push_str(&format!(
+                    "    iifname \"{iface}\" ether saddr {mac} ip saddr {ip} counter drop\n"
+                ));
+            }
             out.push_str(&format!(
                 "    iifname \"{iface}\" ct state established,related accept\n"
             ));
@@ -2017,6 +2050,11 @@ fn render_nftables_inner(
             for mac in &auth_macs {
                 out.push_str(&format!(
                     "    iifname \"{iface}\" ether saddr {mac} accept\n"
+                ));
+            }
+            for (ip, mac) in &auth_pairs {
+                out.push_str(&format!(
+                    "    iifname \"{iface}\" ether saddr {mac} ip saddr {ip} accept\n"
                 ));
             }
             // Block unauthorized IPv4 AND IPv6 guest forwarding (OR-41).
@@ -2620,6 +2658,79 @@ mod tests {
         assert!(script.contains("ether saddr aa:bb:cc:dd:ee:ff return"));
         assert!(script.contains("ether saddr aa:bb:cc:dd:ee:ff accept"));
         assert!(script.contains("iifname \"ether2\" meta nfproto ipv4 counter drop"));
+    }
+
+    #[test]
+    fn ip_binding_with_address_and_mac_requires_both_to_match() {
+        // RouterOS: an ip-binding entry with both address and mac-address
+        // matches only that pair. Rendering the address alone would let any
+        // device that takes the IP bypass (or be blocked) regardless of MAC.
+        let backend = MockBackend::new();
+        let mut snap = backend.snapshot();
+
+        let mut server = BTreeMap::new();
+        server.insert("name".into(), "hotspot1".into());
+        server.insert("interface".into(), "ether2".into());
+        server.insert("profile".into(), "hsprof1".into());
+        server.insert("disabled".into(), "no".into());
+        snap.generic_tables
+            .insert("ip/hotspot".into(), vec![server]);
+
+        let mut profile = BTreeMap::new();
+        profile.insert("name".into(), "hsprof1".into());
+        profile.insert("hotspot-address".into(), "192.168.88.1".into());
+        snap.generic_tables
+            .insert("ip/hotspot/profile".into(), vec![profile]);
+
+        let mut bypass = BTreeMap::new();
+        bypass.insert("address".into(), "192.168.88.10".into());
+        bypass.insert("mac-address".into(), "AA:BB:CC:DD:EE:FF".into());
+        bypass.insert("type".into(), "bypassed".into());
+        bypass.insert("disabled".into(), "no".into());
+        let mut blocked = BTreeMap::new();
+        blocked.insert("address".into(), "192.168.88.11".into());
+        blocked.insert("mac-address".into(), "11:22:33:44:55:66".into());
+        blocked.insert("type".into(), "blocked".into());
+        blocked.insert("disabled".into(), "no".into());
+        snap.generic_tables
+            .insert("ip/hotspot/ip-binding".into(), vec![bypass, blocked]);
+
+        let script = render_nftables(&snap).unwrap();
+        assert!(
+            script.contains(
+                "iifname \"ether2\" ether saddr aa:bb:cc:dd:ee:ff ip saddr 192.168.88.10 return"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "iifname \"ether2\" ether saddr aa:bb:cc:dd:ee:ff ip saddr 192.168.88.10 accept"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "iifname \"ether2\" ether saddr 11:22:33:44:55:66 ip saddr 192.168.88.11 return"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "iifname \"ether2\" ether saddr 11:22:33:44:55:66 ip saddr 192.168.88.11 counter drop"
+            ),
+            "{script}"
+        );
+        // Neither half may match on its own.
+        assert!(!script.contains("elements = { 192.168.88.10"), "{script}");
+        assert!(!script.contains("elements = { 192.168.88.11"), "{script}");
+        assert!(
+            !script.contains("ether saddr aa:bb:cc:dd:ee:ff return"),
+            "{script}"
+        );
+        assert!(
+            !script.contains("ether saddr 11:22:33:44:55:66 counter drop"),
+            "{script}"
+        );
     }
 
     #[test]
