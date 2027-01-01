@@ -213,13 +213,34 @@ impl<B: SystemBackend> Engine<B> {
         Ok(())
     }
 
+    /// Check values about to be written. Only new values are checked, so that stored
+    /// rows still load at boot and on restore.
+    fn validate_fields(
+        &self,
+        table: &str,
+        fields: &BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        validate_generic_fields(table, fields)?;
+        if table == "queue/simple"
+            && let Some(target) = fields.get("target")
+        {
+            validate_queue_target(target, |name| {
+                self.backend
+                    .list_interfaces()
+                    .iter()
+                    .any(|i| i.name == name)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Persist a singleton configuration table entry (used by WinBox 4 settings windows).
     pub fn set_generic_singleton(
         &mut self,
         table: &str,
         fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
-        validate_generic_fields(table, &fields)?;
+        self.validate_fields(table, &fields)?;
         let existing = self.backend.list_generic(table);
         if let Some(id) = existing.first().and_then(|r| r.get(".id")).cloned() {
             self.backend.set_generic(table, &id, fields)?;
@@ -243,7 +264,7 @@ impl<B: SystemBackend> Engine<B> {
         table: &str,
         mut fields: BTreeMap<String, String>,
     ) -> Result<String, String> {
-        validate_generic_fields(table, &fields)?;
+        self.validate_fields(table, &fields)?;
         if table == "user" {
             let uname = fields.get("name").cloned().unwrap_or_default();
             protect_user_credentials(&uname, &mut fields);
@@ -268,7 +289,7 @@ impl<B: SystemBackend> Engine<B> {
         id: &str,
         mut fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
-        validate_generic_fields(table, &fields)?;
+        self.validate_fields(table, &fields)?;
         if table == "user" {
             let disabling = fields.get("disabled").map(String::as_str) == Some("yes");
             let demoting = fields
@@ -1207,7 +1228,7 @@ impl<B: SystemBackend> Engine<B> {
                 // OR-09 & OR-10: Centrally reject control characters / unsafe names on mutating commands.
                 if !is_read_only_verb {
                     let (_, kv_check) = parse_args(&args);
-                    validate_generic_fields(&menu_path, &kv_check)?;
+                    self.validate_fields(&menu_path, &kv_check)?;
                 }
 
                 // [J-02] Include `sign` so signed certificate metadata persists across restarts
@@ -16458,6 +16479,41 @@ pub fn is_plain_name(name: &str) -> bool {
     !matches!(name, "." | "..") && !name.contains(['/', '\0'])
 }
 
+/// `address` or `address/prefix-length`, IPv4 or IPv6.
+fn is_address_or_prefix(value: &str) -> bool {
+    let (address, length) = match value.split_once('/') {
+        Some((address, length)) => (address, Some(length)),
+        None => (value, None),
+    };
+    let Ok(ip) = address.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    length.is_none_or(|l| l.parse::<u8>().is_ok_and(|l| l <= max))
+}
+
+/// Reject a queue target item that looks like an address but is neither a valid one
+/// nor the name of an interface.
+fn validate_queue_target(target: &str, is_interface: impl Fn(&str) -> bool) -> Result<(), String> {
+    for item in target.split(',').map(str::trim) {
+        // `<...>` names a dynamic interface; its account name may hold any character.
+        let dynamic = item.starts_with('<') && item.ends_with('>');
+        let address = item.contains(['/', ':'])
+            || item
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-'));
+        if !item.is_empty()
+            && !dynamic
+            && address
+            && !is_address_or_prefix(item)
+            && !is_interface(item)
+        {
+            return Err(format!("invalid queue target '{item}'"));
+        }
+    }
+    Ok(())
+}
+
 fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Result<(), String> {
     for (k, v) in fields {
         if !is_multiline_allowed_key(k) {
@@ -16509,6 +16565,28 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
     ) && let Some(name) = fields.get("name").filter(|n| !n.is_empty())
     {
         validate_safe_object_name(table, name)?;
+    }
+    // Interface names of every kind: a generic write stores the row without asking the kernel.
+    // Interface lists and WireGuard peers are only labels, not kernel interfaces.
+    if (table == "interface" || table.starts_with("interface/"))
+        && !matches!(table, "interface/list" | "interface/wireguard/peers")
+        && let Some(name) = fields.get("name")
+        && !is_plain_name(name)
+    {
+        return Err(format!(
+            "invalid {table} name '{name}': it must not contain a path"
+        ));
+    }
+    if table.starts_with("routing/ospf/")
+        && let Some(networks) = fields.get("networks")
+    {
+        for item in networks.split(',').map(str::trim) {
+            if !item.is_empty() && !(item.contains('/') && is_address_or_prefix(item)) {
+                return Err(format!(
+                    "invalid OSPF network '{item}': expected address/prefix"
+                ));
+            }
+        }
     }
     if table == "tool/proxy-lb" || table.starts_with("tool/proxy-lb/") {
         proxy_lb::validate_fields(fields)?;
@@ -16866,6 +16944,59 @@ mod tests {
             words.push(word);
         }
         words
+    }
+
+    #[test]
+    fn unsafe_interface_names_and_malformed_addresses_are_not_stored() {
+        let mut engine = Engine::new(MockBackend::new());
+        let row = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
+        for table in ["interface/bridge", "interface/vlan", "interface/gre"] {
+            for name in ["../../x", "a/2", ".."] {
+                let r = engine.add_generic_entry(table, row("name", name));
+                assert!(r.is_err(), "{table} {name}");
+            }
+        }
+        engine
+            .add_generic_entry("interface/bridge", row("name", "wan@isp"))
+            .unwrap();
+        for target in ["10.0.0.999/24", "10.0.0.0/33", "300.1.1.1", "lan/24"] {
+            let r = engine.add_generic_entry("queue/simple", row("target", target));
+            assert!(r.is_err(), "{target}");
+            let cmd = format!("/queue simple add name=bad target={target}");
+            assert!(engine.execute(&cmd, "admin").is_err(), "{cmd}");
+        }
+        engine
+            .add_generic_entry(
+                "queue/simple",
+                row("target", "10.0.0.0/24,2001:db8::/64,ether1.10,<pppoe-a>"),
+            )
+            .unwrap();
+        // Lists and peers are labels, so a path character is fine there.
+        for table in ["interface/list", "interface/wireguard/peers"] {
+            engine
+                .add_generic_entry(table, row("name", "Kantor A/B"))
+                .unwrap();
+            let r = engine.add_generic_entry(table, row("name", "a\rb"));
+            assert!(r.is_err(), "{table}");
+        }
+        // An existing interface is a valid target even when it looks like an address.
+        let numbered = "/queue simple add name=num target=100";
+        assert!(engine.execute(numbered, "admin").is_err());
+        engine
+            .execute("/interface bridge add name=100", "admin")
+            .unwrap();
+        engine.execute(numbered, "admin").unwrap();
+        engine
+            .add_generic_entry("queue/simple", row("target", "<pppoe-kantor/2>"))
+            .unwrap();
+        let ospf = "routing/ospf/interface-template";
+        for networks in ["abc", "10.0.0.1", "10.0.0.0/24,10.1.0.0/40"] {
+            let r = engine.add_generic_entry(ospf, row("networks", networks));
+            assert!(r.is_err(), "{networks}");
+        }
+        engine
+            .add_generic_entry(ospf, row("networks", "10.0.0.0/24, 10.1.0.0/16"))
+            .unwrap();
     }
 
     #[test]
