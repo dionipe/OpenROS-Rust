@@ -1508,6 +1508,39 @@ pub fn apply_cloud_init_and_default_dhcp(
                 Err(e) => failure = Some(e),
             }
         }
+        // The same protection for IPv6, whose link-local addresses answer on the WAN with no
+        // configuration at all. ICMPv6 carries neighbor discovery, router advertisements and
+        // path MTU discovery. Forwarded traffic is left alone, as it is for IPv4.
+        if let Some(iface) = wan_iface.as_ref().filter(|_| wired_ports > 1) {
+            let existing = engine.backend().list_generic("ipv6/firewall/filter");
+            if existing
+                .iter()
+                .all(|r| r.get("comment").is_some_and(|c| c.starts_with("defconf:")))
+            {
+                for _ in &existing {
+                    engine.execute("/ipv6 firewall filter remove 0", "boot")?;
+                }
+                let drop_wan = format!(
+                    "in-interface={iface} action=drop comment=\"defconf: drop all not coming from LAN\""
+                );
+                for rule in [
+                    "connection-state=established,related,untracked action=accept comment=\"defconf: accept established,related,untracked\"",
+                    "connection-state=invalid action=drop comment=\"defconf: drop invalid\"",
+                    "protocol=icmpv6 action=accept comment=\"defconf: accept ICMPv6\"",
+                    "in-interface=lo action=accept comment=\"defconf: accept loopback\"",
+                    "protocol=udp dst-port=546 src-address=fe80::/10 action=accept comment=\"defconf: accept DHCPv6 client\"",
+                    &drop_wan,
+                ] {
+                    match engine.execute(
+                        &format!("/ipv6 firewall filter add chain=input {rule}"),
+                        "boot",
+                    ) {
+                        Ok(_) => installed += 1,
+                        Err(e) => failure = Some(e),
+                    }
+                }
+            }
+        }
         if installed > 0 {
             actions.push(format!(
                 "default-firewall: installed {installed} defconf input protection rule(s)"
@@ -1754,6 +1787,58 @@ users:
         let first = filter_rules(&boot(&store, 2));
         assert_eq!(first, 5);
         assert_eq!(filter_rules(&boot(&store, 2)), first);
+        let _ = std::fs::remove_file(&store);
+    }
+
+    fn filter6(engine: &Engine<Box<dyn SystemBackend>>) -> Vec<BTreeMap<String, String>> {
+        engine.backend().list_generic("ipv6/firewall/filter")
+    }
+
+    #[test]
+    fn default_ipv6_firewall_closes_the_wan_on_a_new_install_only() {
+        let store = temp_store("ipv6");
+        let mut engine = boot(&store, 2);
+        let rules = filter6(&engine);
+        assert_eq!(rules.len(), 6, "{rules:?}");
+        assert_eq!(filter6(&boot(&store, 2)).len(), 6);
+
+        let (nft, warnings) =
+            openros_firewall::render_nftables_resilient(&engine.backend().snapshot()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let v6 = nft
+            .split("table ip6 openros_v6 {")
+            .nth(1)
+            .expect("ip6 table");
+        for part in [
+            "meta l4proto icmpv6 counter accept",
+            "ip6 saddr fe80::/10 udp dport 546 counter accept",
+            "iifname \"ether1\" counter drop",
+        ] {
+            assert!(v6.contains(part), "{part}: {v6}");
+        }
+
+        // Rules the administrator removed stay removed.
+        while !filter6(&engine).is_empty() {
+            engine
+                .execute("/ipv6 firewall filter remove 0", "admin")
+                .unwrap();
+        }
+        assert!(filter6(&boot(&store, 2)).is_empty());
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn default_ipv6_firewall_leaves_one_port_and_upgraded_routers_alone() {
+        let store = temp_store("ipv6-one-port");
+        assert!(filter6(&boot(&store, 1)).is_empty());
+        let _ = std::fs::remove_file(&store);
+
+        let store = temp_store("ipv6-upgrade");
+        let backend: Box<dyn SystemBackend> = Box::new(openros_sys::MockBackend::new());
+        openros_store::ConfigStore::new(&store)
+            .save(&backend.snapshot())
+            .unwrap();
+        assert!(filter6(&boot(&store, 2)).is_empty());
         let _ = std::fs::remove_file(&store);
     }
 
