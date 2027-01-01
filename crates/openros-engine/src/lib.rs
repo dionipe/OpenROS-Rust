@@ -15849,14 +15849,12 @@ fn read_iface_runtime_stats(iface: &str) -> IfaceRuntimeStats {
         .filter(|s| !s.is_empty() && s != "unknown");
     let carrier = std::fs::read_to_string(format!("/sys/class/net/{iface}/carrier"))
         .ok()
-        .map(|s| s.trim() == "1")
-        .unwrap_or(false);
-    let link = match (speed, duplex, carrier) {
-        (Some(sp), Some(dp), _) => format!("{sp}Mbps-{dp}"),
-        (Some(sp), None, _) => format!("{sp}Mbps"),
-        (None, _, true) => "link-ok".into(),
-        _ => "no-link".into(),
-    };
+        .and_then(|s| match s.trim() {
+            "1" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        });
+    let link = link_status(speed, duplex.as_deref(), carrier);
     IfaceRuntimeStats {
         rx_byte: read_stat("rx_bytes"),
         tx_byte: read_stat("tx_bytes"),
@@ -15867,6 +15865,22 @@ fn read_iface_runtime_stats(iface: &str) -> IfaceRuntimeStats {
         rx_error: read_stat("rx_errors"),
         tx_error: read_stat("tx_errors"),
         link,
+    }
+}
+
+fn link_status(speed: Option<i32>, duplex: Option<&str>, carrier: Option<bool>) -> String {
+    // An explicit carrier-down wins over speed/duplex: sysfs can keep the
+    // last negotiated values after the cable is pulled, and reporting
+    // them makes `monitor` claim link-ok on a dead port. An unreadable
+    // carrier (virtual interfaces) keeps the speed-based behaviour.
+    if carrier == Some(false) {
+        return "no-link".into();
+    }
+    match (speed, duplex) {
+        (Some(sp), Some(dp)) => format!("{sp}Mbps-{dp}"),
+        (Some(sp), None) => format!("{sp}Mbps"),
+        (None, _) if carrier == Some(true) => "link-ok".into(),
+        _ => "no-link".into(),
     }
 }
 
@@ -20832,5 +20846,27 @@ mod tests {
             filter[0].get("packet-mark").map(String::as_str),
             Some("voip")
         );
+    }
+
+    #[test]
+    fn carrier_down_wins_over_stale_speed_and_duplex() {
+        // A pulled cable can leave a stale negotiated speed/duplex in
+        // sysfs while carrier reads 0; that must report no-link, not
+        // "1000Mbps-full" (which monitor then shows as link-ok).
+        assert_eq!(
+            link_status(Some(1000), Some("full"), Some(false)),
+            "no-link"
+        );
+        assert_eq!(link_status(Some(1000), None, Some(false)), "no-link");
+        // Carrier up keeps the negotiated rate, and an unreadable carrier
+        // (virtual interfaces) keeps the previous speed-based behaviour.
+        assert_eq!(
+            link_status(Some(1000), Some("full"), Some(true)),
+            "1000Mbps-full"
+        );
+        assert_eq!(link_status(Some(1000), Some("full"), None), "1000Mbps-full");
+        assert_eq!(link_status(None, None, Some(true)), "link-ok");
+        assert_eq!(link_status(None, None, Some(false)), "no-link");
+        assert_eq!(link_status(None, None, None), "no-link");
     }
 }
