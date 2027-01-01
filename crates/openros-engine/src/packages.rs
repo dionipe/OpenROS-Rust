@@ -181,7 +181,7 @@ fn run_curl_download_with_progress(
     args.push(header_path.to_string_lossy().to_string());
     args.push("-o".into());
     args.push(part_path.to_string_lossy().to_string());
-    args.push(url.to_string());
+    push_url(&mut args, url)?;
 
     state.state = 2;
     state.status = format!("connecting to download {label}...");
@@ -967,7 +967,14 @@ fn find_curl() -> Option<&'static str> {
 
 fn build_curl_common_args(state: &PackageUpdateState) -> Vec<String> {
     let mut args = vec![
+        // `-q` must stay first so that no curlrc file is read.
+        "-q".into(),
         "-fsSL".into(),
+        "--globoff".into(),
+        "--proto".into(),
+        "=http,https".into(),
+        "--proto-redir".into(),
+        "=http,https".into(),
         "--connect-timeout".into(),
         "15".into(),
         "-H".into(),
@@ -986,6 +993,50 @@ fn build_curl_common_args(state: &PackageUpdateState) -> Vec<String> {
     args
 }
 
+/// Append `url` to a curl command line so that it can never be read as an option.
+fn push_url(args: &mut Vec<String>, url: &str) -> Result<(), String> {
+    crate::validate_http_url(url)?;
+    args.push("--url".into());
+    args.push(url.to_string());
+    Ok(())
+}
+
+/// Where release metadata comes from: the operator's `OPENROS_UPDATE_URL`, else the official
+/// GitHub releases. Management clients cannot change it.
+fn release_url(include_pre: bool) -> String {
+    #[cfg(test)]
+    if let Some(url) = TEST_RELEASE_URL.with(|u| u.borrow().clone()) {
+        return url;
+    }
+    if let Ok(custom) = std::env::var("OPENROS_UPDATE_URL")
+        && !custom.trim().is_empty()
+    {
+        custom.trim().to_string()
+    } else if include_pre {
+        format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=10")
+    } else {
+        format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RELEASE_URL: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Check the release's file name and URLs before curl runs or a file is touched.
+fn check_download_source(url: &str, asset_name: &str, sha256_url: &str) -> Result<(), String> {
+    crate::validate_http_url(url)?;
+    if !sha256_url.is_empty() {
+        crate::validate_http_url(sha256_url)?;
+    }
+    if Path::new(asset_name).file_name() != Some(asset_name.as_ref()) {
+        return Err("package file name must not contain a path".into());
+    }
+    Ok(())
+}
+
 /// Query GitHub Releases (or `OPENROS_UPDATE_URL`) and update `state` in place.
 pub fn check_for_updates(state: &mut PackageUpdateState) -> Result<String, String> {
     let mut noop = |_s: &PackageUpdateState| {};
@@ -999,15 +1050,7 @@ pub fn check_for_updates_with_progress(
 ) -> Result<String, String> {
     let curl = find_curl().ok_or("curl binary not found")?;
     let include_pre = matches!(state.channel.as_str(), "testing" | "development");
-    let url = if let Ok(custom) = std::env::var("OPENROS_UPDATE_URL")
-        && !custom.trim().is_empty()
-    {
-        custom.trim().to_string()
-    } else if include_pre {
-        format!("https://api.github.com/repos/{GITHUB_REPO}/releases?per_page=10")
-    } else {
-        format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest")
-    };
+    let url = release_url(include_pre);
 
     state.status = "finding out latest version...".into();
     on_progress(state);
@@ -1015,7 +1058,7 @@ pub fn check_for_updates_with_progress(
     let mut args = build_curl_common_args(state);
     args.push("--max-time".into());
     args.push("30".into());
-    args.push(url.clone());
+    push_url(&mut args, &url)?;
 
     let out = Command::new(curl)
         .args(&args)
@@ -1113,8 +1156,78 @@ pub fn check_for_updates_with_progress(
     Ok(state.status.clone())
 }
 
-/// Download the `.orospkg` archive referenced by `state` into `paths.upgrade_dir`, verify its
-/// SHA256 (when `SHA256SUMS` is available) and tar manifest, and stage it for next reboot.
+/// Run a download against freshly queried release metadata. The stored URLs are writable through
+/// the management interfaces, so they are never used as the source, and TLS certificates are
+/// always verified here.
+fn with_trusted_source<T>(
+    state: &mut PackageUpdateState,
+    download: impl FnOnce(&mut PackageUpdateState) -> T,
+) -> T {
+    let wanted = std::mem::replace(&mut state.check_certificate, "yes".into());
+    let out = download(state);
+    state.check_certificate = wanted;
+    out
+}
+
+// OR-12: Verify SHA256 against SHA256SUMS fail-closed (never silently skip on fetch error or missing entry)
+fn verify_checksum(
+    curl: &str,
+    state: &PackageUpdateState,
+    file: &Path,
+    asset_name: &str,
+) -> Result<(), String> {
+    if state.sha256_url.is_empty() {
+        return Err("release publishes no SHA256SUMS (fail-closed)".into());
+    }
+    if !state
+        .sha256_url
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
+        return Err("sha256_url must use https://".into());
+    }
+
+    let mut args = build_curl_common_args(state);
+    args.extend([
+        "--proto".into(),
+        "=https".into(),
+        "--proto-redir".into(),
+        "=https".into(),
+        "--max-time".into(),
+        "30".into(),
+        "--".into(),
+        state.sha256_url.clone(),
+    ]);
+    let out = Command::new(curl)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("failed to download SHA256SUMS: {e}"))?;
+    if !out.status.success() {
+        return Err("SHA256SUMS download failed (fail-closed)".into());
+    }
+    let sums = String::from_utf8_lossy(&out.stdout);
+    let expected = sums
+        .lines()
+        .find_map(|line| {
+            let mut cols = line.split_whitespace();
+            let hash = cols.next()?;
+            let fname = cols.next()?.trim_start_matches('*');
+            (fname == asset_name).then(|| hash.to_ascii_lowercase())
+        })
+        .ok_or_else(|| format!("asset '{asset_name}' not found in SHA256SUMS (fail-closed)"))?;
+    let actual = sha256_file_hex(file)
+        .map_err(|e| format!("SHA256 verification failed for {asset_name}: {e}"))?;
+    if actual != expected {
+        return Err(format!(
+            "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+/// Download the current release `.orospkg` into `paths.upgrade_dir`, verify its
+/// SHA256 and tar manifest, and stage it for next reboot.
 pub fn download_update(
     paths: &PackagePaths,
     state: &mut PackageUpdateState,
@@ -1130,14 +1243,20 @@ pub fn download_update_with_progress(
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(&PackageUpdateState),
 ) -> Result<PathBuf, String> {
+    with_trusted_source(state, |state| {
+        fetch_update(paths, state, cancel, on_progress)
+    })
+}
+
+fn fetch_update(
+    paths: &PackagePaths,
+    state: &mut PackageUpdateState,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(&PackageUpdateState),
+) -> Result<PathBuf, String> {
+    check_for_updates_with_progress(state, on_progress)?;
     if state.download_url.is_empty() {
-        check_for_updates_with_progress(state, on_progress)?;
-    }
-    if state.download_url.is_empty() {
-        return Err(
-            "no .orospkg download URL available (run 'check-for-updates' or upload .orospkg to /rw/files/)"
-                .into(),
-        );
+        return Err("the current release has no .orospkg (upload one to /rw/files/)".into());
     }
 
     let curl = find_curl().ok_or("curl binary not found")?;
@@ -1149,6 +1268,7 @@ pub fn download_update_with_progress(
     } else {
         state.asset_name.clone()
     };
+    check_download_source(&state.download_url, &asset_name, &state.sha256_url)?;
     let final_path = paths.upgrade_dir.join(&asset_name);
     let part_path = paths.upgrade_dir.join(format!("{asset_name}.part"));
     let dl_url = state.download_url.clone();
@@ -1183,81 +1303,15 @@ pub fn download_update_with_progress(
         return Err("downloaded .orospkg is missing manifest.env".into());
     }
 
-    // OR-12: Verify SHA256 against SHA256SUMS fail-closed (never silently skip on fetch error or missing entry)
-    if !state.sha256_url.is_empty() {
-        let lower_sha_url = state.sha256_url.trim().to_ascii_lowercase();
-        if !lower_sha_url.starts_with("https://") || lower_sha_url.starts_with('-') {
-            let _ = fs::remove_file(&part_path);
-            state.state = 1;
-            state.status = "ERROR: sha256_url must use https://".into();
-            on_progress(state);
-            return Err("sha256_url must use https://".into());
-        }
-        state.state = 2;
-        state.status = "verifying SHA256 checksum...".into();
+    state.state = 2;
+    state.status = "verifying SHA256 checksum...".into();
+    on_progress(state);
+    if let Err(e) = verify_checksum(curl, state, &part_path, &asset_name) {
+        let _ = fs::remove_file(&part_path);
+        state.state = 1;
+        state.status = format!("ERROR: {e}");
         on_progress(state);
-
-        let mut s_args = build_curl_common_args(state);
-        s_args.extend([
-            "--proto".into(),
-            "=https".into(),
-            "--proto-redir".into(),
-            "=https".into(),
-            "--max-time".into(),
-            "30".into(),
-            "--".into(),
-            state.sha256_url.clone(),
-        ]);
-        let s_out = Command::new(curl).args(&s_args).output().map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            state.status = "ERROR: failed to download SHA256SUMS".into();
-            state.state = 1;
-            on_progress(state);
-            format!("failed to download SHA256SUMS: {e}")
-        })?;
-        if !s_out.status.success() {
-            let _ = fs::remove_file(&part_path);
-            state.status = "ERROR: SHA256SUMS download failed".into();
-            state.state = 1;
-            on_progress(state);
-            return Err("SHA256SUMS download failed (fail-closed)".into());
-        }
-        let sums = String::from_utf8_lossy(&s_out.stdout);
-        let expected = sums
-            .lines()
-            .find_map(|line| {
-                let mut cols = line.split_whitespace();
-                let hash = cols.next()?;
-                let fname = cols.next()?.trim_start_matches('*');
-                if fname == asset_name {
-                    Some(hash.to_ascii_lowercase())
-                } else {
-                    None
-                }
-            })
-            .ok_or_else(|| {
-                let _ = fs::remove_file(&part_path);
-                state.status = "ERROR: asset missing from SHA256SUMS".into();
-                state.state = 1;
-                on_progress(state);
-                format!("asset '{asset_name}' not found in SHA256SUMS (fail-closed)")
-            })?;
-        let actual = sha256_file_hex(&part_path).map_err(|e| {
-            let _ = fs::remove_file(&part_path);
-            state.status = "ERROR: SHA256 verification failed".into();
-            state.state = 1;
-            on_progress(state);
-            format!("SHA256 verification failed for {asset_name}: {e}")
-        })?;
-        if actual != expected {
-            let _ = fs::remove_file(&part_path);
-            state.status = "ERROR: SHA256 checksum mismatch".into();
-            state.state = 1;
-            on_progress(state);
-            return Err(format!(
-                "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
-            ));
-        }
+        return Err(e);
     }
 
     // Clear older staged base-system `.orospkg` files in upgrade_dir (keep staged extra packages intact)
@@ -1320,9 +1374,19 @@ pub fn download_extra_package_with_progress(
     cancel: Option<&AtomicBool>,
     on_progress: &mut dyn FnMut(&PackageUpdateState),
 ) -> Result<PathBuf, String> {
-    if !state.extra_assets.contains_key(pkg_name) {
-        let _ = check_for_updates_with_progress(state, on_progress);
-    }
+    with_trusted_source(state, |state| {
+        fetch_extra_package(paths, state, pkg_name, cancel, on_progress)
+    })
+}
+
+fn fetch_extra_package(
+    paths: &PackagePaths,
+    state: &mut PackageUpdateState,
+    pkg_name: &str,
+    cancel: Option<&AtomicBool>,
+    on_progress: &mut dyn FnMut(&PackageUpdateState),
+) -> Result<PathBuf, String> {
+    check_for_updates_with_progress(state, on_progress)?;
     let Some((asset_name, dl_url)) = state.extra_assets.get(pkg_name).cloned() else {
         let avail: Vec<&str> = state.extra_assets.keys().map(String::as_str).collect();
         let hint = if avail.is_empty() {
@@ -1337,6 +1401,7 @@ pub fn download_extra_package_with_progress(
     fs::create_dir_all(&paths.upgrade_dir)
         .map_err(|e| format!("create upgrade dir failed: {e}"))?;
 
+    check_download_source(&dl_url, &asset_name, &state.sha256_url)?;
     let final_path = paths.upgrade_dir.join(&asset_name);
     let part_path = paths.upgrade_dir.join(format!("{asset_name}.part"));
 
@@ -1373,48 +1438,15 @@ pub fn download_extra_package_with_progress(
         ));
     }
 
-    // Verify SHA256 against SHA256SUMS if available
-    if !state.sha256_url.is_empty() {
-        state.state = 2;
-        state.status = format!("verifying SHA256 checksum for '{pkg_name}'...");
+    state.state = 2;
+    state.status = format!("verifying SHA256 checksum for '{pkg_name}'...");
+    on_progress(state);
+    if let Err(e) = verify_checksum(curl, state, &part_path, &asset_name) {
+        let _ = fs::remove_file(&part_path);
+        state.state = 0;
+        state.status = format!("ERROR: {e}");
         on_progress(state);
-
-        let mut s_args = build_curl_common_args(state);
-        s_args.push("--max-time".into());
-        s_args.push("30".into());
-        s_args.push(state.sha256_url.clone());
-        if let Ok(s_out) = Command::new(curl).args(&s_args).output()
-            && s_out.status.success()
-        {
-            let sums = String::from_utf8_lossy(&s_out.stdout);
-            if let Some(expected) = sums.lines().find_map(|line| {
-                let mut cols = line.split_whitespace();
-                let hash = cols.next()?;
-                let fname = cols.next()?.trim_start_matches('*');
-                if fname == asset_name {
-                    Some(hash.to_ascii_lowercase())
-                } else {
-                    None
-                }
-            }) {
-                let actual = sha256_file_hex(&part_path).map_err(|e| {
-                    let _ = fs::remove_file(&part_path);
-                    state.state = 0;
-                    state.status = format!("ERROR: SHA256 verification failed for '{pkg_name}'");
-                    on_progress(state);
-                    format!("SHA256 verification failed for {asset_name}: {e}")
-                })?;
-                if actual != expected {
-                    let _ = fs::remove_file(&part_path);
-                    state.state = 0;
-                    state.status = format!("ERROR: SHA256 mismatch for '{pkg_name}'");
-                    on_progress(state);
-                    return Err(format!(
-                        "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
-                    ));
-                }
-            }
-        }
+        return Err(e);
     }
 
     // Replace only older staged versions of the same extra package
@@ -1440,6 +1472,118 @@ pub fn download_extra_package_with_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serve `release` as the release metadata and any other path as `package`, recording paths.
+    fn release_server(
+        release: impl Fn(&str) -> String,
+        package: Vec<u8>,
+    ) -> Arc<Mutex<Vec<String>>> {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let release = release(&base).into_bytes();
+        TEST_RELEASE_URL.with(|u| *u.borrow_mut() = Some(format!("{base}/latest")));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&paths);
+        std::thread::spawn(move || {
+            for mut sock in listener.incoming().flatten() {
+                let mut request = [0u8; 2048];
+                let n = sock.read(&mut request).unwrap_or(0);
+                let path = String::from_utf8_lossy(&request[..n])
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                let body = if path == "/latest" {
+                    &release
+                } else {
+                    &package
+                };
+                seen.lock().unwrap().push(path);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(body);
+            }
+        });
+        paths
+    }
+
+    /// A one-entry `.orospkg` holding only `manifest.env`.
+    fn minimal_orospkg(manifest: &str) -> Vec<u8> {
+        let mut tar = vec![0u8; 1024];
+        tar[..12].copy_from_slice(b"manifest.env");
+        let size = format!("{:011o}", manifest.len());
+        tar[124..135].copy_from_slice(size.as_bytes());
+        tar[512..512 + manifest.len()].copy_from_slice(manifest.as_bytes());
+        tar
+    }
+
+    fn release_without_checksums(base: &str) -> String {
+        format!(
+            r#"{{"tag_name":"v99.0.0","assets":[
+                {{"name":"openros-rust-99.0.0-x86_64.orospkg","browser_download_url":"{base}/official/system"}},
+                {{"name":"iot-99.0.0-x86_64.orospkg","browser_download_url":"{base}/official/iot"}}]}}"#
+        )
+    }
+
+    fn client_written_state() -> PackageUpdateState {
+        let other = "http://127.0.0.1:9/other.orospkg".to_string();
+        PackageUpdateState {
+            check_certificate: "no".into(),
+            latest_version: "99.0.0".into(),
+            download_url: other.clone(),
+            asset_name: "../other.orospkg".into(),
+            sha256_url: "-o/etc/x".into(),
+            extra_assets: BTreeMap::from([("iot".into(), ("other.orospkg".into(), other))]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn stored_download_values_do_not_choose_the_source_and_checksums_are_required() {
+        let seen = release_server(release_without_checksums, minimal_orospkg("KIND=extra\n"));
+        let dir = std::env::temp_dir().join(format!("openros-pkg-src-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let paths = PackagePaths::from_files_dir(&dir.join("files"));
+
+        let mut state = client_written_state();
+        let err = download_update(&paths, &mut state).unwrap_err();
+        assert!(err.contains("no SHA256SUMS"), "{err}");
+
+        let mut state = client_written_state();
+        let err = download_extra_package(&paths, &mut state, "iot").unwrap_err();
+        assert!(err.contains("no SHA256SUMS"), "{err}");
+        assert_eq!(state.check_certificate, "no");
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["/latest", "/official/system", "/latest", "/official/iot"]
+        );
+        assert_eq!(fs::read_dir(&paths.upgrade_dir).unwrap().count(), 0);
+        TEST_RELEASE_URL.with(|u| *u.borrow_mut() = None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_file_names_and_urls_are_checked() {
+        let ok = "https://example.invalid/a.orospkg";
+        for (url, name, sha) in [
+            ("-o/etc/x", "a.orospkg", ""),
+            ("file:///etc/hostname", "a.orospkg", ""),
+            (ok, "a.orospkg", "-o/etc/x"),
+            (ok, "../a.orospkg", ""),
+            (ok, "/etc/a.orospkg", ""),
+        ] {
+            assert!(
+                check_download_source(url, name, sha).is_err(),
+                "{url} {name}"
+            );
+        }
+        assert!(check_download_source(ok, "a.orospkg", ok).is_ok());
+    }
 
     #[test]
     fn semver_comparison_handles_v_prefix_and_prerelease() {

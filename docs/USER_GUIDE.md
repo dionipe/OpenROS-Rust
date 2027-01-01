@@ -239,6 +239,8 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 /system package downgrade
 ```
 
+Unduhan paket selalu memakai rilis yang ditanyakan ulang saat itu (GitHub Releases, atau `OPENROS_UPDATE_URL` yang disetel operator di server). URL yang tersimpan di konfigurasi tidak dipakai, sertifikat TLS selalu diperiksa saat mengunduh (`check-certificate=no` hanya berlaku untuk `check-for-updates`), dan paket utama maupun ekstra wajib cocok dengan `SHA256SUMS` rilis yang diambil lewat HTTPS.
+
 ### 8 Paket Ekstra Modular (OverlayFS)
 Pasang online dengan `/system package update download package=<nama>` lalu `/system reboot`, atau upload file `.orospkg` ke **Files**:
 
