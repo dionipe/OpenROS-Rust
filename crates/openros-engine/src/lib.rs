@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 pub mod accel_ppp;
+pub mod asn_prefix;
 pub mod cloud_init;
 pub mod container;
 pub mod hotspot;
