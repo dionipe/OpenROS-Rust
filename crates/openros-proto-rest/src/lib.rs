@@ -3394,7 +3394,17 @@ where
                                 guard.lookup_credentials(&u, &p, Policy::RestApi)
                             }
                         };
-                        matches!(lookup, Ok((_, hash)) if openros_auth::verify_password(&p, &hash))
+                        if matches!(&lookup, Err(e) if e == "locked") {
+                            return false;
+                        }
+                        let ok = matches!(lookup, Ok((_, hash)) if openros_auth::verify_password(&p, &hash));
+                        // A guess refused here never reaches the normal login path.
+                        if !ok {
+                            auth.lock()
+                                .expect("auth mutex poisoned")
+                                .record_login_failure(&peer_addr);
+                        }
+                        ok
                     },
                 );
                 if !preauth_ok {
@@ -5029,6 +5039,44 @@ mod tests {
                 .len(),
             0,
             "GET must never create firewall address-list entries"
+        );
+    }
+
+    #[test]
+    fn large_body_login_failures_count_toward_lockout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("Lockout-pass-1")));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Declares a large body and sends none of it.
+        for guess in 0..5 {
+            let reply = rt.block_on(async {
+                let (mut client, server) = tokio::io::duplex(1 << 16);
+                let task = tokio::spawn(handle_conn(
+                    server,
+                    "10.0.0.9".into(),
+                    "www",
+                    Arc::clone(&engine),
+                    Arc::clone(&auth),
+                ));
+                let head = format!(
+                    "POST /rest/exec HTTP/1.1\r\nAuthorization: {}\r\nContent-Length: 70000\r\n\r\n",
+                    basic_hdr("admin", &format!("wrong-{guess}"))
+                );
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                let _ = task.await;
+                String::from_utf8_lossy(&reply).into_owned()
+            });
+            assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+        }
+        assert!(
+            auth.lock().unwrap().is_ip_locked("10.0.0.9").is_some(),
+            "five refused logins must lock the address"
         );
     }
 
