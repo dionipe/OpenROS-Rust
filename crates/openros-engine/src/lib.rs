@@ -709,6 +709,9 @@ impl<B: SystemBackend> Engine<B> {
                 );
             }
         }
+        for problem in vpn_render_problems(&snap) {
+            self.record_log("ppp,warning", problem);
+        }
         if let Err(e) = apply_vpn_and_ppp_from_snapshot(&snap) {
             self.record_log("ppp,warning", format!("PPP/VPN resync warning: {e}"));
         }
@@ -1800,6 +1803,21 @@ impl<B: SystemBackend> Engine<B> {
                         let _ = apply_policy_routing_from_tables(
                             &self.backend.snapshot().generic_tables,
                         );
+                    }
+                    // Refuse a change that would leave an entry out of the generated files.
+                    // Entries that were already unusable do not block other changes.
+                    if is_live_backend && (is_ipsec_related || is_pppoe_related) {
+                        let old = before.as_ref().map(vpn_render_problems).unwrap_or_default();
+                        let new: Vec<String> = vpn_render_problems(&self.backend.snapshot())
+                            .into_iter()
+                            .filter(|p| !old.contains(p))
+                            .collect();
+                        if !new.is_empty() {
+                            if let Some(snap) = before {
+                                let _ = self.backend.restore(snap);
+                            }
+                            return Err(new.join("; "));
+                        }
                     }
                     if is_ipsec_related
                         && let Err(ipsec_err) = if is_live_backend {
@@ -13604,6 +13622,101 @@ pub fn apply_swanctl_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<
     apply_swanctl_from_tables_and_pools(&snap.generic_tables, &snap.pools)
 }
 
+/// The configured OpenVPN server port, or `None` when it is not a port number.
+fn ovpn_server_port(server: &BTreeMap<String, String>) -> Option<u16> {
+    match server.get("port").map(String::as_str) {
+        None | Some("") => Some(1194),
+        Some(port) => port.parse().ok().filter(|p| *p != 0),
+    }
+}
+
+/// Whether a certificate name can appear unquoted in an OpenVPN configuration line.
+fn is_ovpn_certificate_name(name: &str) -> bool {
+    !name
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\' | '#' | ';'))
+}
+
+fn has_control(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+type GenericTables = BTreeMap<String, Vec<BTreeMap<String, String>>>;
+
+/// The tables without the IPsec peers that cannot be rendered, and why each one was left out.
+/// One bad stored value must not keep the other peers from being configured.
+fn renderable_ipsec_tables(
+    tables: &GenericTables,
+    ip_pools: &[openros_sys::IpPoolRecord],
+) -> (GenericTables, Vec<(String, String)>) {
+    let mut usable = tables.clone();
+    let mut skipped = Vec::new();
+    if render_swanctl_from_tables_and_pools(tables, ip_pools).is_ok() {
+        return (usable, skipped);
+    }
+    let mut kept = Vec::new();
+    for peer in tables.get("ip/ipsec/peer").cloned().unwrap_or_default() {
+        let mut alone = tables.clone();
+        alone.insert("ip/ipsec/peer".into(), vec![peer.clone()]);
+        match render_swanctl_from_tables_and_pools(&alone, ip_pools) {
+            Ok(_) => kept.push(peer),
+            Err(why) => {
+                let name = peer.get("name").cloned().unwrap_or_default();
+                skipped.push((name, why));
+            }
+        }
+    }
+    usable.insert("ip/ipsec/peer".into(), kept);
+    (usable, skipped)
+}
+
+/// Configured entries that are left out of the OpenVPN, PPP and strongSwan files.
+pub fn vpn_render_problems(snap: &openros_sys::StateSnapshot) -> Vec<String> {
+    let rows = |table: &str| snap.generic_tables.get(table).into_iter().flatten();
+    let text =
+        |row: &BTreeMap<String, String>, key: &str| row.get(key).cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for server in rows("interface/ovpn-server/server") {
+        if text(server, "disabled") == "yes" {
+            continue;
+        }
+        let name = text(server, "name");
+        let name = name.escape_debug();
+        let certificate = text(server, "certificate");
+        if ovpn_server_port(server).is_none() {
+            out.push(format!(
+                "ovpn server '{name}' skipped: port is not a port number"
+            ));
+        } else if !is_ovpn_certificate_name(&certificate) {
+            out.push(format!(
+                "ovpn server '{name}' skipped: invalid certificate name"
+            ));
+        } else if let Err(why) = resolve_vpn_cert_paths_checked(&certificate) {
+            out.push(format!("ovpn server '{name}' skipped: {why}"));
+        }
+    }
+    for secret in rows("ppp/secret") {
+        if has_control(&text(secret, "name")) || has_control(&text(secret, "password")) {
+            out.push(format!(
+                "ppp secret '{}' left out of the OpenVPN user list: control character",
+                text(secret, "name").escape_debug()
+            ));
+        }
+    }
+    for server in rows("interface/l2tp-server/server") {
+        if has_control(&text(server, "ipsec-secret")) {
+            out.push("l2tp server IPsec profile skipped: control character in ipsec-secret".into());
+        }
+    }
+    for (name, why) in renderable_ipsec_tables(&snap.generic_tables, &snap.pools).1 {
+        out.push(format!(
+            "IPsec peer '{}' skipped: {why}",
+            name.escape_debug()
+        ));
+    }
+    out
+}
+
 /// Render `swanctl.conf` and list the peers that must not have an active SA.
 fn render_swanctl_from_tables_and_pools(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
@@ -13896,7 +14009,9 @@ pub fn apply_swanctl_from_tables_and_pools(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
     ip_pools: &[openros_sys::IpPoolRecord],
 ) -> Result<String, String> {
-    let (conf, inactive_peer_names) = render_swanctl_from_tables_and_pools(tables, ip_pools)?;
+    let (usable, skipped) = renderable_ipsec_tables(tables, ip_pools);
+    let (conf, mut inactive_peer_names) = render_swanctl_from_tables_and_pools(&usable, ip_pools)?;
+    inactive_peer_names.extend(skipped.into_iter().map(|(name, _)| name));
     let _ = std::fs::write("/run/openros-swanctl.conf", &conf);
     let swan_dir = std::path::Path::new("/etc/swanctl/conf.d");
     if swan_dir.exists() {
@@ -14931,7 +15046,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         let use_ipsec = l2tp.get("use-ipsec").map(String::as_str).unwrap_or("no");
         let psk = l2tp.get("ipsec-secret").map(String::as_str).unwrap_or("");
         let l2tp_swan = std::path::Path::new("/etc/swanctl/conf.d/openros-l2tp.conf");
-        if enabled && use_ipsec != "no" && !psk.is_empty() {
+        if enabled && use_ipsec != "no" && !psk.is_empty() && !has_control(psk) {
             let swan_cfg = format!(
                 "connections {{\n  openros-l2tp {{\n    version = 1\n    encap = yes\n    unique = never\n    dpd_delay = 30s\n    rekey_time = 0s\n    proposals = aes256-sha256-modp2048,aes256-sha1-modp2048,aes128-sha256-modp2048,aes128-sha1-modp2048,aes256-sha256-modp1024,aes256-sha1-modp1024,aes128-sha1-modp1024,aes256-sha256-ecp256,aes256-sha1-ecp256,aes128-sha1-ecp256,aes256-sha256-modp1536,aes256-sha1-modp1536,default\n    local {{ auth = psk }}\n    remote {{ auth = psk }}\n    children {{\n      l2tp {{\n        mode = transport\n        local_ts = dynamic[17/1701]\n        remote_ts = dynamic[17/any]\n        esp_proposals = aes256-sha256,aes256-sha1,aes128-sha256,aes128-sha1\n        start_action = none\n        dpd_action = clear\n      }}\n    }}\n  }}\n}}\nsecrets {{\n  ike-l2tp {{\n    secret = \"{}\"\n  }}\n}}\n",
                 psk.replace('\\', "\\\\").replace('"', "\\\"")
@@ -15049,6 +15164,13 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             continue;
         }
         let svc = s.get("service").map(String::as_str).unwrap_or("any");
+        // One user per line: a line break in a value would add another accepted login.
+        if ["name", "password"]
+            .iter()
+            .any(|k| s.get(*k).is_some_and(|v| has_control(v)))
+        {
+            continue;
+        }
         if svc == "any" || svc == "ovpn" {
             let u = s.get("name").map(String::as_str).unwrap_or("");
             let p = s.get("password").map(String::as_str).unwrap_or("");
@@ -15081,8 +15203,16 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         if srv.get("disabled").map(String::as_str) == Some("yes") {
             continue;
         }
+        let certificate = srv.get("certificate").map(String::as_str).unwrap_or("none");
+        // A server left out here is stopped below, like a removed one.
+        let Some(port) = ovpn_server_port(srv).filter(|_| {
+            is_ovpn_certificate_name(certificate)
+                && resolve_vpn_cert_paths_checked(certificate).is_ok()
+        }) else {
+            let _ = std::fs::remove_file(format!("/run/openros-ovpnsrv-{idx}.conf"));
+            continue;
+        };
         active_ovpn_indices.insert(idx);
-        let port = srv.get("port").map(String::as_str).unwrap_or("1194");
         let proto = match srv.get("protocol").map(String::as_str).unwrap_or("tcp") {
             "udp" => "udp",
             _ => "tcp-server",
@@ -19210,5 +19340,55 @@ mod tests {
         ok_fields.insert("name".into(), "normaluser2".into());
         ok_fields.insert("password".into(), "NormalPass123".into());
         assert!(engine.add_generic_entry("ppp/secret", ok_fields).is_ok());
+    }
+
+    #[test]
+    fn unusable_stored_values_are_left_out_of_vpn_files() {
+        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(ovpn_server_port(&row(&[])), Some(1194));
+        assert_eq!(ovpn_server_port(&row(&[("port", "443")])), Some(443));
+        for bad in ["1194\nplugin /tmp/x.so", "1194 x", "0", "70000"] {
+            assert_eq!(ovpn_server_port(&row(&[("port", bad)])), None, "{bad:?}");
+        }
+
+        let mut engine = Engine::new(MockBackend::new());
+        for cmd in [
+            "/ip ipsec peer add name=baik address=203.0.113.10",
+            "/ip ipsec identity add peer=baik secret=rahasia-uji-123",
+            "/ip ipsec policy add peer=baik src-address=10.1.0.0/24 dst-address=10.2.0.0/24",
+            "/ip ipsec peer add name=rusak address=203.0.113.11",
+            "/ip ipsec identity add peer=rusak secret=rahasia-uji-456",
+            "/ip ipsec policy add peer=rusak src-address=10.3.0.0/24 dst-address=10.4.0.0/24",
+        ] {
+            engine.execute(cmd, "admin").unwrap();
+        }
+        let mut snap = engine.backend().snapshot();
+        let policies = snap.generic_tables.get_mut("ip/ipsec/policy").unwrap();
+        let broken = policies
+            .iter_mut()
+            .find(|p| p.get("peer").map(String::as_str) == Some("rusak"))
+            .unwrap();
+        broken.insert("src-address".into(), "10.3.0.0/24\nupdown = /tmp/x".into());
+        snap.generic_tables.insert(
+            "interface/ovpn-server/server".into(),
+            vec![row(&[("name", "o1"), ("port", "1194\nplugin /tmp/x.so")])],
+        );
+
+        let (usable, skipped) = renderable_ipsec_tables(&snap.generic_tables, &snap.pools);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0].0, "rusak");
+        let (conf, _) = render_swanctl_from_tables_and_pools(&usable, &snap.pools).unwrap();
+        assert!(
+            conf.contains("baik") && !conf.contains("rusak") && !conf.contains("updown"),
+            "{conf}"
+        );
+        let problems = vpn_render_problems(&snap);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("ovpn server 'o1' skipped"));
     }
 }
