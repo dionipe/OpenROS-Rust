@@ -343,7 +343,7 @@ pub mod native {
     }
 
     /// Perform early boot router initialization matching original OpenROS `rc.boot` & `openros_ports.py`:
-    /// - Enable router kernel sysctls (`promote_secondaries`, `keep_addr_on_down`, IPv4/IPv6 forwarding)
+    /// - Enable router kernel sysctls (`promote_secondaries`, `keep_addr_on_down`) with IPv4/IPv6 forwarding off
     /// - Deterministically rename physical Ethernet ports (`eth0`/`ens3` -> `ether1`, `ether2`, ...)
     /// - Bring physical Ethernet ports and loopback UP so interfaces are immediately usable.
     pub fn boot_init() -> Result<Vec<(String, String)>, String> {
@@ -352,8 +352,9 @@ pub mod native {
             ("/proc/sys/net/ipv4/conf/all/rp_filter", "0\n"),
             ("/proc/sys/net/ipv4/conf/default/rp_filter", "0\n"),
             ("/proc/sys/net/ipv6/conf/all/keep_addr_on_down", "1\n"),
-            ("/proc/sys/net/ipv4/ip_forward", "1\n"),
-            ("/proc/sys/net/ipv6/conf/all/forwarding", "1\n"),
+            // Off until a firewall ruleset is loaded, see `openros_engine::apply_forwarding`.
+            ("/proc/sys/net/ipv4/ip_forward", "0\n"),
+            ("/proc/sys/net/ipv6/conf/all/forwarding", "0\n"),
             ("/proc/sys/net/bridge/bridge-nf-call-iptables", "0\n"),
             ("/proc/sys/net/bridge/bridge-nf-call-ip6tables", "0\n"),
             ("/proc/sys/net/bridge/bridge-nf-filter-vlan-tagged", "0\n"),

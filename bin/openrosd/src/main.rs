@@ -172,6 +172,12 @@ fn main() -> ExitCode {
                         eprintln!("error: firewall apply failed at boot-init: {fw_err}");
                     }
                 }
+                if e.backend().backend_name() != "mock" {
+                    openros_engine::apply_forwarding(&snap);
+                }
+                if let Some(why) = openros_firewall::failure_status() {
+                    eprintln!("error: firewall: {why}");
+                }
                 let _ =
                     openros_firewall::conntrack::apply_conntrack_from_tables(&snap.generic_tables);
                 let _ = openros_engine::apply_qos_from_snapshot(&snap);

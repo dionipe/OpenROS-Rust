@@ -3065,7 +3065,7 @@ impl<B: SystemBackend> Engine<B> {
                 row.insert("free-memory".into(), format!("{}KiB", r.free_memory_kib));
                 row.insert("total-memory".into(), format!("{}KiB", r.total_memory_kib));
                 row.insert("cpu-count".into(), r.cpu_count.to_string());
-                let text = format!(
+                let mut text = format!(
                     "        version: {}\n         kernel: {}\n   architecture: {}\n         uptime: {}s\n    free-memory: {}KiB\n   total-memory: {}KiB\n      cpu-count: {}\n",
                     r.version,
                     r.kernel,
@@ -3075,6 +3075,12 @@ impl<B: SystemBackend> Engine<B> {
                     r.total_memory_kib,
                     r.cpu_count
                 );
+                if self.backend.backend_name() != "mock"
+                    && let Some(why) = openros_firewall::failure_status()
+                {
+                    text.push_str(&format!("       firewall: {why}\n"));
+                    row.insert("firewall".into(), why);
+                }
                 Ok(CommandOutput {
                     text,
                     rows: vec![row],
@@ -15237,6 +15243,45 @@ pub fn resolve_vpn_cert_paths(cert_name: &str) -> (String, String) {
     )
 }
 
+/// Switch packet forwarding on (unless `/ip settings` or `/ipv6 settings` say no), but only while
+/// a firewall ruleset is loaded. Changing these sysctls resets other per-interface settings, so
+/// call this before [`apply_ip_and_ipv6_settings_from_snapshot`].
+pub fn apply_forwarding(snap: &openros_sys::StateSnapshot) {
+    apply_forwarding_at(
+        snap,
+        std::path::Path::new("/proc/sys/net"),
+        openros_firewall::firewall_is_loaded,
+    );
+}
+
+fn apply_forwarding_at(
+    snap: &openros_sys::StateSnapshot,
+    root: &std::path::Path,
+    firewall_loaded: impl Fn() -> bool,
+) {
+    for (table, key, file) in [
+        ("ip/settings", "ip-forward", "ipv4/ip_forward"),
+        ("ipv6/settings", "forward", "ipv6/conf/all/forwarding"),
+    ] {
+        let wanted = snap
+            .generic_tables
+            .get(table)
+            .and_then(|rows| rows.first())
+            .and_then(|row| row.get(key))
+            .and_then(|s| Value::parse_bool(s))
+            .unwrap_or(true);
+        let path = root.join(file);
+        let Ok(current) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        // The value is compared first: it is cheap, and `nft` only runs when something changes.
+        if wanted == (current.trim() == "1") || (wanted && !firewall_loaded()) {
+            continue;
+        }
+        let _ = std::fs::write(&path, if wanted { "1\n" } else { "0\n" });
+    }
+}
+
 /// [J-03] Re-apply saved `/ip/settings` and `/ipv6/settings` sysctls on boot/daemon startup.
 pub fn apply_ip_and_ipv6_settings_from_snapshot(snap: &openros_sys::StateSnapshot) {
     if let Some(row) = snap
@@ -15244,12 +15289,6 @@ pub fn apply_ip_and_ipv6_settings_from_snapshot(snap: &openros_sys::StateSnapsho
         .get("ip/settings")
         .and_then(|v| v.first())
     {
-        if let Some(v) = row.get("ip-forward").and_then(|s| Value::parse_bool(s)) {
-            let _ = std::fs::write(
-                "/proc/sys/net/ipv4/ip_forward",
-                if v { "1\n" } else { "0\n" },
-            );
-        }
         if let Some(v) = row.get("rp-filter") {
             let num = match v.as_str() {
                 "strict" | "1" => "1\n",
@@ -15285,12 +15324,6 @@ pub fn apply_ip_and_ipv6_settings_from_snapshot(snap: &openros_sys::StateSnapsho
         .get("ipv6/settings")
         .and_then(|v| v.first())
     {
-        if let Some(v) = row.get("forward").and_then(|s| Value::parse_bool(s)) {
-            let _ = std::fs::write(
-                "/proc/sys/net/ipv6/conf/all/forwarding",
-                if v { "1\n" } else { "0\n" },
-            );
-        }
         if let Some(v) = row.get("accept-router-advertisements") {
             let num = match v.as_str() {
                 "no" | "0" => "0\n",
@@ -16778,6 +16811,32 @@ pub fn system_software_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forwarding_waits_for_a_loaded_firewall() {
+        let root = std::env::temp_dir().join(format!("openros-forward-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("ipv4")).unwrap();
+        std::fs::create_dir_all(root.join("ipv6/conf/all")).unwrap();
+        let v4 = root.join("ipv4/ip_forward");
+        let v6 = root.join("ipv6/conf/all/forwarding");
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap().trim().to_string();
+        std::fs::write(&v4, "0\n").unwrap();
+        std::fs::write(&v6, "0\n").unwrap();
+        let mut engine = Engine::new(openros_sys::MockBackend::new());
+        let snap = engine.backend().snapshot();
+
+        apply_forwarding_at(&snap, &root, || false);
+        assert_eq!((read(&v4), read(&v6)), ("0".into(), "0".into()));
+        apply_forwarding_at(&snap, &root, || true);
+        assert_eq!((read(&v4), read(&v6)), ("1".into(), "1".into()));
+
+        engine
+            .execute("/ip settings set ip-forward=no", "admin")
+            .unwrap();
+        apply_forwarding_at(&engine.backend().snapshot(), &root, || true);
+        assert_eq!((read(&v4), read(&v6)), ("0".into(), "1".into()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn ppp_row(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
