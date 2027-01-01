@@ -587,8 +587,12 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
                 .map_err(|_| format!("invalid OSPF router-id '{}'", o.router_id))?;
             out.push_str(&format!(" ospf router-id {}\n", o.router_id));
         }
-        for net in &o.networks {
-            out.push_str(&format!(" network {net} area {}\n", o.area_id));
+        // OR-79: FRR rejects mixing per-interface `ip ospf area` with `router ospf` `network ... area`.
+        // Emit `network` statements only when no explicit per-interface bindings were emitted.
+        if o.interfaces.is_empty() {
+            for net in &o.networks {
+                out.push_str(&format!(" network {net} area {}\n", o.area_id));
+            }
         }
         for p in &o.passive_interfaces {
             out.push_str(&format!(" passive-interface {p}\n"));
@@ -895,14 +899,32 @@ pub fn routing_config_from_tables(
                 local_address,
                 router_id,
                 cluster_id,
+                // OR-44: Support RouterOS 7 CLI dotted keys (`input.filter`, `input.filter-chain`,
+                // `output.filter-chain`) in addition to hyphenated WebFig/WinBox keys.
                 input_filter: r
                     .get("input-filter")
-                    .or_else(|| tmpl.and_then(|t| t.get("input-filter")))
+                    .or_else(|| r.get("input.filter"))
+                    .or_else(|| r.get("input.filter-chain"))
+                    .or_else(|| {
+                        tmpl.and_then(|t| {
+                            t.get("input-filter")
+                                .or_else(|| t.get("input.filter"))
+                                .or_else(|| t.get("input.filter-chain"))
+                        })
+                    })
                     .cloned()
                     .unwrap_or_default(),
                 output_filter: r
                     .get("output-filter")
-                    .or_else(|| tmpl.and_then(|t| t.get("output-filter")))
+                    .or_else(|| r.get("output.filter"))
+                    .or_else(|| r.get("output.filter-chain"))
+                    .or_else(|| {
+                        tmpl.and_then(|t| {
+                            t.get("output-filter")
+                                .or_else(|| t.get("output.filter"))
+                                .or_else(|| t.get("output.filter-chain"))
+                        })
+                    })
                     .cloned()
                     .unwrap_or_default(),
                 hold_time,

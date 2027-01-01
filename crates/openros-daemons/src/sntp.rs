@@ -77,19 +77,39 @@ pub fn query_sntp(server: &str, timeout: Duration) -> Result<SntpReply, String> 
         "0.0.0.0:0"
     };
     let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("SNTP bind failed: {e}"))?;
+    // OR-71: Connect socket to target NTP server so kernel drops off-path packets from other IPs/ports.
+    sock.connect(addr)
+        .map_err(|e| format!("SNTP connect to {server} failed: {e}"))?;
     sock.set_read_timeout(Some(timeout))
         .map_err(|e| format!("SNTP timeout setup failed: {e}"))?;
     sock.set_write_timeout(Some(timeout))
         .map_err(|e| format!("SNTP timeout setup failed: {e}"))?;
 
-    let req = build_request_packet();
-    sock.send_to(&req, addr)
+    let mut req = build_request_packet();
+    // OR-71: Stamp a random 8-byte client transmit timestamp nonce and verify it matches Originate.
+    let mut nonce = [0u8; 8];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        let _ = f.read_exact(&mut nonce);
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0xA5A5_5A5A_1234_5678);
+        nonce = nanos.to_be_bytes();
+    }
+    req[40..48].copy_from_slice(&nonce);
+
+    sock.send(&req)
         .map_err(|e| format!("SNTP send to {server} failed: {e}"))?;
 
     let mut buf = [0u8; 64];
-    let (n, _) = sock
-        .recv_from(&mut buf)
+    let n = sock
+        .recv(&mut buf)
         .map_err(|e| format!("SNTP recv from {server} failed: {e}"))?;
+    if n < 48 || buf[24..32] != nonce {
+        return Err("SNTP reply originate timestamp mismatch".into());
+    }
 
     let local_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

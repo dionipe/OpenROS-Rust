@@ -1146,7 +1146,8 @@ impl<B: SystemBackend> Engine<B> {
                         || menu_path == "container"
                         || menu_path.starts_with("container/")
                         || menu_path == "system/reset-configuration"
-                        || (menu_path == "system/backup" && v == "load"))
+                        || (menu_path == "system/backup" && v == "load")
+                        || menu_path == "system/i2c")
                         && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
                     {
                         return Err("not enough permissions (requires policy)".into());
@@ -3435,6 +3436,12 @@ impl<B: SystemBackend> Engine<B> {
                 let addr = openros_sys::i2c::validate_i2c_address(
                     openros_sys::i2c::parse_u8_hex_or_dec(addr_raw)?,
                 )?;
+                // OR-64: Block raw SMBus writes to RAM SPD EEPROM range (0x50..=0x57).
+                if (0x50..=0x57).contains(&addr) {
+                    return Err(format!(
+                        "refused: writing to SPD EEPROM address 0x{addr:02x} (0x50-0x57) is blocked for hardware safety"
+                    ));
+                }
                 let mode = match kv.get("mode") {
                     Some(raw) => openros_sys::i2c::SmbusMode::parse(raw)?,
                     None => openros_sys::i2c::SmbusMode::Byte,

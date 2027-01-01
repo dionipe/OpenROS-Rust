@@ -34,6 +34,11 @@ pub fn parse_query(pkt: &[u8]) -> Option<DnsQuestion> {
     }
     let id = u16::from_be_bytes([pkt[0], pkt[1]]);
     let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    // OR-65: Drop DNS responses (QR=1) and non-standard opcodes (opcode != 0) to prevent
+    // reflection/infinite response loops.
+    if (flags & 0x8000) != 0 || ((flags >> 11) & 0x0F) != 0 {
+        return None;
+    }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
     if qdcount == 0 {
         return None;
@@ -55,6 +60,11 @@ pub fn parse_query(pkt: &[u8]) -> Option<DnsQuestion> {
             return None;
         }
         let label = std::str::from_utf8(&pkt[pos..pos + len]).ok()?;
+        // OR-28: Reject embedded dots/control chars inside a single DNS wire label so
+        // `\x0dwww.bank.test` can never collide with `www.bank.test` in the cache.
+        if label.contains('.') || label.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return None;
+        }
         labels.push(label.to_ascii_lowercase());
         pos += len;
     }
@@ -700,10 +710,56 @@ pub async fn serve_udp(
     Ok(local_addr)
 }
 
+fn random_u16_txid() -> u16 {
+    let mut b = [0u8; 2];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut b).is_ok() {
+            return u16::from_be_bytes(b);
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0x5A3C);
+    ((nanos ^ (nanos >> 16)) & 0xFFFF) as u16
+}
+
+fn response_matches_question(
+    query: &[u8],
+    q: &DnsQuestion,
+    resp: &[u8],
+    expected_txid: u16,
+) -> bool {
+    if resp.len() < q.question_end || resp.len() < 12 {
+        return false;
+    }
+    // Check TXID matches our randomized upstream TXID
+    if u16::from_be_bytes([resp[0], resp[1]]) != expected_txid {
+        return false;
+    }
+    // Must be a response (QR=1)
+    if (resp[2] & 0x80) == 0 {
+        return false;
+    }
+    // Question count must be >= 1 and wire question section must match (ASCII case-insensitive)
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]);
+    if qdcount == 0 {
+        return false;
+    }
+    let q_sec = &query[12..q.question_end];
+    let r_sec = &resp[12..q.question_end];
+    q_sec
+        .iter()
+        .zip(r_sec.iter())
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
 async fn resolve_with_upstream(
     query: Vec<u8>,
     resolver: Arc<Mutex<DnsResolver>>,
 ) -> Option<Vec<u8>> {
+    let q = parse_query(&query)?;
     let local_reply = {
         let mut guard = resolver.lock().expect("dns resolver mutex poisoned");
         guard.resolve_local(&query, Instant::now())
@@ -713,39 +769,59 @@ async fn resolve_with_upstream(
     }
     let upstreams = {
         let guard = resolver.lock().expect("dns resolver mutex poisoned");
-        match parse_query(&query) {
-            Some(q) => guard.upstreams_for(&q.qname),
-            None => guard.upstreams.clone(),
-        }
+        guard.upstreams_for(&q.qname)
     };
     for upstream in upstreams {
-        if let Ok(up_sock) = UdpSocket::bind("0.0.0.0:0").await
-            && up_sock.send_to(&query, upstream).await.is_ok()
-        {
-            let mut up_buf = [0u8; 4096];
-            if let Ok(Ok((un, _))) =
-                tokio::time::timeout(Duration::from_secs(2), up_sock.recv_from(&mut up_buf)).await
-            {
-                let resp_vec = up_buf[..un].to_vec();
-                // [G-10] Cache using the response's minimum RR TTL (skip caching when TTL is 0)
-                let ttl_secs = extract_min_ttl(&resp_vec).unwrap_or(60).min(86_400);
-                if ttl_secs > 0
-                    && let Some(q) = parse_query(&query)
-                {
-                    let mut guard = resolver.lock().expect("dns resolver mutex poisoned");
-                    guard.insert_cache(
-                        q.qname,
-                        q.qtype,
-                        resp_vec.clone(),
-                        Duration::from_secs(u64::from(ttl_secs)),
-                    );
+        let bind_addr = if upstream.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
+        let Ok(up_sock) = UdpSocket::bind(bind_addr).await else {
+            continue;
+        };
+        // OR-27: Connect UDP socket to the upstream address so the kernel rejects spoofed
+        // packets from any other source IP/port, and randomize TXID per upstream query.
+        if up_sock.connect(upstream).await.is_err() {
+            continue;
+        }
+        let up_txid = random_u16_txid();
+        let mut up_query = query.clone();
+        up_query[0..2].copy_from_slice(&up_txid.to_be_bytes());
+        if up_sock.send(&up_query).await.is_err() {
+            continue;
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut up_buf = [0u8; 4096];
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            match tokio::time::timeout(rem, up_sock.recv(&mut up_buf)).await {
+                Ok(Ok(un)) => {
+                    if !response_matches_question(&query, &q, &up_buf[..un], up_txid) {
+                        // Ignore forged/mismatched packet and keep waiting until timeout
+                        continue;
+                    }
+                    let mut resp_vec = up_buf[..un].to_vec();
+                    // Restore client's original TXID before returning and caching
+                    resp_vec[0..2].copy_from_slice(&q.id.to_be_bytes());
+                    // [G-10] Cache using the response's minimum RR TTL (skip caching when TTL is 0)
+                    let ttl_secs = extract_min_ttl(&resp_vec).unwrap_or(60).min(86_400);
+                    if ttl_secs > 0 {
+                        let mut guard = resolver.lock().expect("dns resolver mutex poisoned");
+                        guard.insert_cache(
+                            q.qname,
+                            q.qtype,
+                            resp_vec.clone(),
+                            Duration::from_secs(u64::from(ttl_secs)),
+                        );
+                    }
+                    return Some(resp_vec);
                 }
-                return Some(resp_vec);
+                _ => break,
             }
         }
     }
     // [G-11] Return SERVFAIL (RCODE 2) instead of NXDOMAIN when upstreams are unreachable
-    parse_query(&query).map(|q| build_servfail(&query, &q))
+    Some(build_servfail(&query, &q))
 }
 
 pub async fn serve_udp_on_socket(
@@ -760,6 +836,10 @@ pub async fn serve_udp_on_socket(
     loop {
         let (n, peer) = sock.recv_from(&mut buf).await?;
         let query = buf[..n].to_vec();
+        // OR-65: Ignore loopback self-port-53 packets and any non-query (QR=1) packet.
+        if (peer.ip().is_loopback() && peer.port() == 53) || parse_query(&query).is_none() {
+            continue;
+        }
 
         let allowed = {
             let guard = resolver.lock().expect("dns resolver mutex poisoned");

@@ -2219,7 +2219,9 @@ pub fn run_unified_daemon(
                                 "watchdog,error",
                                 format!("watchdog ping to {addr} failed 6 times; rebooting"),
                             );
-                            let _ = g.execute("/system reboot", "watchdog");
+                            // OR-57: Execute reboot as internal `"system"` actor (reserved against
+                            // external user creation by OR-33) so watchdog actually triggers reboot.
+                            let _ = g.execute("/system reboot", "system");
                         }
                     }
                 }
