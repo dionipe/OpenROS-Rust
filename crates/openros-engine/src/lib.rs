@@ -126,6 +126,7 @@ impl<B: SystemBackend> Engine<B> {
             files_dir: default_files_dir(),
             revision: 1,
         };
+        e.backend.set_default_firewall_pending(true);
         e.record_log("system,info", "OpenROS-Rust engine initialized");
         e
     }
@@ -150,6 +151,9 @@ impl<B: SystemBackend> Engine<B> {
             files_dir: default_files_dir(),
             revision: 1,
         };
+        if !restored {
+            e.backend.set_default_firewall_pending(true);
+        }
         if restored {
             e.record_log(
                 "system,info",
@@ -162,6 +166,17 @@ impl<B: SystemBackend> Engine<B> {
             );
         }
         Ok(e)
+    }
+
+    /// Whether this is a new or reset router whose default firewall is not installed yet.
+    pub fn default_firewall_pending(&self) -> bool {
+        self.backend.snapshot().default_firewall_pending
+    }
+
+    /// Drop the marker so the default firewall is not installed again.
+    pub fn finish_default_firewall(&mut self) -> Result<(), String> {
+        self.backend.set_default_firewall_pending(false);
+        self.persist_if_enabled()
     }
 
     pub fn set_files_dir(&mut self, dir: PathBuf) {
@@ -215,6 +230,13 @@ impl<B: SystemBackend> Engine<B> {
         Ok(())
     }
 
+    fn validate_routing_tables(snap: &StateSnapshot) -> Result<(), String> {
+        let cfg = openros_routing::routing_config_from_tables(&snap.generic_tables);
+        openros_routing::render_bird_config(&cfg, None)?;
+        openros_routing::render_frr_config(&cfg)?;
+        Ok(())
+    }
+
     pub fn add_generic_entry(
         &mut self,
         table: &str,
@@ -225,7 +247,15 @@ impl<B: SystemBackend> Engine<B> {
             let uname = fields.get("name").cloned().unwrap_or_default();
             protect_user_credentials(&uname, &mut fields);
         }
+        let validate_rt = table.starts_with("routing/") || table.starts_with("mpls/");
+        let before = validate_rt.then(|| self.backend.snapshot());
         let id = self.backend.add_generic(table, fields)?;
+        if validate_rt && let Err(e) = Self::validate_routing_tables(&self.backend.snapshot()) {
+            if let Some(snap) = before {
+                let _ = self.backend.restore(snap);
+            }
+            return Err(e);
+        }
         self.bump_revision();
         self.persist_if_enabled()?;
         Ok(id)
@@ -258,7 +288,15 @@ impl<B: SystemBackend> Engine<B> {
                 protect_user_credentials(&uname, &mut fields);
             }
         }
+        let validate_rt = table.starts_with("routing/") || table.starts_with("mpls/");
+        let before = validate_rt.then(|| self.backend.snapshot());
         self.backend.set_generic(table, id, fields)?;
+        if validate_rt && let Err(e) = Self::validate_routing_tables(&self.backend.snapshot()) {
+            if let Some(snap) = before {
+                let _ = self.backend.restore(snap);
+            }
+            return Err(e);
+        }
         self.bump_revision();
         self.persist_if_enabled()?;
         Ok(())
@@ -650,6 +688,73 @@ impl<B: SystemBackend> Engine<B> {
         self.safe_mode.is_some()
     }
 
+    /// OR-56: Re-apply all live router subsystems after any state restore (`undo`, `redo`,
+    /// `reset-configuration`, `backup load`, `safe-mode rollback`, or atomic `/import` rollback)
+    /// so revoked PPP/IPsec/RADIUS credentials and stale firewall/QoS/routing rules never linger.
+    pub fn resync_all_services(&mut self) {
+        if self.backend.backend_name() == "mock" {
+            return;
+        }
+        let snap = self.backend.snapshot();
+        match openros_firewall::apply_nftables_resilient(&snap) {
+            Ok((_, warnings)) => {
+                for w in warnings {
+                    self.record_log("firewall,warning", w);
+                }
+            }
+            Err(fw_err) => {
+                self.record_log(
+                    "firewall,error",
+                    format!("firewall resync failed after state restore: {fw_err}"),
+                );
+            }
+        }
+        if let Err(e) = apply_vpn_and_ppp_from_snapshot(&snap) {
+            self.record_log("ppp,warning", format!("PPP/VPN resync warning: {e}"));
+        }
+        if let Err(e) = apply_swanctl_from_snapshot(&snap) {
+            self.record_log("ipsec,warning", format!("IPsec resync warning: {e}"));
+        }
+        if let Err(e) = apply_qos_from_snapshot(&snap) {
+            self.record_log("system,warning", format!("QoS resync warning: {e}"));
+        }
+        if let Err(e) = openros_routing::apply_routing_from_tables(&snap.generic_tables) {
+            self.record_log("route,warning", format!("routing resync warning: {e}"));
+        }
+        let _ = apply_policy_routing_from_tables(&snap.generic_tables);
+        let _ = user_manager::sync_freeradius_from_tables(&snap.generic_tables);
+        sync_radvd_from_snapshot(&snap);
+    }
+
+    /// OR-47 & OR-56: Restore a saved snapshot and re-sync all live subsystems.
+    pub fn restore_snapshot_and_resync(&mut self, snap: StateSnapshot) -> Result<(), String> {
+        self.backend.restore(snap)?;
+        self.resync_all_services();
+        self.bump_revision();
+        self.persist_if_enabled()?;
+        Ok(())
+    }
+
+    /// OR-40: Automatically roll back Safe Mode when the owning session disconnects.
+    pub fn rollback_safe_mode_if_owner(&mut self, owner: &str) -> bool {
+        let matches_owner = self.safe_mode.as_ref().is_some_and(|s| s.owner == owner);
+        if !matches_owner {
+            return false;
+        }
+        if let Some(state) = self.safe_mode.take() {
+            let _ = self.backend.restore(state.snapshot);
+            self.resync_all_services();
+            self.bump_revision();
+            let _ = self.persist_if_enabled();
+            self.record_log(
+                "system,warning",
+                format!("Safe Mode automatically rolled back after '{owner}' disconnected"),
+            );
+            return true;
+        }
+        false
+    }
+
     pub fn undo_len(&self) -> usize {
         self.history.undo_len()
     }
@@ -874,9 +979,7 @@ impl<B: SystemBackend> Engine<B> {
                     return Err("nothing to undo".into());
                 };
                 self.backend.restore(prev)?;
-                if self.backend.backend_name() != "mock" {
-                    openros_firewall::apply_nftables(&self.backend.snapshot())?;
-                }
+                self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
                 let safe_desc = redact_command_secrets(&desc);
@@ -903,9 +1006,7 @@ impl<B: SystemBackend> Engine<B> {
                     return Err("nothing to redo".into());
                 };
                 self.backend.restore(next)?;
-                if self.backend.backend_name() != "mock" {
-                    openros_firewall::apply_nftables(&self.backend.snapshot())?;
-                }
+                self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
                 let safe_desc = redact_command_secrets(&desc);
@@ -1417,19 +1518,43 @@ impl<B: SystemBackend> Engine<B> {
                     }
                 }
 
+                // OR-40: Block mutations from other users while Safe Mode is held.
+                if is_mutation
+                    && menu_path != "safe-mode"
+                    && let Some(ref sm) = self.safe_mode
+                    && sm.owner != actor
+                {
+                    return Err(format!(
+                        "Safe Mode is held by '{}'; configuration changes from '{}' are blocked until Safe Mode is released",
+                        sm.owner, actor
+                    ));
+                }
+
                 let before = if is_mutation {
                     Some(self.backend.snapshot())
                 } else {
                     None
                 };
 
-                let out = match resolved_menu {
+                // OR-58: Roll back any partial in-memory backend mutation if dispatch returns Err.
+                let dispatch_res = match resolved_menu {
                     ResolvedMenu::Core(menu) => {
-                        let expanded_args = self.expand_find_expressions(menu, &args, actor)?;
-                        self.dispatch(menu, &v, &expanded_args, actor)?
+                        match self.expand_find_expressions(menu, &args, actor) {
+                            Ok(expanded_args) => self.dispatch(menu, &v, &expanded_args, actor),
+                            Err(e) => Err(e),
+                        }
                     }
                     ResolvedMenu::Schema(ref path) => {
-                        self.dispatch_schema_menu(path, &v, &args, actor)?
+                        self.dispatch_schema_menu(path, &v, &args, actor)
+                    }
+                };
+                let out = match dispatch_res {
+                    Ok(o) => o,
+                    Err(e) => {
+                        if let Some(snap) = before {
+                            let _ = self.backend.restore(snap);
+                        }
+                        return Err(e);
                     }
                 };
 
@@ -1519,16 +1644,21 @@ impl<B: SystemBackend> Engine<B> {
                             return Err(fw_err);
                         }
                     }
-                    if is_live_backend
-                        && is_routing_related
-                        && let Err(rt_err) = openros_routing::apply_frr_from_tables(
-                            &self.backend.snapshot().generic_tables,
-                        )
-                    {
-                        if let Some(snap) = before {
-                            let _ = self.backend.restore(snap);
+                    if is_routing_related {
+                        let rt_res = if is_live_backend {
+                            openros_routing::apply_frr_from_tables(
+                                &self.backend.snapshot().generic_tables,
+                            )
+                            .map(|_| ())
+                        } else {
+                            Self::validate_routing_tables(&self.backend.snapshot())
+                        };
+                        if let Err(rt_err) = rt_res {
+                            if let Some(snap) = before {
+                                let _ = self.backend.restore(snap);
+                            }
+                            return Err(rt_err);
                         }
-                        return Err(rt_err);
                     }
                     if is_live_backend
                         && matches!(menu_path.as_str(), "routing/table" | "routing/rule")
@@ -1559,14 +1689,20 @@ impl<B: SystemBackend> Engine<B> {
                         }
                         return Err(ppp_err);
                     }
-                    if is_live_backend
-                        && is_qos_related
-                        && let Err(qos_err) = apply_qos_from_snapshot(&self.backend.snapshot())
-                    {
-                        self.record_log(
-                            "system,warning",
-                            format!("QoS tc apply warning: {qos_err}"),
-                        );
+                    // OR-45: Validate QoS config before persisting and roll back on any invalid rate/queue.
+                    if is_qos_related {
+                        let snap_now = self.backend.snapshot();
+                        let qos_res = if is_live_backend {
+                            apply_qos_from_snapshot(&snap_now)
+                        } else {
+                            validate_qos_from_snapshot(&snap_now)
+                        };
+                        if let Err(qos_err) = qos_res {
+                            if let Some(snap) = before {
+                                let _ = self.backend.restore(snap);
+                            }
+                            return Err(qos_err);
+                        }
                     }
                     // [F-18] Sync FreeRADIUS users/clients whenever any /user-manager/* table changes
                     if is_live_backend && is_userman_related {
@@ -2682,8 +2818,25 @@ impl<B: SystemBackend> Engine<B> {
                 .or_else(|| kv.get("name"))
                 .ok_or_else(|| "missing item index or id".to_string())
         };
-        // [H-02] Multi-target selector helper for `[find]` comma-separated IDs & `__EMPTY_FIND__`
+        // [H-02] & OR-59: Multi-target selector helper supporting both comma-separated (`0,1`)
+        // and space-separated (`0 1`) positional targets, as well as `[find]` IDs & `__EMPTY_FIND__`.
         let sel_targets = || -> Result<Vec<String>, String> {
+            if !positional.is_empty()
+                && !kv.contains_key("numbers")
+                && !kv.contains_key(".id")
+                && !kv.contains_key("name")
+            {
+                let mut out = Vec::new();
+                for arg in &positional {
+                    if arg == "__EMPTY_FIND__" {
+                        continue;
+                    }
+                    for part in arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        out.push(part.to_string());
+                    }
+                }
+                return Ok(out);
+            }
             let raw = sel_arg()?;
             if raw == "__EMPTY_FIND__" {
                 return Ok(Vec::new());
@@ -2694,6 +2847,20 @@ impl<B: SystemBackend> Engine<B> {
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .collect())
+        };
+        let resolve_stable_ids = |targets: Vec<String>, all_ids: &[String]| -> Vec<String> {
+            targets
+                .into_iter()
+                .map(|t| {
+                    if let Ok(idx) = t.parse::<usize>()
+                        && let Some(id) = all_ids.get(idx)
+                    {
+                        id.clone()
+                    } else {
+                        t
+                    }
+                })
+                .collect()
         };
 
         match (menu.path, verb) {
@@ -4886,25 +5053,10 @@ impl<B: SystemBackend> Engine<B> {
             ("system/reset-configuration", "run") => {
                 let mut fresh = openros_sys::MockBackend::new().snapshot();
                 fresh.identity = "OpenROS".into();
+                fresh.default_firewall_pending = true;
                 fresh.interfaces = self.backend.list_interfaces();
                 self.backend.restore(fresh)?;
-                if self.backend.backend_name() != "mock" {
-                    match openros_firewall::apply_nftables_resilient(&self.backend.snapshot()) {
-                        Ok((_, warnings)) => {
-                            for w in warnings {
-                                eprintln!("warning: firewall: {w}");
-                                self.record_log("firewall,warning", w);
-                            }
-                        }
-                        Err(fw_err) => {
-                            eprintln!("error: firewall apply failed after reset: {fw_err}");
-                            self.record_log(
-                                "firewall,error",
-                                format!("failed to apply firewall ruleset after reset: {fw_err}"),
-                            );
-                        }
-                    }
-                }
+                self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
                 self.record_log("system,warning", format!("configuration reset by {actor}"));
@@ -4971,25 +5123,7 @@ impl<B: SystemBackend> Engine<B> {
                 self.backend.restore(snap)?;
                 // [H-11] Clear undo/redo history after full backup load so /undo cannot wipe restored state
                 self.history.clear();
-                if self.backend.backend_name() != "mock" {
-                    match openros_firewall::apply_nftables_resilient(&self.backend.snapshot()) {
-                        Ok((_, warnings)) => {
-                            for w in warnings {
-                                eprintln!("warning: firewall: {w}");
-                                self.record_log("firewall,warning", w);
-                            }
-                        }
-                        Err(fw_err) => {
-                            eprintln!("error: firewall apply failed after backup load: {fw_err}");
-                            self.record_log(
-                                "firewall,error",
-                                format!(
-                                    "failed to apply firewall ruleset after backup load: {fw_err}"
-                                ),
-                            );
-                        }
-                    }
-                }
+                self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
                 self.record_log("system,info", format!("loaded backup '{raw_name}'"));
@@ -7082,7 +7216,8 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ip/arp", "remove") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self.backend.list_arp().into_iter().map(|e| e.id).collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.remove_arp(&t)?;
                 }
                 Ok(CommandOutput::empty())
@@ -7233,19 +7368,37 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ipv6/address", "remove") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_ipv6_addresses()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.remove_ipv6_address(&t)?;
                 }
                 Ok(CommandOutput::empty())
             }
             ("ipv6/address", "enable") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_ipv6_addresses()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.set_ipv6_address_disabled(&t, false)?;
                 }
                 Ok(CommandOutput::empty())
             }
             ("ipv6/address", "disable") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_ipv6_addresses()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.set_ipv6_address_disabled(&t, true)?;
                 }
                 Ok(CommandOutput::empty())
@@ -7304,19 +7457,37 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(ret_output(id))
             }
             ("ipv6/route", "remove") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_ipv6_routes()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.remove_ipv6_route(&t)?;
                 }
                 Ok(CommandOutput::empty())
             }
             ("ipv6/route", "enable") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_ipv6_routes()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.set_ipv6_route_disabled(&t, false)?;
                 }
                 Ok(CommandOutput::empty())
             }
             ("ipv6/route", "disable") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_ipv6_routes()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.set_ipv6_route_disabled(&t, true)?;
                 }
                 Ok(CommandOutput::empty())
@@ -7512,8 +7683,36 @@ impl<B: SystemBackend> Engine<B> {
                     positional.first().cloned().into_iter().collect()
                 };
                 let targets = self.resolve_targets(&sel_pos, &kv, &printed.rows, false)?;
-                for t in targets {
-                    self.backend.move_firewall_rule(table, &t, dest)?;
+                // OR-60: Move multiple firewall rules as a single ordered block so moving up
+                // preserves their relative order instead of reversing them.
+                if let Some((first, rest)) = targets.split_first() {
+                    self.backend.move_firewall_rule(table, first, dest)?;
+                    let mut after = self
+                        .backend
+                        .list_firewall_rules(table)
+                        .iter()
+                        .position(|r| r.id == *first)
+                        .unwrap_or(dest);
+                    for t in rest {
+                        let cur = self
+                            .backend
+                            .list_firewall_rules(table)
+                            .iter()
+                            .position(|r| r.id == *t);
+                        let slot = match cur {
+                            Some(c) if c > after => after + 1,
+                            _ => after,
+                        };
+                        self.backend.move_firewall_rule(table, t, slot)?;
+                        if let Some(new_pos) = self
+                            .backend
+                            .list_firewall_rules(table)
+                            .iter()
+                            .position(|r| r.id == *t)
+                        {
+                            after = new_pos;
+                        }
+                    }
                 }
                 Ok(CommandOutput::empty())
             }
@@ -7662,19 +7861,37 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ip/firewall/address-list", "remove") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_address_lists()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.remove_address_list(&t)?;
                 }
                 Ok(CommandOutput::empty())
             }
             ("ip/firewall/address-list", "enable") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_address_lists()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.set_address_list_disabled(&t, false)?;
                 }
                 Ok(CommandOutput::empty())
             }
             ("ip/firewall/address-list", "disable") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_address_lists()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.set_address_list_disabled(&t, true)?;
                 }
                 Ok(CommandOutput::empty())
@@ -7749,7 +7966,13 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
             ("ip/pool", "remove") => {
-                for t in sel_targets()? {
+                let ids: Vec<String> = self
+                    .backend
+                    .list_pools()
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+                for t in resolve_stable_ids(sel_targets()?, &ids) {
                     self.backend.remove_pool(&t)?;
                 }
                 Ok(CommandOutput::empty())
@@ -8417,15 +8640,32 @@ impl<B: SystemBackend> Engine<B> {
                 )))
             }
             ("safe-mode", "take") => {
-                if self.safe_mode.is_none() {
-                    self.safe_mode = Some(SafeModeState {
-                        owner: actor.to_string(),
-                        snapshot: self.backend.snapshot(),
-                    });
+                if let Some(ref existing) = self.safe_mode {
+                    if existing.owner != actor {
+                        return Err(format!(
+                            "Safe Mode is already active (held by '{}')",
+                            existing.owner
+                        ));
+                    }
+                    return Ok(CommandOutput::message("Safe Mode already active.\n"));
                 }
+                self.safe_mode = Some(SafeModeState {
+                    owner: actor.to_string(),
+                    snapshot: self.backend.snapshot(),
+                });
                 Ok(CommandOutput::message("Safe Mode taken.\n"))
             }
             ("safe-mode", "release") => {
+                let owner = self
+                    .safe_mode
+                    .as_ref()
+                    .map(|s| s.owner.clone())
+                    .ok_or("Safe Mode is not active")?;
+                if owner != actor && !self.actor_has_policy(actor, openros_auth::Policy::Policy) {
+                    return Err(format!(
+                        "Safe Mode is held by '{owner}'; only the owner or a full admin may release it"
+                    ));
+                }
                 self.safe_mode = None;
                 self.persist_if_enabled()?;
                 Ok(CommandOutput::message(
@@ -8433,11 +8673,19 @@ impl<B: SystemBackend> Engine<B> {
                 ))
             }
             ("safe-mode", "rollback") => {
+                let owner = self
+                    .safe_mode
+                    .as_ref()
+                    .map(|s| s.owner.clone())
+                    .ok_or("Safe Mode is not active")?;
+                if owner != actor && !self.actor_has_policy(actor, openros_auth::Policy::Policy) {
+                    return Err(format!(
+                        "Safe Mode is held by '{owner}'; only the owner or a full admin may roll it back"
+                    ));
+                }
                 let state = self.safe_mode.take().ok_or("Safe Mode is not active")?;
                 self.backend.restore(state.snapshot)?;
-                if self.backend.backend_name() != "mock" {
-                    openros_firewall::apply_nftables(&self.backend.snapshot())?;
-                }
+                self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
                 Ok(CommandOutput::message("Safe Mode rolled back.\n"))
@@ -9641,7 +9889,9 @@ impl<B: SystemBackend> Engine<B> {
                 | "ip/dhcp-server/config"
                 | "interface/pptp-server/server"
                 | "interface/l2tp-server/server"
-                | "interface/sstp-server/server"),
+                | "interface/sstp-server/server"
+                | "ip/ipsec/settings"
+                | "tool/romon"),
                 "set",
             ) => {
                 let mut updates = kv.clone();
@@ -11148,6 +11398,116 @@ impl<B: SystemBackend> Engine<B> {
                     }
                     out.push_str(&format!("{header}\n{section}"));
                 }
+            }
+        }
+
+        // OR-46: Export all remaining configured generic tables (e.g. ppp/secret, ppp/profile,
+        // ip/ipsec/*, radius, ip/hotspot/user, routing/*, tool/netwatch, certificate,
+        // interface/gre|ipip|vxlan, user/group) while excluding ephemeral runtime state tables.
+        let already_exported: std::collections::BTreeSet<&str> = [
+            "system/ntp/client",
+            "system/clock",
+            "system/note",
+            "snmp",
+            "interface/wireguard",
+            "interface/wireguard/peers",
+            "queue/simple",
+            "queue/tree",
+            "ipv6/firewall/address-list",
+            "ipv6/firewall/filter",
+            "ipv6/firewall/nat",
+            "ipv6/firewall/mangle",
+            "ipv6/firewall/raw",
+            "snmp/community",
+            "system/script",
+            "system/scheduler",
+            "user",
+        ]
+        .into_iter()
+        .collect();
+        let singleton_tables: std::collections::BTreeSet<&str> = [
+            "ppp/aaa",
+            "interface/pptp-server/server",
+            "interface/l2tp-server/server",
+            "interface/sstp-server/server",
+            "ip/ipsec/settings",
+            "tool/romon",
+        ]
+        .into_iter()
+        .collect();
+        let ephemeral_tables: std::collections::BTreeSet<&str> = [
+            "ip/service",
+            "ip/hotspot/active",
+            "ip/hotspot/cookie",
+            "ip/hotspot/host",
+            "system/package/update",
+            "user-manager/session",
+            "system/logging/action",
+            "tool/romon/port",
+        ]
+        .into_iter()
+        .collect();
+        let snap = self.backend.snapshot();
+        for (tbl, rows) in &snap.generic_tables {
+            if rows.is_empty()
+                || already_exported.contains(tbl.as_str())
+                || ephemeral_tables.contains(tbl.as_str())
+            {
+                continue;
+            }
+            let header = format!("/{}", tbl.replace('/', " "));
+            let is_singleton = singleton_tables.contains(tbl.as_str());
+            let mut section = String::new();
+            for r in rows {
+                if r.get("dynamic").map(String::as_str) == Some("yes")
+                    || r.get("default").map(String::as_str) == Some("yes")
+                {
+                    continue;
+                }
+                // Skip built-in default user groups and presets so re-import does not duplicate them.
+                if tbl == "user/group"
+                    && matches!(
+                        r.get("name").map(String::as_str),
+                        Some("read" | "write" | "full")
+                    )
+                {
+                    continue;
+                }
+                if matches!(
+                    tbl.as_str(),
+                    "ppp/profile"
+                        | "ip/ipsec/profile"
+                        | "ip/ipsec/proposal"
+                        | "ip/ipsec/policy/group"
+                        | "ip/hotspot/profile"
+                        | "ip/hotspot/user/profile"
+                ) && matches!(
+                    r.get("name").map(String::as_str),
+                    Some("default" | "default-encryption")
+                ) {
+                    continue;
+                }
+                if tbl == "ip/ipsec/mode-config"
+                    && r.get("name").map(String::as_str) == Some("request-only")
+                {
+                    continue;
+                }
+                let parts: Vec<String> = r
+                    .iter()
+                    .filter(|(k, v)| {
+                        !k.starts_with('.')
+                            && !v.is_empty()
+                            && (include_sensitive || !is_secret_param_key(k))
+                    })
+                    .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
+                    .collect();
+                if !parts.is_empty() {
+                    let verb = if is_singleton { "set" } else { "add" };
+                    section.push_str(&format!("{verb} {}\n", parts.join(" ")));
+                }
+            }
+            if !section.is_empty() {
+                out.push_str(&format!("{header}\n{section}"));
             }
         }
         out
@@ -12898,10 +13258,11 @@ pub fn apply_swanctl_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<
     apply_swanctl_from_tables_and_pools(&snap.generic_tables, &snap.pools)
 }
 
-pub fn apply_swanctl_from_tables_and_pools(
+/// Render `swanctl.conf` and list the peers that must not have an active SA.
+fn render_swanctl_from_tables_and_pools(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
     ip_pools: &[openros_sys::IpPoolRecord],
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     let peer_rows = tables.get("ip/ipsec/peer").cloned().unwrap_or_default();
     let id_rows = tables.get("ip/ipsec/identity").cloned().unwrap_or_default();
     let pol_rows = tables.get("ip/ipsec/policy").cloned().unwrap_or_default();
@@ -13068,7 +13429,10 @@ pub fn apply_swanctl_from_tables_and_pools(
         }
         let passive = matches!(r.get("passive").map(String::as_str), Some("yes" | "true"));
 
-        // [N-03] & [N-05] Collect ALL active policies for this peer; if policies exist but all are disabled, skip peer
+        // [N-03] & [N-05] Collect ALL active policies for this peer. Without an active policy no
+        // traffic may be tunnelled: rendering a default 0.0.0.0/0 <-> 0.0.0.0/0 child would send
+        // everything, management included, into the tunnel. Road-warrior peers (mode-config with
+        // a virtual IP pool) keep the wide selector, which strongSwan narrows to the virtual IP.
         let all_peer_pols: Vec<&BTreeMap<String, String>> = pol_rows
             .iter()
             .filter(|p| p.get("peer").map(String::as_str) == Some(name.as_str()))
@@ -13078,7 +13442,7 @@ pub fn apply_swanctl_from_tables_and_pools(
             .copied()
             .filter(|p| !is_disabled(p))
             .collect();
-        if !all_peer_pols.is_empty() && active_pols.is_empty() {
+        if active_pols.is_empty() && (!all_peer_pols.is_empty() || peer_pools.is_empty()) {
             inactive_peer_names.push(name);
             continue;
         }
@@ -13088,9 +13452,21 @@ pub fn apply_swanctl_from_tables_and_pools(
             .map(|s| s.split('/').next().unwrap_or(s).trim().to_string())
             .unwrap_or_default();
         let prof_name = r.get("profile").map(String::as_str).unwrap_or("default");
-        let ike_prop = prof_rows
+        let profile = prof_rows
             .iter()
-            .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+            .find(|p| p.get("name").map(String::as_str) == Some(prof_name));
+        // RouterOS default is 8s; `disable-dpd` (or 0) turns Dead Peer Detection off.
+        let dpd_interval_secs = match profile
+            .and_then(|p| p.get("dpd-interval"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            None => 8,
+            Some("disable-dpd") => 0,
+            // An unreadable value must not take every other peer down with it.
+            Some(v) => openros_daemons::scheduler::parse_interval_secs(v).unwrap_or(8),
+        };
+        let ike_prop = profile
             .map(|p| {
                 let enc = p
                     .get("enc-algorithm")
@@ -13161,11 +13537,20 @@ pub fn apply_swanctl_from_tables_and_pools(
             children,
             pools: peer_pools,
             passive,
+            dpd_interval_secs,
             disabled: false,
         });
     }
 
     let conf = openros_vpn::render_swanctl_config_with_pools(&peers, &rendered_pools)?;
+    Ok((conf, inactive_peer_names))
+}
+
+pub fn apply_swanctl_from_tables_and_pools(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    ip_pools: &[openros_sys::IpPoolRecord],
+) -> Result<String, String> {
+    let (conf, inactive_peer_names) = render_swanctl_from_tables_and_pools(tables, ip_pools)?;
     let _ = std::fs::write("/run/openros-swanctl.conf", &conf);
     let swan_dir = std::path::Path::new("/etc/swanctl/conf.d");
     if swan_dir.exists() {
@@ -13506,17 +13891,14 @@ fn format_pptpd_remote_ranges(ranges: &[(std::net::Ipv4Addr, std::net::Ipv4Addr)
 }
 
 /// Apply `/queue simple`, `/queue tree`, and `/queue type` rules to live Linux interfaces via `tc`.
-pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
+fn parse_qos_from_snapshot(
+    snap: &openros_sys::StateSnapshot,
+) -> (
+    Vec<openros_qos::SimpleQueue>,
+    Vec<openros_qos::TreeQueue>,
+    Vec<openros_qos::QueueType>,
+) {
     let tables = &snap.generic_tables;
-    let ifaces: Vec<String> = snap
-        .interfaces
-        .iter()
-        .filter(|i| !i.disabled && i.name != "lo")
-        .map(|i| i.name.clone())
-        .collect();
-    if ifaces.is_empty() {
-        return Ok(());
-    }
 
     let types: Vec<openros_qos::QueueType> = tables
         .get("queue/type")
@@ -13656,6 +14038,26 @@ pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), 
         })
         .unwrap_or_default();
 
+    (simple, tree, types)
+}
+
+/// OR-45: Validate all QoS queues and types in a snapshot without touching kernel `tc`.
+pub fn validate_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
+    let (simple, tree, types) = parse_qos_from_snapshot(snap);
+    openros_qos::validate_qos_config(&simple, &tree, &types)
+}
+
+pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
+    let ifaces: Vec<String> = snap
+        .interfaces
+        .iter()
+        .filter(|i| !i.disabled && i.name != "lo")
+        .map(|i| i.name.clone())
+        .collect();
+    if ifaces.is_empty() {
+        return Ok(());
+    }
+    let (simple, tree, types) = parse_qos_from_snapshot(snap);
     openros_qos::apply_tc_qos(&ifaces, &simple, &tree, &types)
 }
 
@@ -15213,7 +15615,13 @@ fn quote_rsc(s: &str) -> String {
     {
         s.to_string()
     } else {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+        format!(
+            "\"{}\"",
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        )
     }
 }
 
@@ -15598,6 +16006,38 @@ pub fn service_allows_peer(
         return true;
     }
     cidrs.iter().any(|c| peer_ip_matches_cidr(peer, c))
+}
+
+/// Operator opt-in for plaintext management listeners on non-loopback networks:
+/// `OPENROS_ALLOW_INSECURE_LAN=1`, the persistent `allow-insecure-lan` marker, or the
+/// one-boot `bootstrap-open` marker created by the init script while no config is saved yet.
+pub fn insecure_lan_allowed() -> bool {
+    std::env::var("OPENROS_ALLOW_INSECURE_LAN").as_deref() == Ok("1")
+        || [
+            "/rw/etc/openros/allow-insecure-lan",
+            "/rw/etc/openros/bootstrap-open",
+        ]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists())
+}
+
+/// Plaintext (non-TLS) management listener gate. Non-loopback peers are refused unless the
+/// operator opted in (`insecure_lan_allowed`) or explicitly scoped the service with a
+/// non-empty `/ip service <name> address=` whitelist (which `service_allows_peer` already matched).
+pub fn plaintext_lan_allowed(
+    services: &[BTreeMap<String, String>],
+    service_name: &str,
+    peer: std::net::IpAddr,
+) -> bool {
+    if peer.is_loopback() || insecure_lan_allowed() {
+        return true;
+    }
+    services
+        .iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(service_name))
+        .and_then(|r| r.get("address"))
+        .map(|a| !a.trim().is_empty())
+        .unwrap_or(false)
 }
 
 pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
@@ -17399,6 +17839,49 @@ mod tests {
     }
 
     #[test]
+    fn ipsec_peer_without_policy_never_tunnels_all_traffic() {
+        let mut engine = Engine::new(MockBackend::new());
+        for cmd in [
+            "/ip ipsec peer add name=cabang address=203.0.113.10/32",
+            "/ip ipsec identity add peer=cabang secret=rahasia-uji-123",
+        ] {
+            engine.execute(cmd, "admin").unwrap();
+        }
+        let render = |engine: &Engine<MockBackend>| {
+            let snap = engine.backend().snapshot();
+            render_swanctl_from_tables_and_pools(&snap.generic_tables, &snap.pools).unwrap()
+        };
+
+        let (conf, inactive) = render(&engine);
+        assert!(!conf.contains("0.0.0.0/0"), "{conf}");
+        assert!(!conf.contains("cabang"), "{conf}");
+        assert_eq!(inactive, ["cabang"]);
+
+        engine
+            .execute(
+                "/ip ipsec policy add peer=cabang src-address=10.1.0.0/24 dst-address=10.2.0.0/24",
+                "admin",
+            )
+            .unwrap();
+        let (conf, inactive) = render(&engine);
+        assert!(conf.contains("remote_ts = 10.2.0.0/24"), "{conf}");
+        assert!(conf.contains("dpd_delay = 8s"), "{conf}");
+        assert!(inactive.is_empty());
+
+        // Road warrior: the virtual IP pool still works without an explicit policy.
+        for cmd in [
+            "/ip ipsec policy remove 0",
+            "/ip pool add name=rw ranges=10.9.0.10-10.9.0.20",
+            "/ip ipsec mode-config add name=rw-cfg address-pool=rw",
+            "/ip ipsec identity set 0 mode-config=rw-cfg",
+        ] {
+            engine.execute(cmd, "admin").unwrap();
+        }
+        let (conf, _) = render(&engine);
+        assert!(conf.contains("pools = rw-cfg"), "{conf}");
+    }
+
+    #[test]
     fn ppp_secret_set_rejects_invalid_service() {
         let mut engine = Engine::new(MockBackend::new());
         engine
@@ -17420,5 +17903,125 @@ mod tests {
             .unwrap();
         let rows = engine.backend().list_generic("ppp/secret");
         assert_eq!(rows[0].get("service").map(String::as_str), Some("l2tp"));
+    }
+
+    #[test]
+    fn stage8_config_integrity_or40_or45_or46_or58_or59_or60() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=noc group=write password=NocPass!1", "admin")
+            .unwrap();
+
+        // OR-40: Safe Mode ownership, cross-user mutation block, and disconnect rollback
+        engine.execute("/safe-mode take", "admin").unwrap();
+        assert!(
+            engine.execute("/safe-mode take", "noc").is_err(),
+            "OR-40: other user cannot take active Safe Mode"
+        );
+        assert!(
+            engine
+                .execute("/system note set note=blocked", "noc")
+                .is_err(),
+            "OR-40: other user cannot mutate while Safe Mode is active"
+        );
+        assert!(
+            engine.execute("/safe-mode release", "noc").is_err(),
+            "OR-40: write user cannot release admin Safe Mode"
+        );
+        engine
+            .execute("/system identity set name=temp-safe", "admin")
+            .unwrap();
+        assert!(engine.rollback_safe_mode_if_owner("admin"));
+        assert!(!engine.safe_mode_active());
+        assert_ne!(engine.identity(), "temp-safe");
+
+        // OR-45: Invalid QoS rate on set is rejected and rolled back
+        engine
+            .execute(
+                "/queue simple add name=q1 target=10.1.1.1/32 max-limit=5M/5M",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            engine
+                .execute("/queue simple set 0 max-limit=notarate", "admin")
+                .is_err(),
+            "OR-45: invalid QoS rate must be rejected on set"
+        );
+        let qrows = engine.backend().list_generic("queue/simple");
+        assert_eq!(qrows[0].get("max-limit").map(String::as_str), Some("5M/5M"));
+
+        // OR-46: Export includes PPP secrets and other configured generic tables
+        engine
+            .execute(
+                "/ppp secret add name=alice password=Secret123 service=pppoe",
+                "admin",
+            )
+            .unwrap();
+        let exported = engine.export_all_for(false);
+        assert!(
+            exported.contains("/ppp secret") && exported.contains("name=alice"),
+            "OR-46: export must include /ppp secret"
+        );
+        assert!(
+            !exported.contains("Secret123"),
+            "OR-13: non-sensitive export must omit PPP password"
+        );
+
+        // OR-58: Failed command must not leave partial mutation in memory
+        assert!(
+            engine
+                .execute(
+                    "/ip firewall filter add chain=input action=drop place-before=bogus",
+                    "admin",
+                )
+                .is_err()
+        );
+        assert!(
+            engine.backend().list_firewall_rules("filter").is_empty(),
+            "OR-58: failed place-before add must not persist rule"
+        );
+
+        // OR-59: Multi-target remove on address-list resolves IDs before mutating
+        for ip in ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"] {
+            engine
+                .execute(
+                    &format!("/ip firewall address-list add list=t address={ip}"),
+                    "admin",
+                )
+                .unwrap();
+        }
+        engine
+            .execute("/ip firewall address-list remove 1,2", "admin")
+            .unwrap();
+        let rem: Vec<String> = engine
+            .backend()
+            .list_address_lists()
+            .into_iter()
+            .map(|e| e.address)
+            .collect();
+        assert_eq!(rem, vec!["10.0.0.1", "10.0.0.4"]);
+
+        // OR-60: Moving multiple firewall rules up preserves their relative order
+        for p in 1..=5 {
+            engine
+                .execute(
+                    &format!(
+                        "/ip firewall filter add chain=input action=accept protocol=tcp dst-port={p}"
+                    ),
+                    "admin",
+                )
+                .unwrap();
+        }
+        engine
+            .execute("/ip firewall filter move 3,4 destination=0", "admin")
+            .unwrap();
+        let ports: Vec<String> = engine
+            .backend()
+            .list_firewall_rules("filter")
+            .into_iter()
+            .map(|r| r.params.get("dst-port").cloned().unwrap_or_default())
+            .collect();
+        assert_eq!(ports, vec!["4", "5", "1", "2", "3"]);
     }
 }

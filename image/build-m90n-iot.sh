@@ -40,7 +40,7 @@ die() { printf '\033[1;31mERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 [ -d "$PROFILE_DIR" ] || die "Missing profile directory: $PROFILE_DIR"
 
 missing=()
-for cmd in cargo rustup curl tar make gcc flex bison bc xz cpio mksquashfs xorriso busybox sfdisk mkfs.vfat mmd mcopy grub-mkstandalone; do
+for cmd in cargo rustup curl tar make gcc flex bison bc xz cpio mksquashfs xorriso busybox sfdisk mkfs.vfat mmd mcopy grub-mkstandalone openssl; do
     command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
 done
 if [ "${#missing[@]}" -gt 0 ]; then
@@ -63,6 +63,25 @@ else
     [ -x "$BIN" ] || die "Expected binary not found at $BIN"
     strip "$BIN" 2>/dev/null || true
 fi
+
+log "Building static package signature verifier (openros-verify) for ${RUST_TARGET}..."
+(cd "$ROOT" && cargo build --release --target "$RUST_TARGET" -p openros-verify)
+VERIFY_BIN="$ROOT/target/${RUST_TARGET}/release/openros-verify"
+[ -x "$VERIFY_BIN" ] || die "Expected verifier binary not found at $VERIFY_BIN"
+strip "$VERIFY_BIN" 2>/dev/null || true
+
+# Ed25519 package signing key: OPENROS_PKG_SIGN_KEY (release key) > cached key > new dev key.
+PKG_SIGN_KEY="${OPENROS_PKG_SIGN_KEY:-$CACHE/pkg-signing.key}"
+if [ ! -f "$PKG_SIGN_KEY" ]; then
+    mkdir -p "$(dirname "$PKG_SIGN_KEY")"
+    (umask 077; openssl genpkey -algorithm ED25519 -out "$PKG_SIGN_KEY") >/dev/null 2>&1 \
+        || die "Failed to generate package signing key at $PKG_SIGN_KEY"
+    log "Generated new Ed25519 package signing key: $PKG_SIGN_KEY (set OPENROS_PKG_SIGN_KEY for release builds)"
+fi
+PKG_PUBKEY_HEX="$(openssl pkey -in "$PKG_SIGN_KEY" -pubout -outform DER 2>/dev/null | tail -c 32 | od -An -tx1 | tr -d ' \n')"
+[ "${#PKG_PUBKEY_HEX}" = "64" ] || die "Could not derive Ed25519 public key from $PKG_SIGN_KEY"
+printf '%s\n' "$PKG_PUBKEY_HEX" > "$OUT/pkg-pubkey.hex"
+log "Package signing public key: $PKG_PUBKEY_HEX"
 
 log "Fetching Linux ${KERNEL_VERSION} source tarball from ${KERNEL_URL}..."
 TARBALL="$CACHE/linux-${KERNEL_VERSION}.tar.xz"
@@ -125,6 +144,9 @@ for cmd in sh mount umount mkdir cat switch_root blkid sleep grep cut head tar s
     ln -sf busybox "$INITRD_DIR/bin/$cmd"
 done
 cp -r "$FW_CACHE/rtl_nic" "$INITRD_DIR/lib/firmware/" 2>/dev/null || true
+cp "$VERIFY_BIN" "$INITRD_DIR/bin/openros-verify"
+chmod +x "$INITRD_DIR/bin/openros-verify"
+printf '%s\n' "$PKG_PUBKEY_HEX" > "$INITRD_DIR/pkg-pubkey"
 cp "$PROFILE_DIR/initramfs-init" "$INITRD_DIR/init"
 chmod +x "$INITRD_DIR/init"
 (cd "$INITRD_DIR" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | xz --check=crc32 --lzma2=preset=9,dict=1MiB > "$OUT/initramfs-m90n-iot.cpio.xz")
@@ -133,6 +155,8 @@ log "Building Lenovo M90n-1 IoT minimal SquashFS rootfs..."
 mkdir -p "$ROOTFS_DIR"/{bin,sbin,etc/openros,etc/dropbear,proc,sys,dev,run,rw,tmp,root,mnt/iso,lib/firmware}
 cp -r "$FW_CACHE/rtl_nic" "$ROOTFS_DIR/lib/firmware/" 2>/dev/null || true
 cp "$BIN" "$ROOTFS_DIR/bin/openrosd"
+cp "$VERIFY_BIN" "$ROOTFS_DIR/bin/openros-verify"
+printf '%s\n' "$PKG_PUBKEY_HEX" > "$ROOTFS_DIR/etc/openros/pkg-pubkey"
 cp "$BUSYBOX" "$ROOTFS_DIR/bin/busybox"
 chmod +x "$ROOTFS_DIR/bin/openrosd" "$ROOTFS_DIR/bin/busybox"
 for cmd in sh setsid cttyhack sleep stty clear hostname date sync ip ping ping6 traceroute traceroute6 udhcpc sysctl brctl arp route mount umount mkdir cat ls ps dmesg kill killall awk sed tr chmod chown rm cp mv tail head grep cut blkid mkpasswd netstat reboot poweroff halt df dd stat blockdev fdisk syslogd timeout uname sha256sum tar; do
@@ -440,6 +464,14 @@ fi
 
 /bin/openrosd boot-init || true
 
+# Plaintext-LAN management window: open until a config has been saved (first-boot
+# provisioning), closed next boot. Permanent opt-in: /rw/etc/openros/allow-insecure-lan.
+if [ -f /rw/etc/openros/config.json ]; then
+    rm -f /rw/etc/openros/bootstrap-open 2>/dev/null || true
+else
+    : > /rw/etc/openros/bootstrap-open 2>/dev/null || true
+fi
+
 # Start Dropbear SSH server (TCP 22)
 if [ -x /sbin/dropbear ]; then
     (
@@ -462,7 +494,6 @@ fi
 
 # Start unified OpenROS daemon (WinBox 8291, WebFig/REST 80, API 8728, MNDP, DNS, DHCP, RoMON, Torch)
 (
-    export OPENROS_ALLOW_INSECURE_LAN=1
     while true; do
         /bin/openrosd serve --socket /run/openrosd.sock >/run/openrosd.log 2>&1 || true
         sleep 2
@@ -591,7 +622,10 @@ KERNEL_VERSION=${KERNEL_VERSION}
 DESCRIPTION="OpenROS-Rust Custom System for Lenovo ThinkCentre M90n-1 Nano IoT (${PKG_VERSION})"
 EOF
 (cd "$PKG_STAGE" && sha256sum system.sqfs vmlinuz initramfs.cpio.xz grub.cfg BOOTX64.EFI manifest.env > SHA256SUMS)
-tar -cf "$OUT/$PKG_NAME" -C "$PKG_STAGE" manifest.env SHA256SUMS system.sqfs vmlinuz initramfs.cpio.xz grub.cfg BOOTX64.EFI
+openssl pkeyutl -sign -inkey "$PKG_SIGN_KEY" -rawin \
+    -in "$PKG_STAGE/SHA256SUMS" -out "$PKG_STAGE/SHA256SUMS.sig" \
+    || die "Failed to sign ${PKG_NAME} (key: $PKG_SIGN_KEY)"
+tar -cf "$OUT/$PKG_NAME" -C "$PKG_STAGE" manifest.env SHA256SUMS SHA256SUMS.sig system.sqfs vmlinuz initramfs.cpio.xz grub.cfg BOOTX64.EFI
 rm -rf "$PKG_STAGE"
 
 (cd "$OUT" && sha256sum "$ISO_NAME" "$USB_IMG_NAME" "${USB_IMG_NAME}.xz" "$PKG_NAME" > SHA256SUMS.m90n-iot)

@@ -2927,6 +2927,10 @@ pub mod native {
             Ok(())
         }
 
+        fn set_default_firewall_pending(&mut self, pending: bool) {
+            self.shadow.set_default_firewall_pending(pending);
+        }
+
         fn snapshot(&self) -> StateSnapshot {
             let mut snap = self.shadow.snapshot();
             snap.identity = self.identity();
