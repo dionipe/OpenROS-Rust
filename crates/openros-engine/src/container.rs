@@ -246,6 +246,42 @@ pub fn process_rss_bytes(pid: u32) -> u64 {
     pages.saturating_mul(4096)
 }
 
+/// OR-11: Validate a container bind-mount source path so host root `/` or sensitive system
+/// directories can never be mounted into a container. Only paths strictly inside
+/// `<base_dir>/mounts/` (no `..` traversal) are permitted.
+pub fn validate_mount_src(src: &str, base_dir: &Path) -> Result<PathBuf, String> {
+    let trimmed = src.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+        return Err("invalid container mount source".into());
+    }
+    let raw_path = Path::new(trimmed);
+    for comp in raw_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("container mount source cannot contain '..'".into());
+        }
+    }
+    let mounts_root = base_dir.join("mounts");
+    let resolved = if raw_path.is_absolute() {
+        if !raw_path.starts_with(&mounts_root) || raw_path == mounts_root {
+            return Err(format!(
+                "container mount source '{}' must reside inside '{}'",
+                trimmed,
+                mounts_root.display()
+            ));
+        }
+        raw_path.to_path_buf()
+    } else {
+        mounts_root.join(raw_path)
+    };
+    if let Ok(canon_root) = fs::canonicalize(&mounts_root)
+        && let Ok(canon_target) = fs::canonicalize(&resolved)
+        && !canon_target.starts_with(&canon_root)
+    {
+        return Err("container mount source escapes mounts directory via symlink".into());
+    }
+    Ok(resolved)
+}
+
 /// Render a valid OCI 1.0.2 `config.json` tailored for OpenROS-Rust `crun`.
 pub fn build_oci_config_json(
     spec: &ContainerSpec,
@@ -332,10 +368,14 @@ pub fn build_oci_config_json(
             "options": ["rbind", "ro"]
         }));
     }
+    let mounts_base = Path::new("/rw/containers");
     for (src, dst, ro) in &spec.mounts {
         if src.is_empty() || dst.is_empty() {
             continue;
         }
+        let Ok(safe_src) = validate_mount_src(src, mounts_base) else {
+            continue;
+        };
         let opts = if *ro {
             vec!["rbind", "ro"]
         } else {
@@ -344,7 +384,7 @@ pub fn build_oci_config_json(
         mounts.push(json!({
             "destination": dst,
             "type": "bind",
-            "source": src,
+            "source": safe_src.to_string_lossy(),
             "options": opts
         }));
     }
@@ -353,31 +393,16 @@ pub fn build_oci_config_json(
         "ociVersion": "1.0.2",
         "process": {
             "terminal": false,
-            "user": { "uid": 0, "gid": 0 },
+            "user": { "uid": 1000, "gid": 1000 },
             "args": args,
             "env": env_list,
             "cwd": cwd,
             "capabilities": {
-                "bounding": [
-                    "CAP_CHOWN","CAP_DAC_OVERRIDE","CAP_FSETID","CAP_FOWNER",
-                    "CAP_MKNOD","CAP_NET_RAW","CAP_SETGID","CAP_SETUID",
-                    "CAP_SETFCAP","CAP_SETPCAP","CAP_NET_BIND_SERVICE",
-                    "CAP_SYS_CHROOT","CAP_KILL","CAP_AUDIT_WRITE"
-                ],
-                "effective": [
-                    "CAP_CHOWN","CAP_DAC_OVERRIDE","CAP_FSETID","CAP_FOWNER",
-                    "CAP_MKNOD","CAP_NET_RAW","CAP_SETGID","CAP_SETUID",
-                    "CAP_SETFCAP","CAP_SETPCAP","CAP_NET_BIND_SERVICE",
-                    "CAP_SYS_CHROOT","CAP_KILL","CAP_AUDIT_WRITE"
-                ],
-                "permitted": [
-                    "CAP_CHOWN","CAP_DAC_OVERRIDE","CAP_FSETID","CAP_FOWNER",
-                    "CAP_MKNOD","CAP_NET_RAW","CAP_SETGID","CAP_SETUID",
-                    "CAP_SETFCAP","CAP_SETPCAP","CAP_NET_BIND_SERVICE",
-                    "CAP_SYS_CHROOT","CAP_KILL","CAP_AUDIT_WRITE"
-                ]
+                "bounding": ["CAP_NET_BIND_SERVICE"],
+                "effective": ["CAP_NET_BIND_SERVICE"],
+                "permitted": ["CAP_NET_BIND_SERVICE"]
             },
-            "noNewPrivileges": false
+            "noNewPrivileges": true
         },
         "root": {
             "path": "rootfs",
@@ -391,6 +416,29 @@ pub fn build_oci_config_json(
                 { "type": "ipc" },
                 { "type": "uts" },
                 { "type": "mount" }
+            ],
+            "resources": {
+                "pids": { "limit": 256 },
+                "devices": [{ "allow": false, "access": "rwm" }]
+            },
+            "maskedPaths": [
+                "/proc/acpi",
+                "/proc/kcore",
+                "/proc/keys",
+                "/proc/latency_stats",
+                "/proc/timer_list",
+                "/proc/timer_stats",
+                "/proc/sched_debug",
+                "/proc/scsi",
+                "/sys/firmware"
+            ],
+            "readonlyPaths": [
+                "/proc/asound",
+                "/proc/bus",
+                "/proc/fs",
+                "/proc/irq",
+                "/proc/sys",
+                "/proc/sysrq-trigger"
             ]
         }
     });
@@ -434,6 +482,56 @@ fn scaffold_minimal_rootfs(root_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// OR-22: Strictly validate OCI content digests (`sha256:<64 hex chars>`) before using them
+/// in URLs or cache filenames.
+pub fn validate_oci_digest(digest: &str) -> Result<&str, String> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| format!("unsupported OCI digest '{digest}' (expected sha256:<64-hex>)"))?;
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("malformed OCI sha256 digest '{digest}'"));
+    }
+    Ok(hex)
+}
+
+/// OR-61: Check whether a Bearer `realm` URL is HTTPS and scoped to the configured `registry` host.
+pub fn realm_allows_credentials(realm: &str, registry: &str) -> bool {
+    let Some(rest) = realm.strip_prefix("https://") else {
+        return false;
+    };
+    let realm_host = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let reg_host = registry
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if realm_host.is_empty() || reg_host.is_empty() {
+        return false;
+    }
+    if realm_host == reg_host {
+        return true;
+    }
+    // Allow official Docker Hub auth realm for registry-1.docker.io
+    if reg_host == "registry-1.docker.io" && realm_host == "auth.docker.io" {
+        return true;
+    }
+    // Allow sibling subdomain under the same eTLD+1 only when registry has >= 2 labels
+    if let Some((_, reg_parent)) = reg_host.split_once('.')
+        && reg_parent.contains('.')
+        && realm_host.ends_with(&format!(".{reg_parent}"))
+    {
+        return true;
+    }
+    false
+}
+
 fn fetch_registry_token(
     curl: &str,
     registry: &str,
@@ -444,7 +542,15 @@ fn fetch_registry_token(
     // Probe /v2/ to discover WWW-Authenticate Bearer realm/service
     let probe_url = format!("https://{registry}/v2/");
     let probe = Command::new(curl)
-        .args(["-sSI", "--max-time", "15", &probe_url])
+        .args([
+            "-sSI",
+            "--proto",
+            "=https",
+            "--max-time",
+            "15",
+            "--",
+            &probe_url,
+        ])
         .output()
         .ok()?;
     let hdrs = String::from_utf8_lossy(&probe.stdout);
@@ -468,7 +574,7 @@ fn fetch_registry_token(
             }
         }
     }
-    if realm.is_empty() {
+    if !realm.starts_with("https://") || realm.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
     }
     let token_url = if service.is_empty() {
@@ -477,11 +583,20 @@ fn fetch_registry_token(
         format!("{realm}?service={service}&scope=repository:{repo}:pull")
     };
     let mut cmd = Command::new(curl);
-    cmd.args(["-fsSL", "--max-time", "20"]);
-    if !user.is_empty() {
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-time",
+        "20",
+    ]);
+    // OR-61: Only transmit Basic Auth credentials if `realm` belongs to the configured registry.
+    if !user.is_empty() && realm_allows_credentials(&realm, registry) {
         cmd.args(["-u", &format!("{user}:{pass}")]);
     }
-    cmd.arg(&token_url);
+    cmd.args(["--", &token_url]);
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
@@ -528,13 +643,46 @@ fn extract_tar_into(tar_path: &Path, rootfs: &Path) -> Result<(), String> {
         use std::io::Read;
         let _ = f.read(&mut magic);
     }
-    let flag = match magic {
-        [0x1F, 0x8B] => "-xzf",
-        [0xFD, 0x37] => "-xJf",
-        _ => "-xf",
+    let (list_flag, extract_flag) = match magic {
+        [0x1F, 0x8B] => ("-tzvf", "-xzf"),
+        [0xFD, 0x37] => ("-tJvf", "-xJf"),
+        _ => ("-tvf", "-xf"),
     };
+    // OR-22: Pre-scan tar archive entries to reject path traversal (`..`), absolute paths,
+    // device nodes, or symlinks/hardlinks escaping rootfs before extraction.
+    let list_out = Command::new("tar")
+        .args([list_flag])
+        .arg(tar_path)
+        .output()
+        .map_err(|e| format!("failed to inspect tar archive: {e}"))?;
+    if !list_out.status.success() {
+        return Err(format!("tar inspection failed ({})", tar_path.display()));
+    }
+    let listing = String::from_utf8_lossy(&list_out.stdout);
+    for line in listing.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('b') || trimmed.starts_with('c') {
+            return Err(format!("tar contains forbidden device node: {trimmed}"));
+        }
+        if trimmed.contains(" -> ") {
+            if let Some((_, target)) = trimmed.split_once(" -> ") {
+                let t = target.trim();
+                if t.starts_with('/') || t.split('/').any(|c| c == "..") {
+                    return Err(format!("tar contains unsafe symlink target: {t}"));
+                }
+            }
+        }
+        if let Some(entry_path) = trimmed.split_whitespace().last() {
+            if entry_path.starts_with('/') || entry_path.split('/').any(|c| c == "..") {
+                return Err(format!("tar contains unsafe path: {entry_path}"));
+            }
+        }
+    }
     let out = Command::new("tar")
-        .args([flag])
+        .args([extract_flag])
         .arg(tar_path)
         .arg("-C")
         .arg(rootfs)
@@ -651,7 +799,9 @@ fn pull_remote_image(
         let Some(digest) = layer.get("digest").and_then(|d| d.as_str()) else {
             continue;
         };
-        let fname = format!("{}.tar.gz", digest.replace(':', "_"));
+        // OR-22: Strictly validate sha256 digest before constructing filename or URL.
+        let expected_hex = validate_oci_digest(digest)?.to_ascii_lowercase();
+        let fname = format!("sha256_{expected_hex}.tar.gz");
         let layer_path = Path::new(LAYERS_DIR).join(&fname);
         if !layer_path.exists() {
             append_container_log(
@@ -663,14 +813,23 @@ fn pull_remote_image(
                 ),
             );
             let tmp_path = layer_path.with_extension("part");
-            let blob_url = format!("https://{registry}/v2/{repo}/blobs/{digest}");
+            let blob_url = format!("https://{registry}/v2/{repo}/blobs/sha256:{expected_hex}");
             let mut cmd = Command::new(curl);
-            cmd.args(["-fsSL", "--max-time", "300", "-o"]);
+            cmd.args([
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                "300",
+                "-o",
+            ]);
             cmd.arg(&tmp_path);
             if let Some(t) = token.as_deref() {
                 cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
             }
-            cmd.arg(&blob_url);
+            cmd.args(["--", &blob_url]);
             let out = cmd
                 .output()
                 .map_err(|e| format!("failed to run curl for layer: {e}"))?;
@@ -678,6 +837,17 @@ fn pull_remote_image(
                 let _ = fs::remove_file(&tmp_path);
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 return Err(format!("layer download failed ({digest}): {err}"));
+            }
+            // OR-22: Verify downloaded layer SHA-256 matches manifest digest before caching/extracting.
+            let actual_hex = crate::packages::sha256_file_hex(&tmp_path).map_err(|e| {
+                let _ = fs::remove_file(&tmp_path);
+                format!("layer sha256 computation failed ({digest}): {e}")
+            })?;
+            if actual_hex != expected_hex {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "layer digest mismatch: expected {expected_hex}, got {actual_hex}"
+                ));
             }
             fs::rename(&tmp_path, &layer_path)
                 .map_err(|e| format!("rename layer cache failed: {e}"))?;
@@ -968,7 +1138,10 @@ mod tests {
             hostname: "app1".into(),
             start_on_boot: false,
             envs: vec![("TZ".into(), "Asia/Jakarta".into())],
-            mounts: vec![("/rw/data".into(), "/data".into(), false)],
+            mounts: vec![
+                ("/rw/containers/mounts/data".into(), "/data".into(), false),
+                ("/".into(), "/host-escape".into(), false),
+            ],
             registry_user: String::new(),
             registry_pass: String::new(),
         };
@@ -976,10 +1149,43 @@ mod tests {
         let parsed: JsonValue = serde_json::from_str(&cfg).expect("valid JSON");
         assert_eq!(parsed["ociVersion"], "1.0.2");
         assert_eq!(parsed["process"]["terminal"], false);
+        assert_eq!(parsed["process"]["user"]["uid"], 1000);
+        assert_eq!(parsed["process"]["noNewPrivileges"], true);
         assert_eq!(parsed["process"]["args"][0], "/bin/sh");
         assert_eq!(parsed["process"]["args"][1], "-c");
         assert!(cfg.contains("TZ=Asia/Jakarta"));
         assert!(cfg.contains("\"/data\""));
+        assert!(
+            !cfg.contains("\"/host-escape\""),
+            "OR-11: host root bind mount must be omitted from OCI config"
+        );
+        assert!(
+            cfg.contains("\"/proc/kcore\""),
+            "OR-23: maskedPaths must include /proc/kcore"
+        );
+        assert_eq!(parsed["linux"]["resources"]["pids"]["limit"], 256);
+
+        // OR-22: OCI digest validation
+        assert!(validate_oci_digest("sha256:../../etc/passwd").is_err());
+        assert!(validate_oci_digest("md5:0123456789abcdef").is_err());
+        assert!(
+            validate_oci_digest(
+                "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            )
+            .is_ok()
+        );
+
+        // OR-61: Registry realm credential scoping
+        assert!(realm_allows_credentials(
+            "https://auth.docker.io/token",
+            "registry-1.docker.io"
+        ));
+        assert!(realm_allows_credentials("https://ghcr.io/token", "ghcr.io"));
+        assert!(!realm_allows_credentials("http://ghcr.io/token", "ghcr.io"));
+        assert!(!realm_allows_credentials(
+            "https://evil.example/token",
+            "ghcr.io"
+        ));
     }
 
     #[test]

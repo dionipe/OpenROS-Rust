@@ -168,8 +168,10 @@ async fn read_length_async<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<O
     }
 }
 
-async fn read_sentence_async<R: AsyncRead + Unpin>(
+async fn read_sentence_async_bounded<R: AsyncRead + Unpin>(
     reader: &mut R,
+    max_words: usize,
+    max_word_len: usize,
 ) -> io::Result<Option<Vec<String>>> {
     let mut words = Vec::new();
     loop {
@@ -186,7 +188,7 @@ async fn read_sentence_async<R: AsyncRead + Unpin>(
         if len == 0 {
             return Ok(Some(words));
         }
-        if len > MAX_WORD_LEN || words.len() >= MAX_WORDS {
+        if len > max_word_len || words.len() >= max_words {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "RouterOS API sentence exceeds safety limits",
@@ -252,8 +254,17 @@ pub async fn serve_async<B: SystemBackend + 'static>(
         if acceptor.is_some() { "TLS" } else { "TCP" }
     );
     let svc_name = if acceptor.is_some() { "api-ssl" } else { "api" };
+    // OR-17: Cap concurrent ROSAPI connections and recover on transient accept errors (EMFILE/ENFILE).
+    let sem = Arc::new(tokio::sync::Semaphore::new(128));
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("openros-rosapi accept error: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let allowed = {
             let g = engine.lock().expect("engine mutex poisoned");
             let svcs = g.backend().list_generic("ip/service");
@@ -263,18 +274,28 @@ pub async fn serve_async<B: SystemBackend + 'static>(
             drop(stream);
             continue;
         }
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
+        let peer_ip = peer.ip().to_string();
         let engine = Arc::clone(&engine);
         let auth = Arc::clone(&auth);
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Some(acc) = acceptor {
-                if let Ok(tls_stream) = acc.accept(stream).await {
+                if let Ok(Ok(tls_stream)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(stream))
+                        .await
+                {
                     let (mut r, mut w) = tokio::io::split(tls_stream);
-                    let _ = handle_session_async(&mut r, &mut w, engine, auth).await;
+                    let _ =
+                        handle_session_async_for_peer(&mut r, &mut w, engine, auth, &peer_ip).await;
                 }
             } else {
                 let (mut r, mut w) = tokio::io::split(stream);
-                let _ = handle_session_async(&mut r, &mut w, engine, auth).await;
+                let _ = handle_session_async_for_peer(&mut r, &mut w, engine, auth, &peer_ip).await;
             }
         });
     }
@@ -294,6 +315,7 @@ pub fn serve<B: SystemBackend + 'static>(
 struct SessionState {
     logged_in: bool,
     actor: String,
+    peer_ip: String,
 }
 
 fn process_sentence<B: SystemBackend>(
@@ -318,9 +340,23 @@ fn process_sentence<B: SystemBackend>(
             .iter()
             .find_map(|w| w.strip_prefix("=password="))
             .unwrap_or("");
+        // OR-30: Enforce unified per-IP brute-force lockout on ROSAPI `/login`.
         let auth_res = {
-            let guard = auth.lock().expect("auth mutex poisoned");
-            guard.authenticate(name, pass, Policy::Api)
+            let mut guard = auth.lock().expect("auth mutex poisoned");
+            if let Some(rem) = guard.is_ip_locked(&state.peer_ip) {
+                Err(format!("too many failed logins; try again in {rem}s"))
+            } else {
+                match guard.authenticate(name, pass, Policy::Api) {
+                    Ok(canonical) => {
+                        guard.record_login_success(&state.peer_ip);
+                        Ok(canonical)
+                    }
+                    Err(e) => {
+                        guard.record_login_failure(&state.peer_ip);
+                        Err(e)
+                    }
+                }
+            }
         };
         match auth_res {
             Ok(canonical) => {
@@ -412,15 +448,42 @@ fn process_sentence<B: SystemBackend>(
             continue;
         }
         if let Some(q) = w.strip_prefix('?') {
+            // OR-54: Cap total ROSAPI query tokens (64) and reject unknown `?#` operators.
+            const MAX_QUERY_TOKENS: usize = 64;
             if let Some(ops) = q.strip_prefix('#') {
                 for ch in ops.chars() {
+                    if query_tokens.len() >= MAX_QUERY_TOKENS {
+                        frames.push(encode_reply(
+                            "!trap",
+                            &["=message=query operator limit exceeded"],
+                            tag.as_deref(),
+                        ));
+                        frames.push(encode_reply("!done", &[], tag.as_deref()));
+                        return frames;
+                    }
                     match ch {
                         '&' => query_tokens.push(QueryToken::OpAnd),
                         '|' => query_tokens.push(QueryToken::OpOr),
                         '!' => query_tokens.push(QueryToken::OpNot),
-                        _ => {}
+                        _ => {
+                            frames.push(encode_reply(
+                                "!trap",
+                                &["=message=invalid query operator"],
+                                tag.as_deref(),
+                            ));
+                            frames.push(encode_reply("!done", &[], tag.as_deref()));
+                            return frames;
+                        }
                     }
                 }
+            } else if query_tokens.len() >= MAX_QUERY_TOKENS {
+                frames.push(encode_reply(
+                    "!trap",
+                    &["=message=query token limit exceeded"],
+                    tag.as_deref(),
+                ));
+                frames.push(encode_reply("!done", &[], tag.as_deref()));
+                return frames;
             } else if let Some(rest) = q.strip_prefix('<') {
                 if let Some((k, v)) = rest.split_once('=') {
                     query_tokens.push(QueryToken::Lt(k.to_string(), v.to_string()));
@@ -480,7 +543,11 @@ fn process_sentence<B: SystemBackend>(
     // OR-31 & OR-34: Re-verify user exists, is enabled, and holds required policy on EVERY command.
     let (has_required, has_sensitive) = {
         let guard = auth.lock().expect("auth mutex poisoned");
-        let req_pol = if is_write { Policy::Write } else { Policy::Read };
+        let req_pol = if is_write {
+            Policy::Write
+        } else {
+            Policy::Read
+        };
         (
             guard.has_policy(&state.actor, req_pol) && guard.has_policy(&state.actor, Policy::Api),
             guard.has_policy(&state.actor, Policy::Sensitive),
@@ -570,8 +637,7 @@ fn process_sentence<B: SystemBackend>(
                     let attrs: Vec<String> = row
                         .iter()
                         .filter(|(k, _)| {
-                            !is_secret_key(k)
-                                && proplist.as_ref().is_none_or(|p| p.contains(*k))
+                            !is_secret_key(k) && proplist.as_ref().is_none_or(|p| p.contains(*k))
                         })
                         .map(|(k, v)| format!("={k}={v}"))
                         .collect();
@@ -602,11 +668,43 @@ where
     W: AsyncWrite + Unpin,
     B: SystemBackend,
 {
+    handle_session_async_for_peer(reader, writer, engine, auth, "").await
+}
+
+async fn handle_session_async_for_peer<R, W, B>(
+    reader: &mut R,
+    writer: &mut W,
+    engine: Arc<Mutex<Engine<B>>>,
+    auth: Arc<Mutex<AuthStore>>,
+    peer_ip: &str,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    B: SystemBackend,
+{
     let mut state = SessionState {
         logged_in: false,
         actor: String::from("anonymous"),
+        peer_ip: peer_ip.to_string(),
     };
-    while let Some(words) = read_sentence_async(reader).await? {
+    loop {
+        // OR-18: Tight pre-auth sentence caps (8 words, 1 KiB each, 15s login timeout).
+        let (max_w, max_len, timeout_secs) = if state.logged_in {
+            (MAX_WORDS, MAX_WORD_LEN, 300)
+        } else {
+            (8, 1024, 15)
+        };
+        let words = match tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            read_sentence_async_bounded(reader, max_w, max_len),
+        )
+        .await
+        {
+            Ok(Ok(Some(w))) => w,
+            Ok(Ok(None)) => break,
+            _ => break,
+        };
         for frame in process_sentence(&words, &mut state, &engine, &auth) {
             writer.write_all(&frame).await?;
         }
@@ -625,6 +723,7 @@ pub fn handle_session<R: Read, W: Write, B: SystemBackend>(
     let mut state = SessionState {
         logged_in: false,
         actor: String::from("anonymous"),
+        peer_ip: String::new(),
     };
     while let Some(words) = read_sentence(reader)? {
         for frame in process_sentence(&words, &mut state, &engine, &auth) {

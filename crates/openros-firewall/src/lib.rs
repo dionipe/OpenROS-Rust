@@ -44,6 +44,14 @@ pub fn mark_hash_u32(name: &str) -> u32 {
     if h == 0 { 1 } else { h }
 }
 
+fn mark_value(name: &str) -> u32 {
+    if name == "no-mark" {
+        0
+    } else {
+        mark_hash_u32(name)
+    }
+}
+
 fn custom_chain_id(table: &str, chain: &str) -> Result<String, String> {
     if chain.is_empty() || chain.len() > 64 {
         return Err(format!("invalid firewall chain name '{chain}'"));
@@ -473,6 +481,11 @@ fn compile_rule_expr(
 ) -> Result<String, String> {
     validate_firewall_params(&rule.params)?;
     let mut terms: Vec<String> = Vec::new();
+    // OR-73: Restrict `/ip firewall` rules inside `table inet openros` strictly to IPv4
+    // so IPv4 firewall rules never inadvertently match or drop IPv6 traffic.
+    if rule.table != "nat" {
+        terms.push("meta nfproto ipv4".into());
+    }
 
     if let Some(cs) = rule.params.get("connection-state") {
         if rule.table == "raw" {
@@ -584,7 +597,7 @@ fn compile_rule_expr(
     if let Some(cm) = rule.params.get("connection-mark") {
         let (neg, val) = split_negation(cm);
         let op = if neg { "!= " } else { "" };
-        terms.push(format!("ct mark {op}0x{:08x}", mark_hash_u32(val)));
+        terms.push(format!("ct mark {op}0x{:08x}", mark_value(val)));
     }
     if let Some(pm) = rule
         .params
@@ -593,7 +606,7 @@ fn compile_rule_expr(
     {
         let (neg, val) = split_negation(pm);
         let op = if neg { "!= " } else { "" };
-        terms.push(format!("meta mark {op}0x{:08x}", mark_hash_u32(val)));
+        terms.push(format!("meta mark {op}0x{:08x}", mark_value(val)));
     }
 
     terms.push("counter".into());
@@ -643,21 +656,21 @@ fn compile_rule_expr(
                 .params
                 .get("new-connection-mark")
                 .ok_or("mark-connection requires new-connection-mark")?;
-            format!("ct mark set 0x{:08x}", mark_hash_u32(m))
+            format!("ct mark set 0x{:08x}", mark_value(m))
         }
         ("mangle", "mark-packet") => {
             let m = rule
                 .params
                 .get("new-packet-mark")
                 .ok_or("mark-packet requires new-packet-mark")?;
-            format!("meta mark set 0x{:08x}", mark_hash_u32(m))
+            format!("meta mark set 0x{:08x}", mark_value(m))
         }
         ("mangle", "mark-routing") => {
             let m = rule
                 .params
                 .get("new-routing-mark")
                 .ok_or("mark-routing requires new-routing-mark")?;
-            format!("meta mark set 0x{:08x}", mark_hash_u32(m))
+            format!("meta mark set 0x{:08x}", mark_value(m))
         }
         ("mangle", "change-dscp") => {
             let dscp: u8 = rule
@@ -1515,12 +1528,13 @@ fn render_nftables_inner(
         out.push_str("}\n");
     }
 
-    // 4. Bridge L2 Firewall (`table bridge openros_bridge`) when bridge filter/nat rules exist
+    // 4. Bridge L2 Firewall (`table bridge openros_bridge`)
+    // OR-25: Always emit delete-table so removing the last bridge rule flushes it from the kernel.
+    out.push_str("\ntable bridge openros_bridge\ndelete table bridge openros_bridge\n");
     let has_br_fw = ["interface/bridge/filter", "interface/bridge/nat"]
         .iter()
         .any(|t| state.generic_tables.get(*t).is_some_and(|v| !v.is_empty()));
     if has_br_fw {
-        out.push_str("\ntable bridge openros_bridge\ndelete table bridge openros_bridge\n");
         out.push_str("table bridge openros_bridge {\n");
         for &(ch, hook) in &[
             ("input", "input"),
@@ -1537,29 +1551,76 @@ fn render_nftables_inner(
                     {
                         continue;
                     }
-                    let mut terms: Vec<String> = Vec::new();
-                    if let Some(iif) = r.get("in-interface") {
-                        validate_iface_name(iif)?;
-                        terms.push(format!("iifname \"{iif}\""));
-                    }
-                    if let Some(mp) = r.get("mac-protocol") {
-                        let mp_lc = mp.to_ascii_lowercase();
-                        let eth_t = match mp_lc.as_str() {
-                            "ip" | "ipv4" => "0x0800",
-                            "ipv6" => "0x86dd",
-                            "arp" => "0x0806",
-                            "vlan" => "0x8100",
-                            other => other,
+                    // OR-24: Honor bridge matchers (in/out-interface, src/dst-mac-address, mac-protocol)
+                    // with `!` negation and reject unknown actions instead of falling back to `accept`.
+                    let compiled_br: Result<String, String> = (|| {
+                        let mut terms: Vec<String> = Vec::new();
+                        if let Some(iif) = r.get("in-interface").filter(|s| !s.is_empty()) {
+                            let (neg, n) = split_negation(iif);
+                            validate_iface_name(n)?;
+                            terms.push(format!("iifname {}\"{n}\"", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(oif) = r.get("out-interface").filter(|s| !s.is_empty()) {
+                            let (neg, n) = split_negation(oif);
+                            validate_iface_name(n)?;
+                            terms.push(format!("oifname {}\"{n}\"", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(smac) = r.get("src-mac-address").filter(|s| !s.is_empty()) {
+                            let (neg, raw_mac) = split_negation(smac);
+                            let mac = raw_mac.split('/').next().unwrap_or(raw_mac).trim();
+                            if mac.split(':').count() != 6 {
+                                return Err(format!("invalid bridge src-mac-address '{smac}'"));
+                            }
+                            terms
+                                .push(format!("ether saddr {}{mac}", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(dmac) = r.get("dst-mac-address").filter(|s| !s.is_empty()) {
+                            let (neg, raw_mac) = split_negation(dmac);
+                            let mac = raw_mac.split('/').next().unwrap_or(raw_mac).trim();
+                            if mac.split(':').count() != 6 {
+                                return Err(format!("invalid bridge dst-mac-address '{dmac}'"));
+                            }
+                            terms
+                                .push(format!("ether daddr {}{mac}", if neg { "!= " } else { "" }));
+                        }
+                        if let Some(mp) = r.get("mac-protocol").filter(|s| !s.is_empty()) {
+                            let (neg, val) = split_negation(mp);
+                            let mp_lc = val.to_ascii_lowercase();
+                            let eth_t = match mp_lc.as_str() {
+                                "ip" | "ipv4" => "0x0800",
+                                "ipv6" => "0x86dd",
+                                "arp" => "0x0806",
+                                "vlan" => "0x8100",
+                                other => other,
+                            };
+                            terms.push(format!(
+                                "ether type {}{eth_t}",
+                                if neg { "!= " } else { "" }
+                            ));
+                        }
+                        terms.push("counter".into());
+                        let act = match r.get("action").map(String::as_str).unwrap_or("accept") {
+                            "accept" => "accept",
+                            "drop" => "drop",
+                            "return" => "return",
+                            "log" => "log prefix \"openros-bridge: \"",
+                            other => {
+                                return Err(format!("unsupported bridge filter action '{other}'"));
+                            }
                         };
-                        terms.push(format!("ether type {eth_t}"));
+                        terms.push(act.into());
+                        Ok(terms.join(" "))
+                    })();
+                    match compiled_br {
+                        Ok(line) => out.push_str(&format!("    {line}\n")),
+                        Err(e) if skip_invalid => {
+                            let id = r.get(".id").map(String::as_str).unwrap_or("?");
+                            warnings.push(format!(
+                                "skipped invalid bridge filter {ch} rule '{id}': {e}"
+                            ));
+                        }
+                        Err(e) => return Err(e),
                     }
-                    terms.push("counter".into());
-                    let act = match r.get("action").map(String::as_str).unwrap_or("accept") {
-                        "drop" => "drop",
-                        _ => "accept",
-                    };
-                    terms.push(act.into());
-                    out.push_str(&format!("    {}\n", terms.join(" ")));
                 }
             }
             out.push_str("  }\n");
@@ -1764,7 +1825,10 @@ fn render_nftables_inner(
                         let p = pp.unwrap_or("th");
                         terms.push(format!("{p} sport {}{pe}", if neg { "!= " } else { "" }));
                     }
-                    if terms.len() > 1 {
+                    // OR-26: Require at least one real destination/protocol/port matcher beyond
+                    // the 2 baseline terms (`iifname`, `meta nfproto ipv4`) so `dst-host`-only
+                    // entries never degrade into a wildcard internet bypass.
+                    if terms.len() > 2 {
                         terms.push("return".into());
                         out.push_str(&format!("    {}\n", terms.join(" ")));
                     }
@@ -1854,7 +1918,8 @@ fn render_nftables_inner(
                         let p = pp.unwrap_or("th");
                         terms.push(format!("{p} sport {}{pe}", if neg { "!= " } else { "" }));
                     }
-                    if terms.len() > 1 {
+                    // OR-26: Require at least one real matcher beyond (`iifname`, `meta nfproto ipv4`).
+                    if terms.len() > 2 {
                         terms.push(act.into());
                         out.push_str(&format!("    {}\n", terms.join(" ")));
                     }
@@ -1868,9 +1933,12 @@ fn render_nftables_inner(
                     "    iifname \"{iface}\" ether saddr {mac} accept\n"
                 ));
             }
-            // IPv4 only: the previous `ip` family table never touched IPv6 forwarding.
+            // Block unauthorized IPv4 AND IPv6 guest forwarding (OR-41).
             out.push_str(&format!(
                 "    iifname \"{iface}\" meta nfproto ipv4 counter drop\n"
+            ));
+            out.push_str(&format!(
+                "    iifname \"{iface}\" meta nfproto ipv6 counter drop\n"
             ));
         }
         out.push_str("  }\n");
@@ -1938,11 +2006,31 @@ pub fn apply_nftables(state: &StateSnapshot) -> Result<String, String> {
     Ok(script)
 }
 
+const LAST_GOOD_NFT_PATH: &str = "/run/openros-nft-last-good.nft";
+
+/// Minimal fail-closed emergency ruleset applied only if both current and last-good rulesets fail (OR-19).
+pub fn emergency_fail_closed_ruleset() -> &'static str {
+    "table inet openros\ndelete table inet openros\ntable inet openros {\n  chain input {\n    type filter hook input priority 0; policy drop;\n    iifname \"lo\" accept\n    ct state established,related accept\n  }\n}\n"
+}
+
 /// Atomically apply the `nftables` script resiliently, skipping invalid individual rules
-/// instead of leaving the router with no firewall. Returns `(script, warnings)`.
+/// instead of leaving the router with no firewall. Falls back to last-known-good or an
+/// emergency fail-closed ruleset if `nft` rejects the generated script (OR-19).
 pub fn apply_nftables_resilient(state: &StateSnapshot) -> Result<(String, Vec<String>), String> {
-    let (script, warnings) = render_nftables_resilient(state)?;
-    run_nft_script(&script)?;
+    let (script, mut warnings) = render_nftables_resilient(state)?;
+    if let Err(err) = run_nft_script(&script) {
+        warnings.push(format!("primary firewall apply failed: {err}"));
+        if let Ok(last_good) = std::fs::read_to_string(LAST_GOOD_NFT_PATH)
+            && !last_good.trim().is_empty()
+            && run_nft_script(&last_good).is_ok()
+        {
+            warnings.push("restored last-known-good firewall ruleset".into());
+            return Ok((last_good, warnings));
+        }
+        let _ = run_nft_script(emergency_fail_closed_ruleset());
+        return Err(err);
+    }
+    let _ = std::fs::write(LAST_GOOD_NFT_PATH, &script);
     Ok((script, warnings))
 }
 
@@ -1951,6 +2039,34 @@ fn run_nft_script(script: &str) -> Result<(), String> {
     {
         use std::io::Write;
         use std::process::{Command, Stdio};
+
+        // OR-19: Pre-validate with `nft -c -f -` before mutating live kernel tables.
+        let mut check_child = match Command::new("nft")
+            .args(["-c", "-f", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Minimal rootfs without userspace `nft` binary: keep rules persisted & exportable.
+                return Ok(());
+            }
+            Err(e) => return Err(format!("failed to spawn nft -c: {e}")),
+        };
+        if let Some(mut stdin) = check_child.stdin.take() {
+            let _ = stdin.write_all(script.as_bytes());
+        }
+        let check_out = check_child
+            .wait_with_output()
+            .map_err(|e| format!("failed to wait on nft -c: {e}"))?;
+        if !check_out.status.success() {
+            return Err(format!(
+                "nft validation failed: {}",
+                String::from_utf8_lossy(&check_out.stderr).trim()
+            ));
+        }
 
         let mut child = match Command::new("nft")
             .args(["-f", "-"])
@@ -1961,7 +2077,6 @@ fn run_nft_script(script: &str) -> Result<(), String> {
         {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Minimal rootfs without userspace `nft` binary: keep rules persisted & exportable.
                 return Ok(());
             }
             Err(e) => return Err(format!("failed to spawn nft: {e}")),
@@ -2484,6 +2599,138 @@ mod tests {
             out.contains("chain sq_stats")
                 && out.contains("ip daddr 192.168.44.2/32 counter comment \"sq-down-10\""),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn no_mark_matches_and_clears_zero_mark() {
+        let mut backend = MockBackend::new();
+        let mut ft = BTreeMap::new();
+        ft.insert("connection-mark".into(), "no-mark".into());
+        backend
+            .add_firewall_rule(
+                "filter",
+                "forward".into(),
+                "fasttrack-connection".into(),
+                ft,
+                String::new(),
+            )
+            .unwrap();
+        let mut marked = BTreeMap::new();
+        marked.insert("packet-mark".into(), "!no-mark".into());
+        backend
+            .add_firewall_rule(
+                "filter",
+                "forward".into(),
+                "accept".into(),
+                marked,
+                String::new(),
+            )
+            .unwrap();
+        let mut clear = BTreeMap::new();
+        clear.insert("new-connection-mark".into(), "no-mark".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "prerouting".into(),
+                "mark-connection".into(),
+                clear,
+                String::new(),
+            )
+            .unwrap();
+        let mut named = BTreeMap::new();
+        named.insert("new-packet-mark".into(), "voip".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "prerouting".into(),
+                "mark-packet".into(),
+                named,
+                String::new(),
+            )
+            .unwrap();
+
+        let script = render_nftables(&backend.snapshot()).unwrap();
+        assert!(script.contains("ct mark 0x00000000 counter"), "{script}");
+        assert!(
+            script.contains("meta mark != 0x00000000 counter"),
+            "{script}"
+        );
+        assert!(
+            script.contains("counter ct mark set 0x00000000"),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "counter meta mark set 0x{:08x}",
+                mark_hash_u32("voip")
+            )),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn or19_or24_or25_or26_or41_or73_fail_closed_firewall_hardening() {
+        let mut backend = MockBackend::new();
+        backend
+            .add_firewall_rule(
+                "filter",
+                "input".into(),
+                "drop".into(),
+                BTreeMap::new(),
+                "v4-only".into(),
+            )
+            .unwrap();
+        let mut state = backend.snapshot();
+
+        // OR-25: Empty bridge filter still emits delete table bridge openros_bridge
+        // OR-73: IPv4 /ip firewall rule carries `meta nfproto ipv4`
+        let base_nft = render_nftables(&state).unwrap();
+        assert!(base_nft.contains("delete table bridge openros_bridge"));
+        assert!(base_nft.contains("meta nfproto ipv4 counter drop"));
+
+        // OR-19: Emergency fail-closed ruleset drops unsolicited input
+        assert!(emergency_fail_closed_ruleset().contains("policy drop;"));
+
+        // OR-24: Bridge filter honors src-mac-address & rejects unknown actions
+        let mut br_bad = BTreeMap::new();
+        br_bad.insert("chain".into(), "forward".into());
+        br_bad.insert("action".into(), "bogus-action".into());
+        state
+            .generic_tables
+            .insert("interface/bridge/filter".into(), vec![br_bad]);
+        assert!(render_nftables(&state).is_err());
+
+        let mut br_ok = BTreeMap::new();
+        br_ok.insert("chain".into(), "forward".into());
+        br_ok.insert("src-mac-address".into(), "aa:bb:cc:dd:ee:ff".into());
+        br_ok.insert("action".into(), "drop".into());
+        state
+            .generic_tables
+            .insert("interface/bridge/filter".into(), vec![br_ok]);
+        let br_nft = render_nftables(&state).unwrap();
+        assert!(br_nft.contains("ether saddr aa:bb:cc:dd:ee:ff counter drop"));
+
+        // OR-26 & OR-41: Hotspot walled-garden `dst-host` must NOT become wildcard accept,
+        // and unauthenticated IPv6 guests must be dropped.
+        let mut hs = BTreeMap::new();
+        hs.insert("interface".into(), "ether2".into());
+        hs.insert("disabled".into(), "no".into());
+        state.generic_tables.insert("ip/hotspot".into(), vec![hs]);
+        let mut wg_host_only = BTreeMap::new();
+        wg_host_only.insert("dst-host".into(), "example.com".into());
+        wg_host_only.insert("action".into(), "accept".into());
+        state
+            .generic_tables
+            .insert("ip/hotspot/walled-garden/ip".into(), vec![wg_host_only]);
+        let hs_nft = render_nftables(&state).unwrap();
+        assert!(
+            !hs_nft.contains("iifname \"ether2\" meta nfproto ipv4 accept"),
+            "OR-26: dst-host-only walled-garden must not open full internet:\n{hs_nft}"
+        );
+        assert!(
+            hs_nft.contains("iifname \"ether2\" meta nfproto ipv6 counter drop"),
+            "OR-41: hotspot must block unauthenticated IPv6 guests"
         );
     }
 }

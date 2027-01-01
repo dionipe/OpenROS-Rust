@@ -980,6 +980,10 @@ pub fn map_cloud_iface(
 }
 
 fn find_cloud_init_devices() -> Vec<String> {
+    // OR-62: Allow explicit opt-out and only consider devices explicitly labeled `CIDATA` or `CONFIG-2`.
+    if Path::new("/rw/etc/openros/.no-cloud-init").exists() {
+        return Vec::new();
+    }
     let mut devs = Vec::new();
     if let Ok(out) = Command::new("blkid").output()
         && out.status.success()
@@ -995,19 +999,6 @@ fn find_cloud_init_devices() -> Vec<String> {
                     devs.push(d);
                 }
             }
-        }
-    }
-    for cand in [
-        "/dev/sr0",
-        "/dev/sr1",
-        "/dev/vdb",
-        "/dev/vdc",
-        "/dev/sdb",
-        "/dev/sdc",
-        "/dev/nvme1n1",
-    ] {
-        if Path::new(cand).exists() && !devs.iter().any(|d| d == cand) {
-            devs.push(cand.to_string());
         }
     }
     devs
@@ -1465,14 +1456,15 @@ pub fn apply_cloud_init_and_default_dhcp(
         .into_iter()
         .any(|a| a.interface != "lo" && !a.disabled);
     let has_dhcp_client = !engine.backend().list_dhcp_clients().is_empty();
-    if !has_non_lo_addr && !has_dhcp_client {
-        if let Some(iface) = wan_iface.as_ref() {
-            let cmd = format!(
-                "/ip dhcp-client add interface={iface} add-default-route=yes use-peer-dns=yes comment=default-dhcp"
-            );
-            if engine.execute(&cmd, "boot").is_ok() {
-                actions.push(format!("boot-init: default DHCP client enabled on {iface}"));
-            }
+    if !has_non_lo_addr
+        && !has_dhcp_client
+        && let Some(iface) = wan_iface.as_ref()
+    {
+        let cmd = format!(
+            "/ip dhcp-client add interface={iface} add-default-route=yes use-peer-dns=yes comment=default-dhcp"
+        );
+        if engine.execute(&cmd, "boot").is_ok() {
+            actions.push(format!("boot-init: default DHCP client enabled on {iface}"));
         }
     }
 
@@ -1680,8 +1672,14 @@ users:
             &engine.backend().list_generic("user/group"),
             &engine.backend().list_generic("user"),
         );
-        assert!(auth.authenticate("ops", "", openros_auth::Policy::RestApi).is_err());
-        assert!(auth.authenticate("ops", "", openros_auth::Policy::Local).is_err());
+        assert!(
+            auth.authenticate("ops", "", openros_auth::Policy::RestApi)
+                .is_err()
+        );
+        assert!(
+            auth.authenticate("ops", "", openros_auth::Policy::Local)
+                .is_err()
+        );
     }
 
     #[test]

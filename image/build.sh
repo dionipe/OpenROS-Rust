@@ -626,15 +626,8 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/scripts/cve_kev_audit.py" ]
     cp "$ROOTFS_DIR/etc/openros/sbom.json" "$OUT/sbom-${PKG_VERSION}.cdx.json" 2>/dev/null || true
 fi
 
-# Generate self-signed TLS certificate for WebFig HTTPS (port 443)
-if command -v openssl >/dev/null 2>&1; then
-    log "Generating self-signed TLS certificate for WebFig HTTPS (port 443)..."
-    openssl req -x509 -newkey rsa:2048 -nodes \
-        -keyout "$ROOTFS_DIR/etc/openros/webfig.key" \
-        -out "$ROOTFS_DIR/etc/openros/webfig.crt" \
-        -days 3650 -subj "/CN=OpenROS-Rust" 2>/dev/null
-    chmod 600 "$ROOTFS_DIR/etc/openros/webfig.key"
-fi
+# OR-74: Do NOT bake a shared WebFig TLS private key into the release image;
+# a unique per-device key/certificate is generated on first boot in /rw/etc/openros/.
 
 # Minimal /etc files for Dropbear SSH + BusyBox (root UID 0 locked; RouterOS users use UID 1000+)
 cat > "$ROOTFS_DIR/etc/passwd" <<'EOF'
@@ -970,7 +963,7 @@ if [ -x /sbin/dropbear ]; then
     (
         set_oom_adj -500
         while true; do
-            DB_FLAGS="-F -E -R -w -p 22"
+            DB_FLAGS="-F -E -R -w -j -k -p 22"
             /sbin/dropbear $DB_FLAGS >/run/openros-ssh.log 2>&1 || true
             sleep 2
         done
@@ -983,6 +976,16 @@ if [ -d /etc/openros/packages.d ]; then
         [ -x "$pkg_hook" ] || continue
         "$pkg_hook" >/run/openros-pkg-hooks.log 2>&1 &
     done
+fi
+
+# OR-74: Generate unique per-device WebFig HTTPS TLS key & cert on first boot
+if [ ! -f /rw/etc/openros/webfig.key ] && command -v openssl >/dev/null 2>&1; then
+    mkdir -p /rw/etc/openros
+    chmod 700 /rw/etc/openros
+    (umask 077 && openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout /rw/etc/openros/webfig.key \
+        -out /rw/etc/openros/webfig.crt \
+        -days 3650 -subj "/CN=OpenROS-Rust" >/dev/null 2>&1) || true
 fi
 
 # Start unified OpenROS runtime daemon:
