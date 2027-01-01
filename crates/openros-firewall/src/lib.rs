@@ -1340,10 +1340,39 @@ fn render_nftables_inner(
                 "filter",
                 -300,
             ),
+            ("ipv6/firewall/raw", "output", "raw_output", "filter", -300),
             (
                 "ipv6/firewall/mangle",
                 "prerouting",
                 "mangle_prerouting",
+                "filter",
+                -150,
+            ),
+            (
+                "ipv6/firewall/mangle",
+                "input",
+                "mangle_input",
+                "filter",
+                -150,
+            ),
+            (
+                "ipv6/firewall/mangle",
+                "forward",
+                "mangle_forward",
+                "filter",
+                -150,
+            ),
+            (
+                "ipv6/firewall/mangle",
+                "output",
+                "mangle_output",
+                "filter",
+                -150,
+            ),
+            (
+                "ipv6/firewall/mangle",
+                "postrouting",
+                "mangle_postrouting",
                 "filter",
                 -150,
             ),
@@ -1525,6 +1554,37 @@ fn render_nftables_inner(
             }
             out.push_str("  }\n");
         }
+        // Rules in chains we do not render (custom chains) must fail loudly
+        // instead of silently disappearing from the ruleset.
+        for tbl_key in [
+            "ipv6/firewall/raw",
+            "ipv6/firewall/mangle",
+            "ipv6/firewall/filter",
+            "ipv6/firewall/nat",
+        ] {
+            if let Some(rows) = state.generic_tables.get(tbl_key) {
+                for r in rows {
+                    if matches!(r.get("disabled").map(String::as_str), Some("yes" | "true")) {
+                        continue;
+                    }
+                    let chain = r.get("chain").map(String::as_str).unwrap_or("");
+                    if !v6_chains
+                        .iter()
+                        .any(|&(t, ros_ch, ..)| t == tbl_key && ros_ch == chain)
+                    {
+                        let id = r.get(".id").map(String::as_str).unwrap_or("?");
+                        let e = format!(
+                            "unsupported IPv6 firewall chain '{chain}' in {tbl_key} rule '{id}'"
+                        );
+                        if skip_invalid {
+                            warnings.push(format!("skipped {e}"));
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
         out.push_str("}\n");
     }
 
@@ -1624,6 +1684,23 @@ fn render_nftables_inner(
                 }
             }
             out.push_str("  }\n");
+        }
+        // Bridge NAT is not rendered yet; its rules must fail loudly
+        // instead of silently disappearing from the ruleset.
+        if let Some(rows) = state.generic_tables.get("interface/bridge/nat") {
+            for r in rows {
+                if matches!(r.get("disabled").map(String::as_str), Some("yes" | "true")) {
+                    continue;
+                }
+                let id = r.get(".id").map(String::as_str).unwrap_or("?");
+                let chain = r.get("chain").map(String::as_str).unwrap_or("");
+                let e = format!("unsupported bridge nat chain '{chain}' rule '{id}'");
+                if skip_invalid {
+                    warnings.push(format!("skipped {e}"));
+                } else {
+                    return Err(e);
+                }
+            }
         }
         out.push_str("}\n");
     }
@@ -2732,5 +2809,70 @@ mod tests {
             hs_nft.contains("iifname \"ether2\" meta nfproto ipv6 counter drop"),
             "OR-41: hotspot must block unauthenticated IPv6 guests"
         );
+    }
+
+    #[test]
+    fn ipv6_mangle_and_raw_chains_are_rendered_not_dropped() {
+        let backend = MockBackend::new();
+        let mut state = backend.snapshot();
+        let rule = |id: &str, chain: &str| {
+            let mut r = BTreeMap::new();
+            r.insert(".id".into(), id.into());
+            r.insert("chain".into(), chain.into());
+            r.insert("action".into(), "drop".into());
+            let iface_key = if matches!(chain, "output" | "postrouting") {
+                "out-interface"
+            } else {
+                "in-interface"
+            };
+            r.insert(iface_key.into(), "ether1".into());
+            r
+        };
+        state.generic_tables.insert(
+            "ipv6/firewall/mangle".into(),
+            vec![
+                rule("*1", "forward"),
+                rule("*2", "input"),
+                rule("*3", "output"),
+                rule("*4", "postrouting"),
+            ],
+        );
+        state
+            .generic_tables
+            .insert("ipv6/firewall/raw".into(), vec![rule("*5", "output")]);
+        let nft = render_nftables(&state).unwrap();
+        for chain in [
+            "chain mangle_forward {",
+            "chain mangle_input {",
+            "chain mangle_output {",
+            "chain mangle_postrouting {",
+            "chain raw_output {",
+        ] {
+            assert!(nft.contains(chain), "missing {chain}:\n{nft}");
+        }
+        assert_eq!(nft.matches("iifname \"ether1\" counter drop").count(), 2);
+        assert_eq!(
+            nft.matches("oifname \"ether1\" counter drop").count(),
+            3,
+            "every mangle/raw rule must render:\n{nft}"
+        );
+
+        // A rule in a chain we cannot render must fail loudly, not vanish.
+        state
+            .generic_tables
+            .insert("ipv6/firewall/filter".into(), vec![rule("*6", "custom")]);
+        assert!(render_nftables(&state).is_err());
+        let (_, warnings) = render_nftables_resilient(&state).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("custom")),
+            "{warnings:?}"
+        );
+
+        // Bridge NAT rules are not rendered yet; they must not vanish either.
+        let mut state2 = backend.snapshot();
+        state2
+            .generic_tables
+            .insert("interface/bridge/nat".into(), vec![rule("*7", "srcnat")]);
+        assert!(render_nftables(&state2).is_err());
     }
 }
