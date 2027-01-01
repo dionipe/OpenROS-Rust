@@ -10071,14 +10071,24 @@ impl<B: SystemBackend> Engine<B> {
                 | "interface/sstp-server/server"),
                 "print",
             ) => {
-                let row = self
+                let mut row = self
                     .backend
                     .list_generic(path)
                     .into_iter()
                     .next()
                     .unwrap_or_default();
+                // The text is built here, so masking the returned rows later would not
+                // cover it (the L2TP server keeps its IPsec secret in this table).
+                let hide = !self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                if hide {
+                    row.retain(|k, _| !is_secret_param_key(k));
+                }
                 let mut text = String::new();
-                for col in menu.columns {
+                for col in menu
+                    .columns
+                    .iter()
+                    .filter(|c| !hide || !is_secret_param_key(c))
+                {
                     let v = row.get(*col).map(String::as_str).unwrap_or("");
                     text.push_str(&format!("  {col}: {v}\n"));
                 }
@@ -16953,6 +16963,53 @@ mod tests {
         assert!(!engine.safe_mode_active());
         assert_eq!(engine.identity(), "lab-rust");
         assert_eq!(engine.backend().list_addresses().len(), 0);
+    }
+
+    #[test]
+    fn l2tp_server_print_hides_ipsec_secret_without_sensitive() {
+        let mut engine = Engine::new(MockBackend::new());
+        for line in [
+            "/user add name=writer group=write password=WriterPass!1",
+            "/interface l2tp-server server set enabled=yes use-ipsec=yes ipsec-secret=L2tpPskSecret99",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+        for verb in [
+            "print",
+            "print detail",
+            "print where ipsec-secret=L2tpPskSecret99",
+        ] {
+            let line = format!("/interface l2tp-server server {verb}");
+            let full = engine.execute(&line, "admin").unwrap();
+            assert!(
+                full.text.contains("L2tpPskSecret99"),
+                "{line}: {}",
+                full.text
+            );
+            // A refused filter on the secret column is just as good.
+            let out = match engine.execute(&line, "writer") {
+                Ok(out) => out,
+                Err(e) => {
+                    assert!(e.contains("not enough permissions"), "{line}: {e}");
+                    continue;
+                }
+            };
+            assert!(
+                !out.text.contains("L2tpPskSecret99"),
+                "{line}: {}",
+                out.text
+            );
+            assert!(
+                out.rows
+                    .iter()
+                    .all(|r| r.values().all(|v| v != "L2tpPskSecret99")),
+                "{line}: secret in rows"
+            );
+        }
+        let out = engine
+            .execute("/interface l2tp-server server print", "writer")
+            .unwrap();
+        assert!(out.text.contains("use-ipsec: yes"), "{}", out.text);
     }
 
     #[test]
