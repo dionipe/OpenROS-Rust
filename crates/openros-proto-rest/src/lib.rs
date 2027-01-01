@@ -1064,6 +1064,21 @@ fn validate_host_and_origin<B: SystemBackend>(
     Ok(())
 }
 
+/// First words of anything shown with parts left out.
+const HIDDEN_MARKER: &str = "# Hidden by OpenROS-Rust";
+
+/// Blank the credentials that reach the generated routing configuration. In routing tables
+/// `community` is a BGP community, not an SNMP one, so it stays.
+fn hide_routing_secrets(tables: &mut BTreeMap<String, Vec<BTreeMap<String, String>>>) {
+    for row in tables.values_mut().flatten() {
+        for (key, value) in row.iter_mut() {
+            if key != "community" && !value.is_empty() && openros_engine::is_secret_param_key(key) {
+                *value = "***".into();
+            }
+        }
+    }
+}
+
 /// Handle a single REST / WebFig HTTP request against `engine` and `auth`.
 pub fn handle_http_request<B: SystemBackend + 'static>(
     req: &HttpRequest,
@@ -1520,26 +1535,52 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
         };
     }
 
+    // Saving a view that had parts hidden would overwrite the real file with it.
+    if req.method == "POST"
+        && matches!(
+            menu_path,
+            "routing/bird/custom-config" | "tool/proxy-lb/raw-config"
+        )
+        && serde_json::from_slice::<JsonValue>(&req.body).is_ok_and(|v| {
+            v["content"]
+                .as_str()
+                .is_some_and(|c| c.contains(HIDDEN_MARKER))
+        })
+    {
+        return HttpResponse::json(
+            400,
+            "Bad Request",
+            &json!({"error": 400, "message": "content is a view with parts hidden; saving it needs the sensitive policy"}),
+        );
+    }
+
     // Hybrid Routing (BIRD 3 BGP + FRR MPLS/OSPF) live telemetry & control endpoints for WebFig
     if menu_path == "routing/bird/status" && req.method == "GET" {
-        let (live, tables, tz_offset) = {
+        let (live, mut tables, tz_offset, sensitive) = {
             let guard = engine.lock().expect("engine mutex poisoned");
             (
                 guard.files_dir() == std::path::Path::new("/rw/files"),
                 guard.backend().snapshot().generic_tables,
                 guard.system_tz_offset_secs(),
+                guard.actor_has_policy(&actor, Policy::Sensitive),
             )
         };
+        if !sensitive {
+            hide_routing_secrets(&mut tables);
+        }
         let cfg = openros_routing::routing_config_from_tables(&tables);
         let rendered =
             openros_routing::render_bird_config(&cfg, Some(openros_routing::BIRD_CUSTOM_CONF_PATH))
                 .unwrap_or_else(|e| format!("# render error: {e}\n"));
-        let active_conf = if live {
+        // The files on disk carry the TCP MD5 passwords and whatever was typed by hand.
+        let active_conf = if live && sensitive {
             std::fs::read_to_string(openros_routing::BIRD_CONF_PATH).unwrap_or(rendered)
         } else {
             rendered
         };
-        let custom_conf = if live {
+        let custom_conf = if !sensitive {
+            format!("{HIDDEN_MARKER}: the custom configuration needs the sensitive policy\n")
+        } else if live {
             std::fs::read_to_string(openros_routing::BIRD_CUSTOM_CONF_PATH).unwrap_or_else(|_| {
                 "# OpenROS-Rust custom BIRD 3 configuration (preserved across reloads)\n".into()
             })
@@ -1666,17 +1707,19 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
     }
 
     if menu_path == "routing/frr/status" && req.method == "GET" {
-        let (live, tables) = {
+        let (live, tables, sensitive) = {
             let guard = engine.lock().expect("engine mutex poisoned");
             (
                 guard.files_dir() == std::path::Path::new("/rw/files"),
                 guard.backend().snapshot().generic_tables,
+                guard.actor_has_policy(&actor, Policy::Sensitive),
             )
         };
         let cfg = openros_routing::routing_config_from_tables(&tables);
         let rendered = openros_routing::render_frr_config(&cfg)
             .unwrap_or_else(|e| format!("! render error: {e}\n"));
-        let active_conf = if live {
+        // Lines added to the file by hand are kept on reload and may hold passwords.
+        let active_conf = if live && sensitive {
             std::fs::read_to_string("/etc/frr/frr.conf").unwrap_or(rendered)
         } else {
             rendered
@@ -2491,7 +2534,7 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
     // Proxy-LB raw haproxy.cfg GET/POST endpoint for WebFig editor
     if menu_path == "tool/proxy-lb/raw-config" {
         if req.method == "GET" {
-            let (cfg_path, rendered) = {
+            let (cfg_path, rendered, sensitive) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let path = openros_engine::proxy_lb::config_path_for(guard.files_dir());
                 let s = guard
@@ -2505,9 +2548,15 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
                 (
                     path,
                     openros_engine::proxy_lb::render_haproxy_cfg(&s, &fe, &be),
+                    guard.actor_has_policy(&actor, Policy::Sensitive),
                 )
             };
-            let content = std::fs::read_to_string(&cfg_path).unwrap_or(rendered);
+            // A hand-edited file may hold passwords; the generated one does not.
+            let content = if sensitive {
+                std::fs::read_to_string(&cfg_path).unwrap_or(rendered)
+            } else {
+                format!("{HIDDEN_MARKER}: manual edits need the sensitive policy\n{rendered}")
+            };
             return HttpResponse::json(
                 200,
                 "OK",
@@ -5310,5 +5359,81 @@ mod tests {
         // A query on a secret must not confirm a guessed value.
         let body = get("/rest/ip/ipsec/identity?secret=rahasia-uji-123");
         assert!(!body.contains("cabang"), "{body}");
+    }
+
+    #[test]
+    fn routing_and_proxy_views_hide_credentials_without_sensitive_policy() {
+        let mut eng = Engine::new(MockBackend::new());
+        for command in [
+            "/user group add name=viewer policy=read,web,api,rest-api,write,policy",
+            "/user add name=looker group=viewer password=lookpw",
+            "/user add name=boss group=full password=bosspw",
+            "/routing bgp connection add name=p1 remote.address=192.0.2.2 remote.as=65002 as=65001 tcp-md5-key=Md5Secret1",
+            "/routing filter rule add chain=out rule=\"set bgp-communities 65001:100; accept\" community=65001:100",
+        ] {
+            eng.execute(command, "admin").unwrap();
+        }
+        let mut auth_store = AuthStore::with_admin_password("adminpw");
+        auth_store.sync_from_tables(
+            &eng.backend().list_generic("user/group"),
+            &eng.backend().list_generic("user"),
+        );
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(auth_store));
+
+        let call = |user: &str, password: &str, method: &str, path: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".into(), basic_hdr(user, password));
+            headers.insert("x-openros-request".into(), "1".into());
+            let req = HttpRequest {
+                method: method.into(),
+                path: path.into(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            };
+            let resp = handle_http_request(&req, &engine, &auth);
+            (
+                resp.status,
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            )
+        };
+        for path in [
+            "/rest/routing/bird/status",
+            "/rest/generic/routing/bgp/connection",
+        ] {
+            let (status, hidden) = call("looker", "lookpw", "GET", path, "");
+            assert_eq!(status, 200, "{path}");
+            assert!(!hidden.contains("Md5Secret1"), "{path}: {hidden}");
+        }
+        let (_, full) = call("boss", "bosspw", "GET", "/rest/routing/bird/status", "");
+        assert!(full.contains("Md5Secret1"), "{full}");
+        let (_, hidden) = call("looker", "lookpw", "GET", "/rest/routing/bird/status", "");
+        assert!(hidden.contains("password \\\"***\\\""), "{hidden}");
+        let view: JsonValue = serde_json::from_str(&hidden).unwrap();
+        let conf = view["rendered_config"].as_str().unwrap();
+        assert!(conf.contains("bgp_community.add((65001, 100));"), "{conf}");
+        let custom = view["custom_config"].as_str().unwrap();
+        assert!(custom.contains(HIDDEN_MARKER), "{custom}");
+
+        // What was shown with parts hidden cannot be saved back over the real file.
+        for path in [
+            "/rest/routing/bird/custom-config",
+            "/rest/tool/proxy-lb/raw-config",
+        ] {
+            let body = format!("{{\"content\": \"{HIDDEN_MARKER}\"}}");
+            assert_eq!(
+                call("looker", "lookpw", "POST", path, &body).0,
+                400,
+                "{path}"
+            );
+        }
+        let (_, proxy) = call(
+            "looker",
+            "lookpw",
+            "GET",
+            "/rest/tool/proxy-lb/raw-config",
+            "",
+        );
+        assert!(proxy.contains(HIDDEN_MARKER), "{proxy}");
     }
 }
