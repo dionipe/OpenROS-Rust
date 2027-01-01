@@ -631,11 +631,19 @@ fn compile_rule_expr(
         (_, "accept") => "accept".to_string(),
         ("filter" | "mangle" | "raw", "drop") => "drop".to_string(),
         ("filter", "reject") => match rule.params.get("reject-with").map(String::as_str) {
+            None | Some("icmp-port-unreachable") => {
+                "reject with icmp type port-unreachable".to_string()
+            }
             Some("tcp-reset") => "reject with tcp reset".to_string(),
             Some("icmp-admin-prohibited") => "reject with icmp type admin-prohibited".to_string(),
             Some("icmp-host-unreachable") => "reject with icmp type host-unreachable".to_string(),
             Some("icmp-network-unreachable") => "reject with icmp type net-unreachable".to_string(),
-            _ => "reject with icmp type port-unreachable".to_string(),
+            Some("icmp-protocol-unreachable") => {
+                "reject with icmp type prot-unreachable".to_string()
+            }
+            Some("icmp-net-prohibited") => "reject with icmp type net-prohibited".to_string(),
+            Some("icmp-host-prohibited") => "reject with icmp type host-prohibited".to_string(),
+            Some(other) => return Err(format!("invalid reject-with '{other}'")),
         },
         ("filter", "fasttrack-connection") => {
             if has_flowtable {
@@ -2938,5 +2946,69 @@ mod tests {
             .generic_tables
             .insert("interface/bridge/nat".into(), vec![rule("*7", "srcnat")]);
         assert!(render_nftables(&state2).is_err());
+    }
+
+    #[test]
+    fn reject_with_renders_every_routeros_value_and_rejects_unknown() {
+        let backend = MockBackend::new();
+        let render = |value: Option<&str>| {
+            let mut rule = FirewallRuleRecord {
+                id: "*1".into(),
+                table: "filter".into(),
+                chain: "forward".into(),
+                action: "reject".into(),
+                params: BTreeMap::new(),
+                disabled: false,
+                comment: String::new(),
+            };
+            if let Some(v) = value {
+                rule.params.insert("reject-with".into(), v.into());
+            }
+            let mut state = backend.snapshot();
+            state.firewall_rules.push(rule);
+            render_nftables(&state)
+        };
+        for (value, expected) in [
+            ("tcp-reset", "reject with tcp reset"),
+            (
+                "icmp-network-unreachable",
+                "reject with icmp type net-unreachable",
+            ),
+            (
+                "icmp-host-unreachable",
+                "reject with icmp type host-unreachable",
+            ),
+            (
+                "icmp-protocol-unreachable",
+                "reject with icmp type prot-unreachable",
+            ),
+            (
+                "icmp-port-unreachable",
+                "reject with icmp type port-unreachable",
+            ),
+            (
+                "icmp-net-prohibited",
+                "reject with icmp type net-prohibited",
+            ),
+            (
+                "icmp-host-prohibited",
+                "reject with icmp type host-prohibited",
+            ),
+            (
+                "icmp-admin-prohibited",
+                "reject with icmp type admin-prohibited",
+            ),
+        ] {
+            let nft = render(Some(value)).unwrap();
+            assert!(nft.contains(expected), "{value}:\n{nft}");
+        }
+        // No reject-with keeps the RouterOS default.
+        let nft = render(None).unwrap();
+        assert!(
+            nft.contains("reject with icmp type port-unreachable"),
+            "{nft}"
+        );
+        // An unknown value must fail loudly, not silently become port-unreachable.
+        assert!(render(Some("banana")).is_err());
     }
 }
