@@ -3002,7 +3002,7 @@ fn handle_generic_rest<B: SystemBackend>(
             }
             if matches!(
                 rest_table,
-                "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
             ) {
                 fields.insert("owner".into(), actor.to_string());
             }
@@ -3035,7 +3035,7 @@ fn handle_generic_rest<B: SystemBackend>(
             }
             if matches!(
                 rest_table,
-                "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
             ) {
                 fields.insert("owner".into(), actor.to_string());
             }
@@ -3084,7 +3084,7 @@ fn handle_generic_rest<B: SystemBackend>(
             }
             if matches!(
                 table,
-                "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
             ) {
                 fields.insert("owner".into(), actor.to_string());
             }
@@ -4975,6 +4975,57 @@ mod tests {
             .find(|r| r.get(".id").map(String::as_str) == Some(id.as_str()))
             .and_then(|r| r.get("owner").cloned());
         assert_eq!(owner_after_patch.as_deref(), Some("noc"));
+    }
+
+    #[test]
+    fn generic_rest_writes_record_who_changed_a_script() {
+        let mut eng = Engine::new(MockBackend::new());
+        eng.execute(
+            "/user add name=noc group=write password=Noc-pass-1",
+            "admin",
+        )
+        .unwrap();
+        eng.execute(
+            "/system script add name=daily source=\"/system identity print\"",
+            "admin",
+        )
+        .unwrap();
+        let id = eng.backend().list_generic("system/script")[0][".id"].clone();
+        let mut auth_store = AuthStore::default();
+        auth_store.sync_from_tables(
+            &eng.backend().list_generic("user/group"),
+            &eng.backend().list_generic("user"),
+        );
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(auth_store));
+        let mut headers = BTreeMap::new();
+        headers.insert("authorization".into(), basic_hdr("noc", "Noc-pass-1"));
+        headers.insert("x-openros-request".into(), "1".into());
+        let owner = || {
+            engine
+                .lock()
+                .unwrap()
+                .backend()
+                .list_generic("system/script")[0]
+                .get("owner")
+                .cloned()
+        };
+
+        for selector in ["0", id.as_str(), "daily"] {
+            engine
+                .lock()
+                .unwrap()
+                .execute("/system script set daily comment=mine", "admin")
+                .unwrap();
+            let patch = HttpRequest {
+                method: "PATCH".into(),
+                path: format!("/rest/generic/system/script/{selector}"),
+                headers: headers.clone(),
+                body: br#"{"source":":log info changed","owner":"admin"}"#.to_vec(),
+            };
+            assert_eq!(handle_http_request(&patch, &engine, &auth).status, 200);
+            assert_eq!(owner().as_deref(), Some("noc"), "{selector}");
+        }
     }
 
     #[test]

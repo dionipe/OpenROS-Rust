@@ -786,6 +786,24 @@ impl<B: SystemBackend> Engine<B> {
         Ok(())
     }
 
+    /// Who a stored script runs as: the lesser of the caller and whoever last
+    /// changed the script, the same rule the scheduler applies.
+    pub fn script_run_actor(&self, actor: &str, editor: Option<&str>) -> String {
+        use openros_auth::Policy;
+        match editor.map(str::trim) {
+            Some(editor)
+                if !editor.is_empty()
+                    && editor != actor
+                    && (!self.actor_has_policy(editor, Policy::Write)
+                        || (self.actor_has_policy(actor, Policy::Policy)
+                            && !self.actor_has_policy(editor, Policy::Policy))) =>
+            {
+                editor.to_string()
+            }
+            _ => actor.to_string(),
+        }
+    }
+
     /// Check whether `actor` holds `policy` according to `/user` and `/user/group`.
     pub fn actor_has_policy(&self, actor: &str, policy: openros_auth::Policy) -> bool {
         // [security] `"scheduler"` used to be in this unconditional-bypass list: the daemon's
