@@ -512,39 +512,51 @@ async fn handle_client<B: SystemBackend + 'static>(
         .unwrap_or_else(|_| "unknown".into());
     let _ = stream.set_nodelay(true);
 
-    // Stage 0: EC-SRP5 username + client public key
-    let s0_body = match read_handshake_packet(&mut stream).await {
-        Ok(b) => b,
-        Err(e) => {
-            let note = format!("WinBox [{peer}] stage0 read failed: {e}");
-            eprintln!("openros-winbox: {note}");
-            if let Ok(mut g) = engine.lock() {
-                g.record_log("winbox,warning", note);
-            }
-            return Ok(());
-        }
-    };
-    let (srp, s0_reply) = {
-        let guard = creds.lock().expect("creds mutex poisoned");
-        match SrpServer::stage0(&s0_body, |u| guard.lookup(u)) {
-            Ok(v) => v,
-            Err(e) => {
-                let preview: String = s0_body
-                    .iter()
-                    .take(8)
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let note = format!(
-                    "WinBox [{peer}] stage0 rejected ({e}; len={}, head=[{preview}])",
-                    s0_body.len()
-                );
+    // Stage 0: EC-SRP5 username + client public key (with 15s handshake timeout)
+    let s0_body =
+        match tokio::time::timeout(Duration::from_secs(15), read_handshake_packet(&mut stream))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                let note = format!("WinBox [{peer}] stage0 read failed: {e}");
                 eprintln!("openros-winbox: {note}");
                 if let Ok(mut g) = engine.lock() {
                     g.record_log("winbox,warning", note);
                 }
                 return Ok(());
             }
+            Err(_) => return Ok(()),
+        };
+    // OR-36: Copy only the target account's `(salt, xg)` under a brief `creds` lock, then
+    // release the lock BEFORE running EC-SRP5 curve math so concurrent handshakes never serialize.
+    let s0_user = s0_body
+        .iter()
+        .position(|&b| b == 0)
+        .and_then(|nul| std::str::from_utf8(&s0_body[..nul]).ok())
+        .map(ToString::to_string);
+    let looked_up = s0_user.as_deref().and_then(|u| {
+        let guard = creds.lock().expect("creds mutex poisoned");
+        guard.lookup(u)
+    });
+    let (srp, s0_reply) = match SrpServer::stage0(&s0_body, |_| looked_up) {
+        Ok(v) => v,
+        Err(e) => {
+            let preview: String = s0_body
+                .iter()
+                .take(8)
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let note = format!(
+                "WinBox [{peer}] stage0 rejected ({e}; len={}, head=[{preview}])",
+                s0_body.len()
+            );
+            eprintln!("openros-winbox: {note}");
+            if let Ok(mut g) = engine.lock() {
+                g.record_log("winbox,warning", note);
+            }
+            return Ok(());
         }
     };
     send_handshake_packet(&mut stream, &s0_reply).await?;

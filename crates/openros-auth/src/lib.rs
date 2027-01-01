@@ -888,6 +888,37 @@ impl AuthStore {
         self.users = fresh.users;
     }
 
+    /// OR-36: Look up `(canonical_username, stored_password_hash)` quickly under lock so
+    /// callers can run expensive PBKDF2 / SHA-crypt verification OUTSIDE the `AuthStore` mutex.
+    pub fn lookup_credentials(
+        &self,
+        username: &str,
+        password: &str,
+        required_policy: Policy,
+    ) -> Result<(String, String), String> {
+        let canonical = if username == "root" {
+            "admin"
+        } else {
+            username
+        };
+        let user = self
+            .users
+            .get(canonical)
+            .ok_or_else(|| "invalid user name or password".to_string())?;
+        if user.disabled || is_locked_password(&user.password_hash) {
+            return Err("invalid user name or password".into());
+        }
+        if password.is_empty() && required_policy != Policy::Local {
+            return Err("blank password login is not allowed over the network".into());
+        }
+        if !self.has_policy(canonical, required_policy) {
+            return Err(format!(
+                "user '{canonical}' lacks required policy '{required_policy:?}'"
+            ));
+        }
+        Ok((canonical.to_string(), user.password_hash.clone()))
+    }
+
     /// Authenticate `username` + `password` and enforce `required_policy`.
     /// Note: `root` is accepted as an alias for `admin` (matching OpenROS).
     pub fn authenticate(

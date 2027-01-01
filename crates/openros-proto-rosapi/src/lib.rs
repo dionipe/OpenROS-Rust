@@ -340,22 +340,40 @@ fn process_sentence<B: SystemBackend>(
             .iter()
             .find_map(|w| w.strip_prefix("=password="))
             .unwrap_or("");
-        // OR-30: Enforce unified per-IP brute-force lockout on ROSAPI `/login`.
-        let auth_res = {
-            let mut guard = auth.lock().expect("auth mutex poisoned");
+        // OR-30 & OR-36: Enforce unified per-IP brute-force lockout and verify password
+        // outside the global `AuthStore` mutex.
+        let precheck = {
+            let guard = auth.lock().expect("auth mutex poisoned");
             if let Some(rem) = guard.is_ip_locked(&state.peer_ip) {
-                Err(format!("too many failed logins; try again in {rem}s"))
+                Err((
+                    false,
+                    format!("too many failed logins; try again in {rem}s"),
+                ))
             } else {
-                match guard.authenticate(name, pass, Policy::Api) {
-                    Ok(canonical) => {
-                        guard.record_login_success(&state.peer_ip);
-                        Ok(canonical)
-                    }
-                    Err(e) => {
-                        guard.record_login_failure(&state.peer_ip);
-                        Err(e)
-                    }
+                guard
+                    .lookup_credentials(name, pass, Policy::Api)
+                    .map_err(|e| (true, e))
+            }
+        };
+        let auth_res = match precheck {
+            Ok((canonical, stored_hash)) => {
+                let verified = openros_auth::verify_password(pass, &stored_hash);
+                let mut guard = auth.lock().expect("auth mutex poisoned");
+                if verified {
+                    guard.record_login_success(&state.peer_ip);
+                    Ok(canonical)
+                } else {
+                    guard.record_login_failure(&state.peer_ip);
+                    Err("invalid user name or password".to_string())
                 }
+            }
+            Err((record_fail, msg)) => {
+                if record_fail {
+                    auth.lock()
+                        .expect("auth mutex poisoned")
+                        .record_login_failure(&state.peer_ip);
+                }
+                Err(msg)
             }
         };
         match auth_res {

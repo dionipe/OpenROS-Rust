@@ -446,8 +446,9 @@ fn handle_captive_portal_http<B: SystemBackend>(
                     openros_engine::hotspot::now_epoch().to_string(),
                 );
                 let _ = g.add_generic_entry(openros_engine::hotspot::HS_ACTIVE, rec);
-                if live {
-                    let new_snap = g.backend().snapshot();
+                let new_snap = live.then(|| g.backend().snapshot());
+                drop(g);
+                if let Some(new_snap) = new_snap {
                     let _ = openros_firewall::apply_nftables(&new_snap);
                     let _ = openros_engine::apply_qos_from_snapshot(&new_snap);
                 }
@@ -621,8 +622,9 @@ fn handle_captive_portal_http<B: SystemBackend>(
                             "hotspot user '{shown_user}' logged in from {client_ip} on {server_name}"
                         ),
                     );
-                    if live {
-                        let new_snap = g.backend().snapshot();
+                    let new_snap = live.then(|| g.backend().snapshot());
+                    drop(g);
+                    if let Some(new_snap) = new_snap {
                         let _ = openros_firewall::apply_nftables(&new_snap);
                         let _ = openros_engine::apply_qos_from_snapshot(&new_snap);
                     }
@@ -670,22 +672,26 @@ fn handle_captive_portal_http<B: SystemBackend>(
             }
         }
         ("GET" | "POST", "/hotspot/logout") => {
-            let mut g = engine.lock().expect("engine mutex poisoned");
-            let live = g.files_dir() == std::path::Path::new("/rw/files");
-            let rows = g.backend().list_generic(openros_engine::hotspot::HS_ACTIVE);
-            for r in rows {
-                if r.get("address").map(String::as_str) == Some(client_ip.as_str())
-                    && let Some(id) = r.get(".id")
-                {
-                    let _ = g.remove_generic_entry(openros_engine::hotspot::HS_ACTIVE, id);
+            let snap_to_apply = {
+                let mut g = engine.lock().expect("engine mutex poisoned");
+                let live = g.files_dir() == std::path::Path::new("/rw/files");
+                let rows = g.backend().list_generic(openros_engine::hotspot::HS_ACTIVE);
+                let mut removed_any = false;
+                for r in rows {
+                    if r.get("address").map(String::as_str) == Some(client_ip.as_str())
+                        && let Some(id) = r.get(".id")
+                    {
+                        let _ = g.remove_generic_entry(openros_engine::hotspot::HS_ACTIVE, id);
+                        removed_any = true;
+                    }
                 }
-            }
-            g.record_log(
-                "hotspot,info",
-                format!("hotspot client {client_ip} logged out"),
-            );
-            if live {
-                let snap = g.backend().snapshot();
+                g.record_log(
+                    "hotspot,info",
+                    format!("hotspot client {client_ip} logged out"),
+                );
+                (live && removed_any).then(|| g.backend().snapshot())
+            };
+            if let Some(snap) = snap_to_apply {
                 let _ = openros_firewall::apply_nftables(&snap);
             }
             Some(HttpResponse::redirect("/hotspot/login"))
@@ -823,9 +829,21 @@ fn authorize_rest_request<B: SystemBackend>(
             .record_login_failure(peer_ip);
         return Err(unauth());
     };
+    // OR-36: Release the global `AuthStore` lock before running CPU-intensive PBKDF2/SHA-512
+    // verification so concurrent REST/WebFig/WinBox/ROSAPI requests do not serialize behind one auth.
+    let cred_lookup = {
+        let guard = auth.lock().expect("auth mutex poisoned");
+        guard.lookup_credentials(&user, &pass, Policy::RestApi)
+    };
+    let verified_actor = match cred_lookup {
+        Ok((canonical, stored_hash)) if openros_auth::verify_password(&pass, &stored_hash) => {
+            Ok(canonical)
+        }
+        _ => Err(()),
+    };
     let actor = {
         let mut guard = auth.lock().expect("auth mutex poisoned");
-        match guard.authenticate(&user, &pass, Policy::RestApi) {
+        match verified_actor {
             Ok(canonical) => {
                 guard.record_login_success(peer_ip);
                 if is_write && !guard.has_policy(&canonical, Policy::Write) {
@@ -867,7 +885,7 @@ fn authorize_rest_request<B: SystemBackend>(
                 }
                 canonical
             }
-            Err(_) => {
+            Err(()) => {
                 guard.record_login_failure(peer_ip);
                 return Err(unauth());
             }
@@ -2374,15 +2392,16 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
         let _ = g.add_generic_entry(openros_engine::hotspot::HS_USERS, u);
 
         let files_dir = g.files_dir().to_path_buf();
-        let _ = openros_engine::hotspot::reset_hotspot_html(&files_dir);
-        if files_dir == std::path::Path::new("/rw/files") {
-            let snap = g.backend().snapshot();
-            let _ = openros_firewall::apply_nftables(&snap);
-        }
         g.record_log(
             "hotspot,info",
             format!("Hotspot '{srv_name}' configured on {iface} ({local_cidr})"),
         );
+        let snap = (files_dir == std::path::Path::new("/rw/files")).then(|| g.backend().snapshot());
+        drop(g);
+        let _ = openros_engine::hotspot::reset_hotspot_html(&files_dir);
+        if let Some(snap) = snap {
+            let _ = openros_firewall::apply_nftables(&snap);
+        }
         return HttpResponse::json(
             200,
             "OK",
@@ -3348,15 +3367,20 @@ where
                         .eq_ignore_ascii_case("authorization")
                         .then(|| v.trim().to_string())
                 });
-                let preauth_ok =
-                    auth_hdr
-                        .as_deref()
-                        .and_then(decode_basic_auth)
-                        .is_some_and(|(u, p)| {
+                let preauth_ok = auth_hdr.as_deref().and_then(decode_basic_auth).is_some_and(
+                    |(u, p)| {
+                        // OR-36: Verify password outside `AuthStore` mutex.
+                        let lookup = {
                             let guard = auth.lock().expect("auth mutex poisoned");
-                            guard.is_ip_locked(&peer_addr).is_none()
-                                && guard.authenticate(&u, &p, Policy::RestApi).is_ok()
-                        });
+                            if guard.is_ip_locked(&peer_addr).is_some() {
+                                Err("locked".to_string())
+                            } else {
+                                guard.lookup_credentials(&u, &p, Policy::RestApi)
+                            }
+                        };
+                        matches!(lookup, Ok((_, hash)) if openros_auth::verify_password(&p, &hash))
+                    },
+                );
                 if !preauth_ok {
                     let resp = HttpResponse::unauthorized();
                     let _ = stream.write_all(&resp.to_wire_bytes()).await;

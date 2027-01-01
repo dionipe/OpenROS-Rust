@@ -9547,12 +9547,7 @@ impl<B: SystemBackend> Engine<B> {
                     return Err("secret name cannot be empty".into());
                 }
                 let service = kv.get("service").cloned().unwrap_or_else(|| "any".into());
-                if !matches!(
-                    service.as_str(),
-                    "any" | "async" | "l2tp" | "ovpn" | "pppoe" | "pptp" | "sstp"
-                ) {
-                    return Err(format!("invalid PPP service '{service}'"));
-                }
+                validate_ppp_service(&service)?;
                 let profile = kv
                     .get("profile")
                     .cloned()
@@ -9588,6 +9583,9 @@ impl<B: SystemBackend> Engine<B> {
                 let pools = self.backend.list_pools();
                 let mut updates = kv.clone();
                 updates.remove("numbers");
+                if let Some(service) = updates.get("service") {
+                    validate_ppp_service(service)?;
+                }
                 if let Some(profile) = updates.get("profile")
                     && !profile.is_empty()
                 {
@@ -13231,6 +13229,17 @@ pub struct PppActiveSession {
     pub radius: bool,
     #[serde(default)]
     pub comment: String,
+}
+
+fn validate_ppp_service(service: &str) -> Result<(), String> {
+    if matches!(
+        service,
+        "any" | "async" | "l2tp" | "ovpn" | "pppoe" | "pptp" | "sstp"
+    ) {
+        Ok(())
+    } else {
+        Err(format!("invalid PPP service '{service}'"))
+    }
 }
 
 fn validate_ip_or_pool(
@@ -17387,5 +17396,29 @@ mod tests {
         assert!(resolve_confined_file_path(dir, "../etc/shadow").is_err());
         assert!(resolve_confined_file_path(dir, "sub/file.rsc").is_err());
         assert!(resolve_confined_file_path(dir, "backup.rsc").is_ok());
+    }
+
+    #[test]
+    fn ppp_secret_set_rejects_invalid_service() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/ppp secret add name=alice password=testpass service=pppoe",
+                "admin",
+            )
+            .unwrap();
+
+        let err = engine
+            .execute("/ppp secret set 0 service=pppoee", "admin")
+            .unwrap_err();
+        assert!(err.contains("invalid PPP service 'pppoee'"), "{err}");
+        let rows = engine.backend().list_generic("ppp/secret");
+        assert_eq!(rows[0].get("service").map(String::as_str), Some("pppoe"));
+
+        engine
+            .execute("/ppp secret set 0 service=l2tp", "admin")
+            .unwrap();
+        let rows = engine.backend().list_generic("ppp/secret");
+        assert_eq!(rows[0].get("service").map(String::as_str), Some("l2tp"));
     }
 }

@@ -365,6 +365,9 @@ pub struct DnsResolver {
     pub adlist_paused_until: Option<Instant>,
     pub upstreams: Vec<SocketAddr>,
     cache: BTreeMap<(String, u16), CacheEntry>,
+    /// Debounce timestamps for periodic TSV persistence (`OR-72`).
+    last_cache_flush: Option<Instant>,
+    last_adlist_flush: Option<Instant>,
 }
 
 impl Default for DnsResolver {
@@ -380,6 +383,8 @@ impl Default for DnsResolver {
             adlist_paused_until: None,
             upstreams: Vec::new(),
             cache: BTreeMap::new(),
+            last_cache_flush: None,
+            last_adlist_flush: None,
         }
     }
 }
@@ -596,7 +601,17 @@ impl DnsResolver {
                     entry.match_count = entry.match_count.saturating_add(1);
                 }
             }
-            self.write_adlist_stats_tsv(std::path::Path::new("/run/openros-dns-adlist-stats.tsv"));
+            // OR-72: Debounce adlist stats TSV writes (at most once per 10 seconds) instead of
+            // rewriting the entire file on every blocked DNS query.
+            if self
+                .last_adlist_flush
+                .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+            {
+                self.last_adlist_flush = Some(now);
+                self.write_adlist_stats_tsv(std::path::Path::new(
+                    "/run/openros-dns-adlist-stats.tsv",
+                ));
+            }
             return match q.qtype {
                 QTYPE_A => Some(build_ip_response(
                     query_pkt,
@@ -636,8 +651,21 @@ impl DnsResolver {
         raw_response: Vec<u8>,
         ttl: Duration,
     ) {
+        let now = Instant::now();
+        // OR-72: Evict expired entries first, then oldest 10% — never wipe the entire cache.
         if self.cache.len() >= 8192 {
-            self.cache.clear();
+            self.cache.retain(|_, v| now < v.expires_at);
+            if self.cache.len() >= 8192 {
+                let mut by_exp: Vec<((String, u16), Instant)> = self
+                    .cache
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.expires_at))
+                    .collect();
+                by_exp.sort_by_key(|(_, exp)| *exp);
+                for (k, _) in by_exp.into_iter().take(820) {
+                    self.cache.remove(&k);
+                }
+            }
         }
         let (data_text, negative) = summarize_dns_response(&raw_response);
         self.cache.insert(
@@ -646,10 +674,17 @@ impl DnsResolver {
                 raw_response,
                 data_text,
                 negative,
-                expires_at: Instant::now() + ttl,
+                expires_at: now + ttl,
             },
         );
-        self.write_cache_tsv(std::path::Path::new("/run/openros-dns-cache.tsv"));
+        // OR-72: Debounce cache TSV flush (at most once per 10s) instead of rewriting on every insert.
+        if self
+            .last_cache_flush
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+        {
+            self.last_cache_flush = Some(now);
+            self.write_cache_tsv(std::path::Path::new("/run/openros-dns-cache.tsv"));
+        }
     }
 }
 

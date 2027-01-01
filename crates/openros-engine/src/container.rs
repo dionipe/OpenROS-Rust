@@ -667,18 +667,16 @@ fn extract_tar_into(tar_path: &Path, rootfs: &Path) -> Result<(), String> {
         if trimmed.starts_with('b') || trimmed.starts_with('c') {
             return Err(format!("tar contains forbidden device node: {trimmed}"));
         }
-        if trimmed.contains(" -> ") {
-            if let Some((_, target)) = trimmed.split_once(" -> ") {
-                let t = target.trim();
-                if t.starts_with('/') || t.split('/').any(|c| c == "..") {
-                    return Err(format!("tar contains unsafe symlink target: {t}"));
-                }
+        if let Some((_, target)) = trimmed.split_once(" -> ") {
+            let t = target.trim();
+            if t.starts_with('/') || t.split('/').any(|c| c == "..") {
+                return Err(format!("tar contains unsafe symlink target: {t}"));
             }
         }
-        if let Some(entry_path) = trimmed.split_whitespace().last() {
-            if entry_path.starts_with('/') || entry_path.split('/').any(|c| c == "..") {
-                return Err(format!("tar contains unsafe path: {entry_path}"));
-            }
+        if let Some(entry_path) = trimmed.split_whitespace().last()
+            && (entry_path.starts_with('/') || entry_path.split('/').any(|c| c == ".."))
+        {
+            return Err(format!("tar contains unsafe path: {entry_path}"));
         }
     }
     let out = Command::new("tar")

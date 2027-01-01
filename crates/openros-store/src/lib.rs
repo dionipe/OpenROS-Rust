@@ -19,6 +19,9 @@ pub const DEFAULT_CONFIG_PATH: &str = "/rw/etc/openros/config.json";
 /// Maximum number of undo/redo history entries retained in memory.
 pub const MAX_HISTORY: usize = 100;
 
+/// OR-48: Maximum estimated RAM budget (32 MiB) across all undo snapshots combined.
+pub const MAX_HISTORY_BYTES: usize = 32 * 1024 * 1024;
+
 const CURRENT_SCHEMA_VERSION: u32 = 1;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -183,10 +186,28 @@ pub struct HistoryEntry {
     pub snapshot: StateSnapshot,
 }
 
-/// Bounded undo/redo stack keeping up to [`MAX_HISTORY`] changes.
+fn approx_snapshot_bytes(snap: &StateSnapshot) -> usize {
+    let mut bytes = 1024usize;
+    bytes += snap.interfaces.len() * 128;
+    bytes += snap.addresses.len() * 96;
+    bytes += snap.routes.len() * 128;
+    bytes += snap.firewall_rules.len() * 256;
+    for rows in snap.generic_tables.values() {
+        for r in rows {
+            bytes += 64;
+            for (k, v) in r {
+                bytes += k.len() + v.len() + 32;
+            }
+        }
+    }
+    bytes
+}
+
+/// Bounded undo/redo stack keeping up to [`MAX_HISTORY`] changes within [`MAX_HISTORY_BYTES`].
 #[derive(Debug, Clone)]
 pub struct ChangeHistory {
     max_entries: usize,
+    max_bytes: usize,
     undo_stack: VecDeque<HistoryEntry>,
     redo_stack: VecDeque<HistoryEntry>,
 }
@@ -201,12 +222,14 @@ impl ChangeHistory {
     pub fn new(max_entries: usize) -> Self {
         Self {
             max_entries: max_entries.max(1),
+            max_bytes: MAX_HISTORY_BYTES,
             undo_stack: VecDeque::new(),
             redo_stack: VecDeque::new(),
         }
     }
 
-    /// Record the state *before* a mutating command executes.
+    /// Record the state *before* a mutating command executes, evicting oldest entries when
+    /// either `max_entries` or `max_bytes` (OR-48) would be exceeded.
     pub fn record_before(&mut self, description: impl Into<String>, before: StateSnapshot) {
         if self.undo_stack.len() >= self.max_entries {
             self.undo_stack.pop_front();
@@ -215,6 +238,17 @@ impl ChangeHistory {
             description: description.into(),
             snapshot: before,
         });
+        while self.undo_stack.len() > 1 {
+            let total: usize = self
+                .undo_stack
+                .iter()
+                .map(|e| approx_snapshot_bytes(&e.snapshot))
+                .sum();
+            if total <= self.max_bytes {
+                break;
+            }
+            self.undo_stack.pop_front();
+        }
         self.redo_stack.clear();
     }
 
@@ -406,5 +440,26 @@ mod tests {
         backend.restore(next).unwrap();
         assert_eq!(backend.identity(), "rtr-5");
         assert_eq!(history.redo_len(), 0);
+    }
+
+    #[test]
+    fn or48_change_history_evicts_oldest_when_memory_budget_exceeded() {
+        let backend = MockBackend::new();
+        let mut history = ChangeHistory::new(100);
+        let big_comment = "x".repeat(512 * 1024);
+        for i in 0..80 {
+            let mut snap = backend.snapshot();
+            let mut row = std::collections::BTreeMap::new();
+            row.insert("comment".into(), format!("{big_comment}-{i}"));
+            snap.generic_tables.insert("test/big".into(), vec![row; 2]);
+            history.record_before(format!("big-{i}"), snap);
+        }
+        // 80 * ~1 MiB = 80 MiB exceeds MAX_HISTORY_BYTES (32 MiB), so oldest entries must be evicted.
+        assert!(
+            history.undo_len() <= 35,
+            "expected memory-capped undo stack, got {} entries",
+            history.undo_len()
+        );
+        assert!(history.undo_len() >= 1);
     }
 }

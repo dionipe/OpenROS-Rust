@@ -119,7 +119,8 @@ pub fn default_queue_types() -> Vec<QueueType> {
         QueueType::builtin("pcq-download-default", QueueKind::Pcq, None),
         QueueType::builtin("only-hardware-queue", QueueKind::None, None),
         QueueType::builtin("multi-queue-ethernet-default", QueueKind::MqPfifo, Some(50)),
-        QueueType::builtin("default-small", QueueKind::Pfifo, Some(10)),
+        // OR-78: Use fq_codel for `default-small` instead of tiny `pfifo 10` which starves TCP throughput.
+        QueueType::builtin("default-small", QueueKind::FqCodel, None),
         QueueType::builtin("fq-codel-default", QueueKind::FqCodel, None),
         QueueType::builtin("cake-default", QueueKind::Cake, None),
     ]
@@ -1090,5 +1091,19 @@ table inet openros {
         apply_rate_samples(&mut third);
         assert_eq!(third[&cid].bytes, 3_100);
         assert_eq!(third[&cid].packets, 4);
+    }
+
+    #[test]
+    fn or78_default_small_uses_fq_codel_not_tiny_pfifo() {
+        let types = default_queue_types();
+        let ds = types
+            .iter()
+            .find(|t| t.name == "default-small")
+            .expect("default-small queue type must exist");
+        assert_eq!(ds.kind, QueueKind::FqCodel);
+        assert!(
+            render_leaf_qdisc(ds).contains("fq_codel"),
+            "default-small must render fq_codel leaf qdisc"
+        );
     }
 }
