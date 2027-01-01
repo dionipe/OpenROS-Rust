@@ -231,7 +231,7 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 /system package update install
 
 # Upgrade offline: upload .orospkg via SCP/SFTP ke /files/ (atau WinBox/WebFig Files)
-# scp openros-rust-0.8.5-x86_64.orospkg admin@<IP-ROUTER>:/files/
+# scp openros-rust-0.8.15-x86_64.orospkg admin@<IP-ROUTER>:/files/
 /system package upgrade
 /system reboot
 
@@ -310,7 +310,18 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system
 
 ---
 
-## 11. Security Hardening, Adaptive Memory, RoMON, Embedded SBOM, CVE / CISA KEV & Portal Web (v0.8.5)
+## 11. Security Hardening, Hardware/WWAN, Adaptive Memory, RoMON & Portal Web (v0.8.5–v0.8.15)
+
+- **Pembaruan `v0.8.6`–`v0.8.15` (Package-Only)**:
+  - **SSH & WinBox Auth Sync (`v0.8.6`)**: Perbaikan regresi `pbkdf2_sha256` double-hash di `sync_ssh_passwd` menggunakan `ssh-hash` (`$6$` ter-redact), diagnostik gagal login WinBox, dan pembersihan spam log `[24, 1]` / `[65]`.
+  - **Event-Script Hardening & Log Masking (`v0.8.7`, `v0.8.9`)**: `traffic-monitor` & `netwatch` berjalan ketat sebagai `owner` asli; manajemen `/user` & `/user/group` diblokir dari script event (termasuk milik `full`); password di dalam string `on-event="..."` disamarkan di `/log`; user yang sedang login dilarang menurunkan `group` dirinya sendiri; host key Dropbear persisten di `/rw/etc/dropbear` (**PR [#27](https://github.com/dionipe/OpenROS-Rust/pull/27)**, oleh @idpanyoet).
+  - **REST API `GET` Read-Only (`v0.8.8`)**: Path `/rest/...` dengan verb mutasi atau `=` ditolak `405 Method Not Allowed` pada HTTP `GET`.
+  - **Live Package Update Progress & Cancel (`v0.8.10`)**: Progres unduhan real-time & tombol `Cancel` di WinBox, WebFig, REST, dan terminal.
+  - **FTLC Native Helpers, I2C/SMBus, 4G/5G WWAN & M90n-1 IoT (`v0.8.11`, PR [#28](https://github.com/dionipe/OpenROS-Rust/pull/28), oleh @wenasong)**: 4 helper ELF statis (`openros-romon-tx/rx`, `openros-torch-cap`, `openros-rawio`), kontrol daya M.2 pure-Rust (`/system i2c`), `/interface lte`, dan profil bare-metal Lenovo ThinkCentre M90n-1 Nano IoT.
+  - **WinBox `Traffic Monitor` Owner & Unique IPv4 IDs (`v0.8.12`, PR [#29](https://github.com/dionipe/OpenROS-Rust/pull/29) & [#30](https://github.com/dionipe/OpenROS-Rust/pull/30))**: Stempel `owner` di WinBox Traffic Monitor & CLI `enable` (@bembenk18), serta `merge_ipv4_records()` untuk mencegah duplikasi ID `/32` P2P di WinBox (@arunnurhuda).
+  - **BGP Dynamic Route Flags, Filter Dropdowns & RTBH (`v0.8.13`, PR [#31](https://github.com/dionipe/OpenROS-Rust/pull/31), oleh @arunnurhuda)**: Route BGP tampil `DAb`, RTBH `set blackhole yes` → `dest = RTD_BLACKHOLE;`, filter BGP Session menampilkan nama chain asli, dan handler dropdown chain WinBox `[44, 80]`.
+  - **RouterOS-Style Terminal Pager (`v0.8.14`, PR [#32](https://github.com/dionipe/OpenROS-Rust/pull/32), oleh @arunnurhuda)**: Pager interaktif `-- [Q quit|D dump|up|down]` di CLI/SSH, WinBox Terminal, dan WebFig Terminal (dengan `without-paging` dan bypass `X-OpenROS-Live: 1`).
+  - **WinBox 4 Interface List Members, `/ip service` Available From & Address-List CIDR (`v0.8.15`, PR [#33](https://github.com/dionipe/OpenROS-Rust/pull/33), [#34](https://github.com/dionipe/OpenROS-Rust/pull/34) & [#35](https://github.com/dionipe/OpenROS-Rust/pull/35), oleh @rizkybs70)**: Handler `[20, 91]` & tab WebFig, encode/decode `M6` Available From di `/ip service`, dan tampilan CIDR `s8` firewall address-list.
 
 - **MIT License Notices & `rustls-pemfile` Removal (`v0.8.5`)**: Menambahkan `LICENSE` dan `THIRD_PARTY_NOTICES.md` (atribusi MIT `PawanOsman/OpenROS`, **Issue [#16](https://github.com/dionipe/OpenROS-Rust/issues/16)**) yang ikut dibundel ke `/usr/share/doc/openros/` pada setiap image rilis, serta menghapus dependency unmaintained `rustls-pemfile` (`RUSTSEC-2025-0134`) dengan migrasi ke `rustls::pki_types::pem::PemObject` (**PR [#15](https://github.com/dionipe/OpenROS-Rust/pull/15)**, oleh @AASHS25).
 

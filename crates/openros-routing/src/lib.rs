@@ -401,6 +401,10 @@ pub fn render_bird_config(
                 {
                     out.push_str(&format!("        bgp_community.add(({ca}, {cb}));\n"));
                 }
+                // RTBH: RouterOS `set blackhole yes` turns an accepted route into a blackhole.
+                if act == "accept" && rule_sets_blackhole(&r.rule) {
+                    out.push_str("        dest = RTD_BLACKHOLE;\n");
+                }
                 // [E-14] Preserve explicit `else { accept|reject }` branch from RouterOS rule syntax
                 if let Some(else_act) = extract_rule_else_action(&r.rule) {
                     out.push_str(&format!(
@@ -644,6 +648,69 @@ pub fn merge_managed_frr_block(existing: &str, managed_block: &str) -> String {
     }
     out.push_str(managed_block);
     out
+}
+
+/// `true` when the `then` branch of a RouterOS v7 filter rule contains `set blackhole yes`
+/// (also accepts `set blackhole=yes` and `true`).
+fn rule_sets_blackhole(rule_txt: &str) -> bool {
+    let lower = rule_txt.to_ascii_lowercase();
+    let then_part = lower.split("else").next().unwrap_or(&lower);
+    let toks: Vec<&str> = then_part
+        .split(|c: char| c.is_whitespace() || matches!(c, '{' | '}' | '(' | ')' | ';' | '='))
+        .filter(|s| !s.is_empty())
+        .collect();
+    toks.windows(3)
+        .any(|w| w[0] == "set" && w[1] == "blackhole" && matches!(w[2], "yes" | "true"))
+}
+
+/// Map a filter name reported by BIRD (`oros_chain_RTBH_IN`, `oros_chain_X_as65001`, `REJECT`)
+/// back to the RouterOS chain name the operator configured (`RTBH-IN`).
+/// Unknown names (for example BIRD's own `REJECT`) are returned unchanged.
+pub fn chain_display_name(bird_filter: &str, chains: &[String]) -> String {
+    let find = |ident: &str| {
+        chains
+            .iter()
+            .find(|c| bird_ident("oros_chain_", c) == ident)
+            .cloned()
+    };
+    if let Some(c) = find(bird_filter) {
+        return c;
+    }
+    // Per-AS variant emitted when one chain is shared by sessions with different local AS.
+    if let Some((base, las)) = bird_filter.rsplit_once("_as")
+        && !las.is_empty()
+        && las.bytes().all(|b| b.is_ascii_digit())
+        && let Some(c) = find(base)
+    {
+        return c;
+    }
+    bird_filter.to_string()
+}
+
+/// Names of every routing filter chain in `cfg` (defined by a rule or referenced by a BGP
+/// connection), without duplicates.
+pub fn configured_chain_names(cfg: &RoutingConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let names = cfg.filters.iter().map(|f| f.chain.as_str()).chain(
+        cfg.bgp
+            .iter()
+            .flat_map(|b| [b.input_filter.as_str(), b.output_filter.as_str()]),
+    );
+    for n in names {
+        if !n.is_empty() && !out.iter().any(|c| c == n) {
+            out.push(n.to_string());
+        }
+    }
+    out
+}
+
+/// Replace BIRD filter identifiers in live sessions with the configured chain names.
+pub fn humanize_session_filters(sessions: &mut [BirdBgpSession], cfg: &RoutingConfig) {
+    let chains = configured_chain_names(cfg);
+    for s in sessions {
+        s.input_filter = chain_display_name(&s.input_filter, &chains);
+        s.output_filter = chain_display_name(&s.output_filter, &chains);
+    }
 }
 
 /// Extract the optional `else { accept | reject }` action from a RouterOS v7 filter rule.
@@ -1641,6 +1708,83 @@ pub fn frr_action(action: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bgp_with_filters(input: &str) -> BgpConnection {
+        BgpConnection {
+            name: "peer1".into(),
+            local_as: 65001,
+            remote_as: 65002,
+            remote_address: "198.51.100.1".into(),
+            local_address: String::new(),
+            router_id: "10.255.0.1".into(),
+            cluster_id: String::new(),
+            input_filter: input.into(),
+            output_filter: String::new(),
+            hold_time: None,
+            multihop: false,
+            passive: false,
+            next_hop_self: false,
+            route_reflector_client: false,
+            password: String::new(),
+            use_bfd: false,
+            redistribute_static: false,
+            redistribute_connected: false,
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn set_blackhole_rule_renders_bird_blackhole_dest() {
+        let cfg = RoutingConfig {
+            bgp: vec![bgp_with_filters("RTBH-IN")],
+            filters: vec![RoutingFilterRule {
+                chain: "RTBH-IN".into(),
+                prefix: "0.0.0.0/0".into(),
+                action: "accept".into(),
+                local_pref: None,
+                med: None,
+                as_path_prepend: None,
+                community: None,
+                rule: "set blackhole yes; accept;".into(),
+                disabled: false,
+            }],
+            ..Default::default()
+        };
+        let bird = render_bird_config(&cfg, None).unwrap();
+        assert!(bird.contains("filter oros_chain_RTBH_IN"), "{bird}");
+        assert!(bird.contains("dest = RTD_BLACKHOLE;"), "{bird}");
+        // Without the blackhole statement nothing changes.
+        let mut plain = cfg.clone();
+        plain.filters[0].rule = "accept;".into();
+        assert!(
+            !render_bird_config(&plain, None)
+                .unwrap()
+                .contains("RTD_BLACKHOLE")
+        );
+    }
+
+    #[test]
+    fn blackhole_detection_only_looks_at_then_branch() {
+        assert!(rule_sets_blackhole("set blackhole yes; accept;"));
+        assert!(rule_sets_blackhole(
+            "if (dst in 10.0.0.0/8) { set blackhole=yes; accept }"
+        ));
+        assert!(!rule_sets_blackhole("set blackhole no; accept;"));
+        assert!(!rule_sets_blackhole("accept; else { set blackhole yes; }"));
+        assert!(!rule_sets_blackhole(""));
+    }
+
+    #[test]
+    fn bird_filter_names_map_back_to_configured_chains() {
+        let chains = vec!["RTBH-IN".to_string(), "isp-out".to_string()];
+        assert_eq!(chain_display_name("oros_chain_RTBH_IN", &chains), "RTBH-IN");
+        assert_eq!(
+            chain_display_name("oros_chain_isp_out_as65001", &chains),
+            "isp-out"
+        );
+        assert_eq!(chain_display_name("REJECT", &chains), "REJECT");
+        assert_eq!(chain_display_name("", &chains), "");
+    }
 
     #[test]
     fn renders_hybrid_bird3_bgp_and_frr_mpls_and_denies_missing_filter_chain() {

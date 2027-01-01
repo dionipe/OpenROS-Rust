@@ -273,6 +273,9 @@ pub fn validate_firewall_params(params: &BTreeMap<String, String>) -> Result<(),
         "log",
         "log-prefix",
         "passthrough",
+        "time",
+        "address-list",
+        "address-list-timeout",
     ];
     for (k, v) in params {
         if v.trim().is_empty() {
@@ -283,6 +286,184 @@ pub fn validate_firewall_params(params: &BTreeMap<String, String>) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// RouterOS `time=` window -> nftables `meta hour` / `meta day` match.
+///
+/// RouterOS expresses `time=` in the router's local timezone, while nftables evaluates
+/// `meta hour` in the host kernel timezone (UTC in a container). The offset is taken from
+/// `/system clock time-zone-name` (or `gmt-offset` for `manual`); `OPENROS_TZ_OFFSET_MINUTES`
+/// is only a fallback. No timezone source at all is an error: a silently shifted firewall
+/// schedule is worse than a refused apply.
+fn compile_time_match(raw: &str, state: &StateSnapshot) -> Result<String, String> {
+    const DAYS: [(&str, &str); 7] = [
+        ("sun", "Sunday"),
+        ("mon", "Monday"),
+        ("tue", "Tuesday"),
+        ("wed", "Wednesday"),
+        ("thu", "Thursday"),
+        ("fri", "Friday"),
+        ("sat", "Saturday"),
+    ];
+    fn parse_clock(tok: &str) -> Result<u32, String> {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            return Err("empty time value in 'time' parameter".into());
+        }
+        if tok.contains(':') {
+            let parts: Vec<&str> = tok.split(':').collect();
+            if parts.len() < 2 || parts.len() > 3 {
+                return Err(format!("invalid time '{tok}'"));
+            }
+            let mut vals = [0u32; 3];
+            for (i, part) in parts.iter().enumerate() {
+                vals[i] = part
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid time component in '{tok}'"))?;
+            }
+            let (h, m, s) = (vals[0], vals[1], vals[2]);
+            if m > 59 || s > 59 || h > 24 || (h == 24 && (m > 0 || s > 0)) {
+                return Err(format!("time '{tok}' out of range"));
+            }
+            return Ok(h * 60 + m);
+        }
+        let mut h = 0u32;
+        let mut m = 0u32;
+        let mut s = 0u32;
+        let mut cur = String::new();
+        let mut saw_h = false;
+        for ch in tok.chars() {
+            if ch.is_ascii_digit() {
+                cur.push(ch);
+                continue;
+            }
+            if cur.is_empty() {
+                return Err(format!("invalid time '{tok}'"));
+            }
+            let val: u32 = cur
+                .parse()
+                .map_err(|_| format!("invalid time component in '{tok}'"))?;
+            cur.clear();
+            match ch {
+                'h' => {
+                    h = val;
+                    saw_h = true;
+                }
+                'm' => m = val,
+                's' => s = val,
+                _ => return Err(format!("invalid time unit '{ch}' in '{tok}'")),
+            }
+        }
+        if !cur.is_empty() {
+            let val: u32 = cur.parse().map_err(|_| format!("invalid time '{tok}'"))?;
+            if saw_h {
+                m = val;
+            } else {
+                h = val;
+            }
+        }
+        if h > 24 || m > 59 || s > 59 || (h == 24 && (m > 0 || s > 0)) {
+            return Err(format!("time '{tok}' out of range"));
+        }
+        Ok(h * 60 + m)
+    }
+
+    let (range_part, days_part) = match raw.split_once(',') {
+        Some((r, d)) => (r.trim(), Some(d.trim())),
+        None => (raw.trim(), None),
+    };
+    let (start_raw, end_raw) = range_part
+        .split_once('-')
+        .ok_or_else(|| format!("invalid 'time' window '{raw}' (expected start-end,days)"))?;
+    let start_min = parse_clock(start_raw)?;
+    let end_min = parse_clock(end_raw)?;
+    if start_min >= end_min {
+        return Err(format!(
+            "'time' window '{raw}' wraps past midnight; not supported by meta hour"
+        ));
+    }
+    // Full-day window: no time restriction, nothing to render.
+    if start_min == 0 && end_min == 1440 {
+        return Ok(String::new());
+    }
+
+    let offset = clock_offset_minutes(state)
+        .or_else(|| {
+            std::env::var("OPENROS_TZ_OFFSET_MINUTES")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+        })
+        .ok_or_else(|| {
+            format!(
+                "'time=' window '{raw}' needs a timezone: set /system clock time-zone-name \
+                 (or OPENROS_TZ_OFFSET_MINUTES)"
+            )
+        })?;
+    let utc_start = (i64::from(start_min) - offset).rem_euclid(1440) as u32;
+    let utc_end = (i64::from(end_min) - offset).rem_euclid(1440) as u32;
+    if utc_start >= utc_end {
+        return Err(format!(
+            "'time' window '{raw}' crosses midnight after UTC conversion; not supported by meta hour"
+        ));
+    }
+    let fmt = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+    let mut out = format!("meta hour \"{}\"-{}", fmt(utc_start), fmt(utc_end));
+
+    if let Some(days) = days_part.filter(|d| !d.is_empty()) {
+        let mut idx: Vec<usize> = Vec::new();
+        for token in days.split(',') {
+            let token = token.trim().to_ascii_lowercase();
+            if token.is_empty() {
+                continue;
+            }
+            let find = |name: &str| -> Option<usize> {
+                DAYS.iter().position(|(short, full)| {
+                    short.eq_ignore_ascii_case(name) || full.eq_ignore_ascii_case(name)
+                })
+            };
+            if let Some((lo, hi)) = token.split_once('-') {
+                let lo = find(lo).ok_or_else(|| format!("invalid day in '{token}'"))?;
+                let hi = find(hi).ok_or_else(|| format!("invalid day in '{token}'"))?;
+                let range: Vec<usize> = if hi >= lo {
+                    (lo..=hi).collect()
+                } else {
+                    // Wrap-around range such as mon-sun.
+                    (lo..7).chain(0..=hi).collect()
+                };
+                for d in range {
+                    if !idx.contains(&d) {
+                        idx.push(d);
+                    }
+                }
+            } else {
+                let d = find(&token).ok_or_else(|| format!("invalid day '{token}' in 'time'"))?;
+                if !idx.contains(&d) {
+                    idx.push(d);
+                }
+            }
+        }
+        if !idx.is_empty() && idx.len() < 7 {
+            let names: Vec<String> = idx.iter().map(|i| format!("\"{}\"", DAYS[*i].1)).collect();
+            out.push_str(&format!(" meta day {{ {} }}", names.join(", ")));
+        }
+    }
+    Ok(out)
+}
+
+/// RouterOS clock UTC offset in minutes (east positive) from `/system clock`.
+fn clock_offset_minutes(state: &StateSnapshot) -> Option<i64> {
+    let row = state.generic_tables.get("system/clock")?.first()?;
+    let tz = row
+        .get("time-zone-name")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())?;
+    let secs = if tz.eq_ignore_ascii_case("manual") {
+        row.get("gmt-offset")
+            .and_then(|s| openros_sys::parse_utc_offset(s))?
+    } else {
+        openros_sys::timezone_offset_secs(tz)?
+    };
+    Some(i64::from(secs) / 60)
 }
 
 fn compile_rule_expr(
@@ -298,6 +479,17 @@ fn compile_rule_expr(
             return Err("connection-state is not valid in raw table".into());
         }
         terms.push(format_ct_state(cs)?);
+    }
+    if let Some(window) = rule
+        .params
+        .get("time")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        let window_expr = compile_time_match(window, state)?;
+        if !window_expr.is_empty() {
+            terms.push(window_expr);
+        }
     }
 
     if let Some(in_if) = rule.params.get("in-interface") {
@@ -408,6 +600,21 @@ fn compile_rule_expr(
 
     let has_flowtable = has_flowtable_devices(state);
     let action_expr = match (rule.table.as_str(), rule.action.as_str()) {
+        (_, "add-src-to-address-list" | "add-dst-to-address-list") => {
+            let list = rule
+                .params
+                .get("address-list")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| format!("{} requires address-list", rule.action))?;
+            let set_id = address_list_set_name(list)?;
+            let field = if rule.action == "add-src-to-address-list" {
+                "saddr"
+            } else {
+                "daddr"
+            };
+            format!("add @{set_id} {{ ip {field} }}")
+        }
         (_, "accept") => "accept".to_string(),
         ("filter" | "mangle" | "raw", "drop") => "drop".to_string(),
         ("filter", "reject") => match rule.params.get("reject-with").map(String::as_str) {
@@ -498,16 +705,24 @@ fn compile_rule_expr(
             }
         }
         ("nat", "dst-nat") => {
-            let to = rule
-                .params
-                .get("to-addresses")
-                .ok_or("dst-nat requires to-addresses")?;
-            let clean = validate_ipv4_or_cidr_or_range(to)?;
-            if let Some(tp) = rule.params.get("to-ports") {
-                let (_, port_expr) = format_ports(tp)?;
-                format!("dnat to {clean}:{port_expr}")
-            } else {
-                format!("dnat to {clean}")
+            match rule.params.get("to-addresses") {
+                Some(to) => {
+                    let clean = validate_ipv4_or_cidr_or_range(to)?;
+                    if let Some(tp) = rule.params.get("to-ports") {
+                        let (_, port_expr) = format_ports(tp)?;
+                        format!("dnat to {clean}:{port_expr}")
+                    } else {
+                        format!("dnat to {clean}")
+                    }
+                }
+                // RouterOS allows dst-nat with only to-ports: redirect to a local port.
+                None => match rule.params.get("to-ports") {
+                    Some(tp) => {
+                        let (_, port_expr) = format_ports(tp)?;
+                        format!("redirect to :{port_expr}")
+                    }
+                    None => return Err("dst-nat requires to-addresses".into()),
+                },
             }
         }
         ("nat", "netmap") => {
@@ -639,6 +854,34 @@ fn has_flowtable_devices(state: &StateSnapshot) -> bool {
 
 /// Render a complete atomic `nftables` script managing only `inet openros` and `ip openros_nat`.
 /// Fails strictly on the first invalid rule or address-list entry.
+///
+/// Normalize a `/queue simple` target list into `(address-family, addr/prefix)` pairs,
+/// skipping catch-all targets and invalid entries. Shared by the upload mark rules and the
+/// download stats counters.
+fn simple_queue_target_addrs(target: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for raw_t in target.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_t == "0.0.0.0/0" || raw_t == "::/0" {
+            continue;
+        }
+        if let Some((ip_s, pfx_s)) = raw_t.split_once('/') {
+            if ip_s.parse::<std::net::Ipv4Addr>().is_ok()
+                && pfx_s.parse::<u8>().is_ok_and(|p| p <= 32)
+            {
+                out.push(("ip", raw_t.to_string()));
+            } else if ip_s.parse::<std::net::Ipv6Addr>().is_ok()
+                && pfx_s.parse::<u8>().is_ok_and(|p| p <= 128)
+            {
+                out.push(("ip6", raw_t.to_string()));
+            }
+        } else if raw_t.parse::<std::net::Ipv4Addr>().is_ok() {
+            out.push(("ip", format!("{raw_t}/32")));
+        } else if raw_t.parse::<std::net::Ipv6Addr>().is_ok() {
+            out.push(("ip6", format!("{raw_t}/128")));
+        }
+    }
+    out
+}
 pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
     render_nftables_inner(state, false).map(|(script, _)| script)
 }
@@ -683,7 +926,47 @@ fn render_nftables_inner(
         };
         sets.entry(set_id).or_default().push(elem);
     }
-    let defined_sets: BTreeSet<String> = sets.keys().cloned().collect();
+    let mut defined_sets: BTreeSet<String> = sets.keys().cloned().collect();
+    // Lists fed at runtime by the RouterOS `add-src-to-address-list` and
+    // `add-dst-to-address-list` actions need a dynamic nftables set; interval sets
+    // (CIDR elements) cannot carry the dynamic flag.
+    let mut dyn_sets: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for r in &state.firewall_rules {
+        if r.disabled
+            || (r.action != "add-src-to-address-list" && r.action != "add-dst-to-address-list")
+        {
+            continue;
+        }
+        if r.table == "nat" {
+            return Err(format!(
+                "{} in nat table is not supported by rule '{}' \
+                 (nftables sets are table-scoped)",
+                r.action, r.id
+            ));
+        }
+        if let Some(list) = r
+            .params
+            .get("address-list")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let sid = address_list_set_name(list)?;
+            let timeout = match r.params.get("address-list-timeout").map(|s| s.trim()) {
+                None | Some("") => Some("30m".to_string()),
+                Some("none") | Some("none-static") => None,
+                Some(v) => Some(v.to_string()),
+            };
+            dyn_sets.entry(sid.clone()).or_insert(timeout);
+            defined_sets.insert(sid);
+        }
+    }
+    for (sid, elems) in &sets {
+        if dyn_sets.contains_key(sid) && elems.iter().any(|e| e.contains('/') || e.contains('-')) {
+            return Err(format!(
+                "address-list '{sid}' mixes CIDR/range entries with dynamic add-src/add-dst-to-address-list"
+            ));
+        }
+    }
     let wants_fasttrack = state
         .firewall_rules
         .iter()
@@ -699,11 +982,23 @@ fn render_nftables_inner(
 
     // 1. inet openros (sets, flowtable, user chains, raw, mangle, filter)
     out.push_str("table inet openros {\n");
-    for (set_id, elems) in &sets {
+    let all_set_ids: BTreeSet<String> = sets.keys().chain(dyn_sets.keys()).cloned().collect();
+    for set_id in &all_set_ids {
+        let elems = sets.get(set_id).map(|v| v.as_slice()).unwrap_or(&[]);
         out.push_str(&format!("  set {set_id} {{\n"));
         out.push_str("    type ipv4_addr\n");
-        out.push_str("    flags interval\n");
-        out.push_str("    auto-merge\n");
+        if let Some(timeout) = dyn_sets.get(set_id) {
+            match timeout {
+                Some(t) => {
+                    out.push_str("    flags dynamic,timeout\n");
+                    out.push_str(&format!("    timeout {t}\n"));
+                }
+                None => out.push_str("    flags dynamic\n"),
+            }
+        } else {
+            out.push_str("    flags interval\n");
+            out.push_str("    auto-merge\n");
+        }
         if !elems.is_empty() {
             out.push_str(&format!("    elements = {{ {} }}\n", elems.join(", ")));
         }
@@ -814,44 +1109,86 @@ fn render_nftables_inner(
                     continue;
                 }
                 let target = q.get("target").map(String::as_str).unwrap_or("");
-                let cid_up = (0x0100u16 + (idx as u16) * 2 + 1) as u32;
+                // Must match openros_qos::simple_queue_class_ids(idx).1 (0x10 + idx*2 + 1);
+                // tc `fw` filters expect 0x71000011+ so upload lands in class 7100:11+.
+                let cid_up = (0x0010u16 + (idx as u16) * 2 + 1) as u32;
                 let fwmark = 0x7100_0000u32 | cid_up;
-                for raw_t in target.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    if raw_t == "0.0.0.0/0" || raw_t == "::/0" {
-                        continue;
-                    }
-                    if let Some((ip_s, pfx_s)) = raw_t.split_once('/') {
-                        if ip_s.parse::<std::net::Ipv4Addr>().is_ok()
-                            && pfx_s.parse::<u8>().is_ok_and(|p| p <= 32)
-                        {
-                            out.push_str(&format!(
-                                "    ip saddr {raw_t} meta mark set 0x{fwmark:08x}\n"
-                            ));
-                        } else if ip_s.parse::<std::net::Ipv6Addr>().is_ok()
-                            && pfx_s.parse::<u8>().is_ok_and(|p| p <= 128)
-                        {
-                            out.push_str(&format!(
-                                "    ip6 saddr {raw_t} meta mark set 0x{fwmark:08x}\n"
-                            ));
-                        }
-                    } else if raw_t.parse::<std::net::Ipv4Addr>().is_ok() {
-                        out.push_str(&format!(
-                            "    ip saddr {raw_t}/32 meta mark set 0x{fwmark:08x}\n"
-                        ));
-                    } else if raw_t.parse::<std::net::Ipv6Addr>().is_ok() {
-                        out.push_str(&format!(
-                            "    ip6 saddr {raw_t}/128 meta mark set 0x{fwmark:08x}\n"
-                        ));
-                    }
+                // [D-05] Upload mark for the tc fw filter plus nft counter for per-queue
+                // upload stats (tagged `sq-up-<hex cid>`).
+                for (fam, addr) in simple_queue_target_addrs(target) {
+                    out.push_str(&format!(
+                        "    {fam} saddr {addr} counter meta mark set 0x{fwmark:08x} comment \"sq-up-{cid_up:x}\"\n"
+                    ));
                 }
             }
         }
         out.push_str("  }\n");
     }
+    // Simple-queue download stats. Dedicated forward hook (before user filter rules, so an
+    // earlier `accept` cannot skip it) sees post-DNAT destination addresses; a daddr counter
+    // does not depend on tc class priority either (download of one target can lose the
+    // single-class classification to another queue's upload mark).
+    if let Some(sq_rows) = state.generic_tables.get("queue/simple") {
+        let mut lines = String::new();
+        for (idx, q) in sq_rows.iter().enumerate() {
+            if q.get("disabled").map(String::as_str) == Some("yes") {
+                continue;
+            }
+            let max_lim = q.get("max-limit").map(String::as_str).unwrap_or("");
+            let up_part = max_lim.split('/').next().unwrap_or("").trim();
+            if up_part.is_empty() || up_part == "0" {
+                continue;
+            }
+            let target = q.get("target").map(String::as_str).unwrap_or("");
+            let cid_down = (0x0010u16 + (idx as u16) * 2) as u32;
+            for (fam, addr) in simple_queue_target_addrs(target) {
+                lines.push_str(&format!(
+                    "    {fam} daddr {addr} counter comment \"sq-down-{cid_down:x}\"\n"
+                ));
+            }
+        }
+        if !lines.is_empty() {
+            out.push_str(
+                "  chain sq_stats {\n    type filter hook forward priority -200; policy accept;\n",
+            );
+            out.push_str(&lines);
+            out.push_str("  }\n");
+        }
+    }
     out.push_str("}\n\n");
 
     // 2. ip openros_nat (user chains + dstnat, srcnat, input, output)
     out.push_str("table ip openros_nat {\n");
+    // nftables sets are table-scoped: mirror address-lists actually matched by NAT rules
+    // into this table as well (the inet openros copy is not visible here).
+    let mut nat_sets: BTreeSet<String> = BTreeSet::new();
+    for r in state
+        .firewall_rules
+        .iter()
+        .filter(|r| !r.disabled && r.table == "nat")
+    {
+        for key in ["src-address-list", "dst-address-list"] {
+            if let Some(v) = r.params.get(key) {
+                for name in v.split(',') {
+                    let name = name.trim().trim_start_matches('!').trim();
+                    if !name.is_empty() {
+                        nat_sets.insert(address_list_set_name(name)?);
+                    }
+                }
+            }
+        }
+    }
+    for set_id in &nat_sets {
+        let elems = sets.get(set_id).map(|v| v.as_slice()).unwrap_or(&[]);
+        out.push_str(&format!("  set {set_id} {{\n"));
+        out.push_str("    type ipv4_addr\n");
+        out.push_str("    flags interval\n");
+        out.push_str("    auto-merge\n");
+        if !elems.is_empty() {
+            out.push_str(&format!("    elements = {{ {} }}\n", elems.join(", ")));
+        }
+        out.push_str("  }\n");
+    }
     let nat_chains: &[(&str, &str, i32)] = &[
         ("dstnat", "prerouting", -100),
         ("srcnat", "postrouting", 100),
@@ -1958,5 +2295,195 @@ mod tests {
         assert!(warnings2[1].contains("bogus-key"), "{}", warnings2[1]);
         assert!(script2.contains("table ip6 openros_v6 {"));
         assert!(script2.contains("iifname \"ether1\" counter drop"));
+    }
+
+    fn clock_state(tz: &str) -> StateSnapshot {
+        let mut backend = MockBackend::new();
+        let mut row = BTreeMap::new();
+        row.insert("time-zone-name".into(), tz.into());
+        backend.add_generic("system/clock", row).unwrap();
+        backend.snapshot()
+    }
+
+    #[test]
+    fn time_window_compiles_with_router_clock_offset() {
+        let state = clock_state("Asia/Jakarta");
+        let out = compile_time_match("7h40m-23h,sun,mon,tue,wed,thu,fri,sat", &state).unwrap();
+        assert!(out.starts_with("meta hour \"00:40\"-16:00"), "{out}");
+        assert!(
+            !out.contains("meta day"),
+            "all 7 days must not filter: {out}"
+        );
+
+        let out = compile_time_match("8h-17h,mon-fri", &state).unwrap();
+        assert!(out.contains("meta hour \"01:00\"-10:00"), "{out}");
+        assert!(
+            out.contains(
+                "meta day { \"Monday\", \"Tuesday\", \"Wednesday\", \"Thursday\", \"Friday\" }"
+            ),
+            "{out}"
+        );
+
+        let out = compile_time_match("08:30:00-20:00:00,mon", &state).unwrap();
+        assert!(out.contains("meta hour \"01:30\"-13:00"), "{out}");
+        assert!(out.contains("\"Monday\""), "{out}");
+
+        assert_eq!(compile_time_match("0h-24h", &state).unwrap(), "");
+        assert!(compile_time_match("22h-2h", &state).is_err());
+        assert!(compile_time_match("8h-17h,mon-sun", &state).is_ok());
+    }
+
+    #[test]
+    fn dst_nat_with_only_to_ports_redirects_locally() {
+        let backend = MockBackend::new();
+        let mut rule = FirewallRuleRecord {
+            id: "*1".into(),
+            table: "nat".into(),
+            chain: "dstnat".into(),
+            action: "dst-nat".into(),
+            params: BTreeMap::new(),
+            disabled: false,
+            comment: String::new(),
+        };
+        rule.params.insert("protocol".into(), "tcp".into());
+        rule.params.insert("dst-port".into(), "8080".into());
+        rule.params.insert("to-ports".into(), "8080".into());
+        let mut state = backend.snapshot();
+        state.firewall_rules.push(rule);
+        let out = render_nftables(&state).unwrap();
+        assert!(out.contains("redirect to :8080"), "{out}");
+    }
+
+    #[test]
+    fn add_src_to_address_list_renders_dynamic_set() {
+        let backend = MockBackend::new();
+        let mut rule = FirewallRuleRecord {
+            id: "*1".into(),
+            table: "filter".into(),
+            chain: "input".into(),
+            action: "add-src-to-address-list".into(),
+            params: BTreeMap::new(),
+            disabled: false,
+            comment: String::new(),
+        };
+        rule.params.insert("address-list".into(), "Kantor".into());
+        rule.params
+            .insert("address-list-timeout".into(), "1d".into());
+        rule.params.insert("protocol".into(), "tcp".into());
+        rule.params.insert("dst-port".into(), "8443".into());
+        let mut state = backend.snapshot();
+        state.firewall_rules.push(rule);
+        let out = render_nftables(&state).unwrap();
+        assert!(out.contains("flags dynamic,timeout"), "{out}");
+        assert!(out.contains("timeout 1d"), "{out}");
+        assert!(out.contains("add @addr_"), "{out}");
+    }
+
+    #[test]
+    fn add_dst_to_address_list_renders_dynamic_set() {
+        let backend = MockBackend::new();
+        let mut rule = FirewallRuleRecord {
+            id: "*1".into(),
+            table: "filter".into(),
+            chain: "forward".into(),
+            action: "add-dst-to-address-list".into(),
+            params: BTreeMap::new(),
+            disabled: false,
+            comment: String::new(),
+        };
+        rule.params.insert("address-list".into(), "Kantor".into());
+        rule.params
+            .insert("address-list-timeout".into(), "1d".into());
+        rule.params.insert("protocol".into(), "tcp".into());
+        rule.params.insert("dst-port".into(), "8443".into());
+        let mut state = backend.snapshot();
+        state.firewall_rules.push(rule);
+        let out = render_nftables(&state).unwrap();
+        assert!(out.contains("flags dynamic,timeout"), "{out}");
+        assert!(out.contains("timeout 1d"), "{out}");
+        assert!(out.contains("{ ip daddr }"), "{out}");
+    }
+
+    #[test]
+    fn add_dst_to_address_list_without_timeout_uses_default() {
+        let backend = MockBackend::new();
+        let mut rule = FirewallRuleRecord {
+            id: "*1".into(),
+            table: "filter".into(),
+            chain: "forward".into(),
+            action: "add-dst-to-address-list".into(),
+            params: BTreeMap::new(),
+            disabled: false,
+            comment: String::new(),
+        };
+        rule.params.insert("address-list".into(), "Kantor".into());
+        let mut state = backend.snapshot();
+        state.firewall_rules.push(rule);
+        let out = render_nftables(&state).unwrap();
+        assert!(out.contains("timeout 30m"), "{out}");
+        assert!(out.contains("{ ip daddr }"), "{out}");
+    }
+
+    #[test]
+    fn nat_address_list_matched_by_rule_is_mirrored_to_nat_table() {
+        let backend = MockBackend::new();
+        let mut state = backend.snapshot();
+        state.address_lists.push(openros_sys::AddressListRecord {
+            id: "*1".into(),
+            list: "Kantor".into(),
+            address: "203.0.113.0/24".into(),
+            disabled: false,
+            comment: String::new(),
+        });
+        let mut rule = FirewallRuleRecord {
+            id: "*2".into(),
+            table: "nat".into(),
+            chain: "dstnat".into(),
+            action: "dst-nat".into(),
+            params: BTreeMap::new(),
+            disabled: false,
+            comment: String::new(),
+        };
+        rule.params.insert("protocol".into(), "tcp".into());
+        rule.params.insert("dst-port".into(), "8443".into());
+        rule.params
+            .insert("src-address-list".into(), "Kantor".into());
+        rule.params
+            .insert("to-addresses".into(), "192.168.100.12".into());
+        rule.params.insert("to-ports".into(), "3389".into());
+        state.firewall_rules.push(rule);
+        let out = render_nftables(&state).unwrap();
+        let nat_table = out.split("table ip openros_nat {").nth(1).unwrap();
+        assert!(
+            nat_table.contains("set addr_") && nat_table.contains("203.0.113.0/24"),
+            "{nat_table}"
+        );
+    }
+
+    #[test]
+    fn simple_queue_upload_mark_matches_tc_class_id() {
+        let backend = MockBackend::new();
+        let mut row = BTreeMap::new();
+        row.insert("name".into(), "Home".into());
+        row.insert("target".into(), "192.168.44.2/32".into());
+        row.insert("max-limit".into(), "10000000/10000000".into());
+        let mut state = backend.snapshot();
+        state
+            .generic_tables
+            .entry("queue/simple".into())
+            .or_default()
+            .push(row);
+        let out = render_nftables(&state).unwrap();
+        assert!(
+            out.contains(
+                "ip saddr 192.168.44.2/32 counter meta mark set 0x71000011 comment \"sq-up-11\""
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("chain sq_stats")
+                && out.contains("ip daddr 192.168.44.2/32 counter comment \"sq-down-10\""),
+            "{out}"
+        );
     }
 }

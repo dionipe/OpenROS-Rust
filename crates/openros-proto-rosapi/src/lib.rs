@@ -477,20 +477,23 @@ fn process_sentence<B: SystemBackend>(
         || norm_cmd == "/tool/ping"
         || norm_cmd == "/tool/traceroute";
     let is_write = !is_read_only;
-    if is_write {
-        let can_write = {
-            let guard = auth.lock().expect("auth mutex poisoned");
-            guard.has_policy(&state.actor, Policy::Write)
-        };
-        if !can_write {
-            frames.push(encode_reply(
-                "!trap",
-                &["=message=not enough permissions"],
-                tag.as_deref(),
-            ));
-            frames.push(encode_reply("!done", &[], tag.as_deref()));
-            return frames;
-        }
+    // OR-31 & OR-34: Re-verify user exists, is enabled, and holds required policy on EVERY command.
+    let (has_required, has_sensitive) = {
+        let guard = auth.lock().expect("auth mutex poisoned");
+        let req_pol = if is_write { Policy::Write } else { Policy::Read };
+        (
+            guard.has_policy(&state.actor, req_pol) && guard.has_policy(&state.actor, Policy::Api),
+            guard.has_policy(&state.actor, Policy::Sensitive),
+        )
+    };
+    if !has_required {
+        frames.push(encode_reply(
+            "!trap",
+            &["=message=not enough permissions"],
+            tag.as_deref(),
+        ));
+        frames.push(encode_reply("!done", &[], tag.as_deref()));
+        return frames;
     }
 
     let line = cli_parts.join(" ");
@@ -508,27 +511,39 @@ fn process_sentence<B: SystemBackend>(
                 let ret_attr = format!("=ret={ret}");
                 frames.push(encode_reply("!done", &[&ret_attr], tag.as_deref()));
             } else {
+                let is_secret_key = |k: &str| {
+                    openros_engine::is_secret_param_key(k)
+                        || matches!(k, "winbox-verifier" | "ssh-hash")
+                };
                 let eval_row = |row: &BTreeMap<String, String>| -> bool {
                     if query_tokens.is_empty() {
                         return true;
                     }
+                    // OR-13: Strip secret fields BEFORE evaluating query filters so non-sensitive
+                    // users cannot use ROSAPI `?<password=...` as a character-by-character oracle.
+                    let get_visible = |k: &str| -> Option<&str> {
+                        if !has_sensitive && is_secret_key(k) {
+                            return None;
+                        }
+                        row.get(k).map(String::as_str)
+                    };
                     let mut stack: Vec<bool> = Vec::new();
                     for tok in &query_tokens {
                         match tok {
                             QueryToken::Eq(k, v) => {
-                                stack.push(row.get(k).is_some_and(|rv| rv == v));
+                                stack.push(get_visible(k).is_some_and(|rv| rv == v));
                             }
                             QueryToken::Lt(k, v) => {
-                                stack.push(row.get(k).is_some_and(|rv| rv.as_str() < v.as_str()));
+                                stack.push(get_visible(k).is_some_and(|rv| rv < v.as_str()));
                             }
                             QueryToken::Gt(k, v) => {
-                                stack.push(row.get(k).is_some_and(|rv| rv.as_str() > v.as_str()));
+                                stack.push(get_visible(k).is_some_and(|rv| rv > v.as_str()));
                             }
                             QueryToken::Present(k) => {
-                                stack.push(row.get(k).is_some_and(|rv| !rv.is_empty()));
+                                stack.push(get_visible(k).is_some_and(|rv| !rv.is_empty()));
                             }
                             QueryToken::NotPresent(k) => {
-                                stack.push(row.get(k).is_none_or(|rv| rv.is_empty()));
+                                stack.push(get_visible(k).is_none_or(|rv| rv.is_empty()));
                             }
                             QueryToken::OpNot => {
                                 let a = stack.pop().unwrap_or(false);
@@ -555,8 +570,7 @@ fn process_sentence<B: SystemBackend>(
                     let attrs: Vec<String> = row
                         .iter()
                         .filter(|(k, _)| {
-                            !openros_engine::is_secret_param_key(k)
-                                && k.as_str() != "winbox-verifier"
+                            !is_secret_key(k)
                                 && proplist.as_ref().is_none_or(|p| p.contains(*k))
                         })
                         .map(|(k, v)| format!("={k}={v}"))

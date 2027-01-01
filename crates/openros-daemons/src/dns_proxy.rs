@@ -337,12 +337,29 @@ pub fn parse_adlist_text(text: &str) -> BTreeSet<String> {
     out
 }
 
+/// Match a hostname against a RouterOS DNS `regexp=` pattern (full Rust `regex` syntax,
+/// case-insensitive since DNS names are case-insensitive).
+pub fn ros_pattern_matches(pattern: &str, name: &str) -> bool {
+    let n = name.trim_end_matches('.');
+    match regex::RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .build()
+    {
+        Ok(re) => re.is_match(n),
+        Err(_) => false,
+    }
+}
+
 /// Stateful DNS resolver holding static records, adlist domains, TTL cache, and upstream servers.
 #[derive(Debug)]
 pub struct DnsResolver {
     pub allow_remote_requests: bool,
     pub static_a: BTreeMap<String, Ipv4Addr>,
     pub static_aaaa: BTreeMap<String, Ipv6Addr>,
+    /// RouterOS `regexp=` static entries: (pattern, IPv4).
+    pub regex_static: Vec<(String, Ipv4Addr)>,
+    /// RouterOS `type=FWD` zones: (zone, match_subdomain, forwarder servers).
+    pub forward_zones: Vec<(String, bool, Vec<SocketAddr>)>,
     pub adlist: BTreeSet<String>,
     pub adlist_entries: Vec<AdlistEntry>,
     pub adlist_paused_until: Option<Instant>,
@@ -356,6 +373,8 @@ impl Default for DnsResolver {
             allow_remote_requests: true,
             static_a: BTreeMap::new(),
             static_aaaa: BTreeMap::new(),
+            regex_static: Vec::new(),
+            forward_zones: Vec::new(),
             adlist: BTreeSet::new(),
             adlist_entries: Vec::new(),
             adlist_paused_until: None,
@@ -379,6 +398,36 @@ impl DnsResolver {
         self.static_aaaa.clear();
         for (name, ip) in static_records {
             self.add_static(&name, ip);
+        }
+    }
+
+    /// RouterOS `regexp=` static records (wildcard/subdomain patterns).
+    pub fn set_regex_static(&mut self, entries: Vec<(String, Ipv4Addr)>) {
+        self.regex_static = entries;
+    }
+
+    /// RouterOS `type=FWD` forward zones bound to `/ip dns forwarders` server lists.
+    pub fn set_forward_zones(&mut self, zones: Vec<(String, bool, Vec<SocketAddr>)>) {
+        self.forward_zones = zones;
+    }
+
+    /// Upstream servers to use for `qname`: the longest matching FWD zone wins.
+    pub fn upstreams_for(&self, qname: &str) -> Vec<SocketAddr> {
+        let q = qname.trim_end_matches('.').to_ascii_lowercase();
+        let mut best: Option<(usize, &Vec<SocketAddr>)> = None;
+        for (zone, match_subdomain, servers) in &self.forward_zones {
+            let z = zone.trim_matches('.').to_ascii_lowercase();
+            if z.is_empty() || servers.is_empty() {
+                continue;
+            }
+            let hit = q == z || (*match_subdomain && q.ends_with(&format!(".{z}")));
+            if hit && best.is_none_or(|(len, _)| z.len() > len) {
+                best = Some((z.len(), servers));
+            }
+        }
+        match best {
+            Some((_, servers)) => servers.clone(),
+            None => self.upstreams.clone(),
         }
     }
 
@@ -523,6 +572,16 @@ impl DnsResolver {
         {
             return Some(build_ip_response(query_pkt, &q, IpAddr::V6(v6), 300));
         }
+        if q.qtype == QTYPE_A && !self.regex_static.is_empty() {
+            let hit = self
+                .regex_static
+                .iter()
+                .find(|(pat, _)| ros_pattern_matches(pat, &q.qname))
+                .map(|(_, ip)| *ip);
+            if let Some(v4) = hit {
+                return Some(build_ip_response(query_pkt, &q, IpAddr::V4(v4), 300));
+            }
+        }
 
         // 2. Adlist sinkhole (0.0.0.0 / ::)
         let paused = self.adlist_paused_until.is_some_and(|t| now < t);
@@ -619,7 +678,10 @@ async fn resolve_with_upstream(
     }
     let upstreams = {
         let guard = resolver.lock().expect("dns resolver mutex poisoned");
-        guard.upstreams.clone()
+        match parse_query(&query) {
+            Some(q) => guard.upstreams_for(&q.qname),
+            None => guard.upstreams.clone(),
+        }
     };
     for upstream in upstreams {
         if let Ok(up_sock) = UdpSocket::bind("0.0.0.0:0").await
@@ -846,5 +908,55 @@ mod tests {
             drop(cli);
             srv.await.unwrap().unwrap();
         });
+    }
+
+    #[test]
+    fn routeros_regexp_patterns_match_expected() {
+        assert!(ros_pattern_matches(
+            r"(^|.*\.)mikrotik\.com$",
+            "foo.mikrotik.com"
+        ));
+        assert!(ros_pattern_matches(
+            r"(^|.*\.)mikrotik\.com$",
+            "mikrotik.com"
+        ));
+        assert!(ros_pattern_matches(
+            r"^.*\.mikrotik\.com$",
+            "foo.mikrotik.com"
+        ));
+        assert!(ros_pattern_matches(
+            r"^.*\.mikrotik\.com$",
+            "a.b.mikrotik.com"
+        ));
+        assert!(!ros_pattern_matches(r"^.*\.mikrotik\.com$", "mikrotik.com"));
+        assert!(!ros_pattern_matches(
+            r"(^|.*\.)mikrotik\.com$",
+            "notmikrotik.com"
+        ));
+        assert!(ros_pattern_matches(r".*\.example\.net$", "x.example.net"));
+        assert!(
+            !ros_pattern_matches(r"(", "whatever.com"),
+            "invalid regexp must not match"
+        );
+    }
+
+    #[test]
+    fn forward_zone_uses_longest_suffix() {
+        let a: SocketAddr = "192.0.2.1:53".parse().unwrap();
+        let b: SocketAddr = "192.0.2.2:53".parse().unwrap();
+        let mut r = DnsResolver {
+            upstreams: vec!["192.0.2.9:53".parse().unwrap()],
+            ..Default::default()
+        };
+        r.set_forward_zones(vec![
+            ("example.com".into(), true, vec![a]),
+            ("sub.example.com".into(), true, vec![b]),
+        ]);
+        assert_eq!(r.upstreams_for("host.sub.example.com"), vec![b]);
+        assert_eq!(r.upstreams_for("example.com"), vec![a]);
+        assert_eq!(
+            r.upstreams_for("other.org"),
+            vec!["192.0.2.9:53".parse::<SocketAddr>().unwrap()]
+        );
     }
 }

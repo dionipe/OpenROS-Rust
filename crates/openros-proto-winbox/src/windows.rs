@@ -1714,17 +1714,11 @@ pub(crate) fn handle_address_lists<B: SystemBackend>(
                 let mut o = M2Message::new();
                 o.add_u32(STD_ID, stable_obj_id(&e.id));
                 o.add_string(STD_NAME, &e.list);
-                if let Some((std::net::IpAddr::V4(ip), pfx)) =
-                    openros_model::Value::parse_cidr(&e.address)
-                {
-                    o.add_u32(0x03, ipv4_to_le_u32(ip));
-                    o.add_u32(0x04, prefix_to_mask_le(pfx));
-                } else if let Ok(ip) = Ipv4Addr::from_str(&e.address) {
-                    o.add_u32(0x03, ipv4_to_le_u32(ip));
-                    o.add_u32(0x04, prefix_to_mask_le(32));
-                } else {
-                    o.add_string(0x08, &e.address);
-                }
+                // WinBox schema [20,35] Address is a union: network fields (u3 address +
+                // maskid u4) or string s8. The network pair rendered CIDR entries as ranges in
+                // WinBox 4, so send the stored address string (WinBox displays it verbatim;
+                // decoder also accepts both binary fields and s8).
+                o.add_string(0x08, &e.address);
                 o.add_bool(STD_DISABLED, e.disabled);
                 if !e.comment.is_empty() {
                     o.add_string(STD_COMMENT, &e.comment);
@@ -14047,7 +14041,7 @@ fn apply_update_fields_from_msg(
     }
 }
 
-pub(crate) fn handle_system_package_update<B: SystemBackend>(
+pub(crate) fn handle_system_package_update<B: SystemBackend + 'static>(
     session: &SessionState,
     msg: &M2Message,
     cmd: u32,
@@ -14071,75 +14065,131 @@ pub(crate) fn handle_system_package_update<B: SystemBackend>(
             encode_package_update_reply(msg, &st)
         }
         4 => {
-            // Check For Updates
-            let mut st = {
+            // Check For Updates (non-blocking background thread; live pushes via [24, 24] subscription)
+            let (mut st, username) = {
                 let mut g = engine.lock().expect("engine mutex poisoned");
                 let mut st = g.package_update_state();
                 apply_update_fields_from_msg(msg, &mut st);
                 let _ = g.save_package_update_state(&st);
-                st
+                (st, session.username.clone())
             };
-            if let Err(e) = openros_engine::packages::check_for_updates(&mut st) {
-                st.state = 0;
-                st.status = if e.starts_with("ERROR:") {
-                    e
-                } else {
-                    format!("ERROR: {e}")
-                };
-            }
-            {
-                let mut g = engine.lock().expect("engine mutex poisoned");
-                let _ = g.save_package_update_state(&st);
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if openros_engine::packages::begin_update_job(Arc::clone(&cancel)) {
+                st.status = "finding out latest version...".into();
+                {
+                    let mut g = engine.lock().expect("engine mutex poisoned");
+                    let _ = g.save_package_update_state(&st);
+                }
+                let eng = Arc::clone(engine);
+                let mut job_st = st.clone();
+                std::thread::spawn(move || {
+                    let _guard = openros_engine::packages::UpdateJobGuard;
+                    let mut on_progress = |s: &openros_engine::packages::PackageUpdateState| {
+                        let mut g = eng.lock().expect("engine mutex poisoned");
+                        let _ = g.save_package_update_state(s);
+                    };
+                    if let Err(e) = openros_engine::packages::check_for_updates_with_progress(
+                        &mut job_st,
+                        &mut on_progress,
+                    ) {
+                        job_st.state = 0;
+                        job_st.status = if e.starts_with("ERROR:") {
+                            e
+                        } else {
+                            format!("ERROR: {e}")
+                        };
+                    }
+                    let mut g = eng.lock().expect("engine mutex poisoned");
+                    let _ = g.save_package_update_state(&job_st);
+                    g.record_log("system,info", format!("{username}: {}", job_st.status));
+                });
             }
             encode_package_update_reply(msg, &st)
         }
-        1 => {
-            // Download
-            let (paths, mut st) = {
+        1 | 3 => {
+            // Download (1) or Download & Install (3) — non-blocking with live progress pushes
+            let auto_install = cmd == 3;
+            let (paths, mut st, username) = {
                 let mut g = engine.lock().expect("engine mutex poisoned");
                 let mut st = g.package_update_state();
                 apply_update_fields_from_msg(msg, &mut st);
                 let _ = g.save_package_update_state(&st);
-                (g.package_paths(), st)
+                (g.package_paths(), st, session.username.clone())
             };
-            let res = openros_engine::packages::download_update(&paths, &mut st);
-            {
-                let mut g = engine.lock().expect("engine mutex poisoned");
-                let _ = g.save_package_update_state(&st);
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if openros_engine::packages::begin_update_job(Arc::clone(&cancel)) {
+                st.state = 2;
+                st.status = "starting download...".into();
+                {
+                    let mut g = engine.lock().expect("engine mutex poisoned");
+                    let _ = g.save_package_update_state(&st);
+                }
+                let eng = Arc::clone(engine);
+                let mut job_st = st.clone();
+                std::thread::spawn(move || {
+                    let _guard = openros_engine::packages::UpdateJobGuard;
+                    let mut last_save =
+                        std::time::Instant::now() - std::time::Duration::from_secs(1);
+                    let mut last_state = job_st.state;
+                    let mut on_progress = |s: &openros_engine::packages::PackageUpdateState| {
+                        let phase_changed =
+                            s.state != last_state || !s.status.starts_with("downloading:");
+                        if phase_changed
+                            || last_save.elapsed() >= std::time::Duration::from_millis(500)
+                        {
+                            last_save = std::time::Instant::now();
+                            last_state = s.state;
+                            let mut g = eng.lock().expect("engine mutex poisoned");
+                            let _ = g.save_package_update_state(s);
+                        }
+                    };
+                    let res = openros_engine::packages::download_update_with_progress(
+                        &paths,
+                        &mut job_st,
+                        Some(&cancel),
+                        &mut on_progress,
+                    );
+                    let mut g = eng.lock().expect("engine mutex poisoned");
+                    let _ = g.save_package_update_state(&job_st);
+                    match res {
+                        Ok(_) if auto_install => {
+                            if let Err(e) = g.execute("/system package update install", &username) {
+                                job_st.state = 0;
+                                job_st.status = format!("ERROR: {e}");
+                                let _ = g.save_package_update_state(&job_st);
+                            }
+                        }
+                        Ok(_) => {
+                            g.record_log("system,info", format!("{username}: {}", job_st.status));
+                        }
+                        Err(e) => {
+                            if e != "Cancelled" {
+                                job_st.status = if e.starts_with("ERROR:") {
+                                    e
+                                } else {
+                                    format!("ERROR: {e}")
+                                };
+                                let _ = g.save_package_update_state(&job_st);
+                            }
+                            g.record_log(
+                                "system,warning",
+                                format!("{username}: {}", job_st.status),
+                            );
+                        }
+                    }
+                });
             }
-            match res {
-                Ok(_) => encode_package_update_reply(msg, &st),
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
-            }
+            encode_package_update_reply(msg, &st)
         }
         2 => {
-            // Cancel
+            // Cancel active background update/download job
+            let _ = openros_engine::packages::cancel_active_update_job();
             let mut g = engine.lock().expect("engine mutex poisoned");
             let mut st = g.package_update_state();
             st.state = 0;
             st.status = "Cancelled".into();
             let _ = g.save_package_update_state(&st);
             encode_package_update_reply(msg, &st)
-        }
-        3 => {
-            // Download & Install
-            let (paths, mut st) = {
-                let mut g = engine.lock().expect("engine mutex poisoned");
-                let mut st = g.package_update_state();
-                apply_update_fields_from_msg(msg, &mut st);
-                let _ = g.save_package_update_state(&st);
-                (g.package_paths(), st)
-            };
-            let res = openros_engine::packages::download_update(&paths, &mut st);
-            let mut g = engine.lock().expect("engine mutex poisoned");
-            let _ = g.save_package_update_state(&st);
-            match res {
-                Ok(_) => match g.execute("/system package update install", &session.username) {
-                    Ok(_) => encode_package_update_reply(msg, &st),
-                    Err(e) => error_reply(msg, ERR_FAILED, &e),
-                },
-                Err(e) => error_reply(msg, ERR_FAILED, &e),
-            }
         }
         5 => {
             // Apply Changes (reboot to apply staged .orospkg and scheduled enable/disable/uninstall)
@@ -14522,6 +14572,7 @@ fn encode_traffic_monitor_obj(
 }
 
 pub(crate) fn handle_traffic_monitor<B: SystemBackend>(
+    session: &SessionState,
     msg: &M2Message,
     cmd: u32,
     engine: &Arc<Mutex<Engine<B>>>,
@@ -14628,6 +14679,10 @@ pub(crate) fn handle_traffic_monitor<B: SystemBackend>(
             if let Some(c) = msg.get_text(STD_COMMENT) {
                 fields.insert("comment".into(), c);
             }
+            // Stamp/re-stamp `owner` to the authenticated WinBox session user on both add & edit
+            // so WinBox-created rules execute in the daemon and a `write` user editing an
+            // `admin`-created rule never inherits `admin` privileges.
+            fields.insert("owner".into(), session.username.clone());
 
             if cmd == STD_ADD {
                 match g.add_generic_entry(TABLE, fields) {

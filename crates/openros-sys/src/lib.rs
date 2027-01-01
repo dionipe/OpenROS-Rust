@@ -6,7 +6,9 @@
 //! - Future alternative OS backends (e.g., FreeBSD) without touching the engine.
 
 pub mod ethtool_sfp;
+pub mod i2c;
 pub mod linux;
+pub mod wwan;
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
@@ -86,6 +88,10 @@ pub struct RouteRecord {
     pub blackhole: bool,
     #[serde(default)]
     pub dynamic: bool,
+    /// Origin of a kernel route as a RouterOS-style label (`bgp`, `connect`, `dhcp`, ...).
+    /// Empty for routes configured through OpenROS.
+    #[serde(default)]
+    pub protocol: String,
     pub disabled: bool,
     pub comment: String,
 }
@@ -938,6 +944,15 @@ pub struct DnsStaticRecord {
     pub record_type: String,
     pub disabled: bool,
     pub comment: String,
+    /// RouterOS `type=FWD` forward-zone target: name of an entry in `/ip dns forwarders`.
+    #[serde(default)]
+    pub forward_to: String,
+    /// RouterOS `match-subdomain=yes` for FWD entries.
+    #[serde(default)]
+    pub match_subdomain: bool,
+    /// RouterOS `regexp=` pattern for regex-matched static entries.
+    #[serde(default)]
+    pub regexp: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1359,6 +1374,21 @@ pub trait SystemBackend: Send {
         record_type: String,
         comment: String,
     ) -> Result<String, String>;
+    /// RouterOS-extended static entry: `type=FWD` with `forward-to`/`match-subdomain`, or `regexp=`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_dns_static_ex(
+        &mut self,
+        name: String,
+        address: String,
+        record_type: String,
+        comment: String,
+        forward_to: String,
+        match_subdomain: bool,
+        regexp: String,
+    ) -> Result<String, String> {
+        let _ = (forward_to, match_subdomain, regexp);
+        self.add_dns_static(name, address, record_type, comment)
+    }
     fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String>;
     fn set_dns_static(
         &mut self,
@@ -1911,6 +1941,26 @@ impl SystemBackend for Box<dyn SystemBackend> {
     ) -> Result<String, String> {
         (**self).add_dns_static(name, address, record_type, comment)
     }
+    fn add_dns_static_ex(
+        &mut self,
+        name: String,
+        address: String,
+        record_type: String,
+        comment: String,
+        forward_to: String,
+        match_subdomain: bool,
+        regexp: String,
+    ) -> Result<String, String> {
+        (**self).add_dns_static_ex(
+            name,
+            address,
+            record_type,
+            comment,
+            forward_to,
+            match_subdomain,
+            regexp,
+        )
+    }
     fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_dns_static(id_or_index)
     }
@@ -2030,13 +2080,13 @@ fn default_user_groups() -> Vec<BTreeMap<String, String>> {
         (
             "*G1",
             "full",
-            "local,ssh,reboot,read,write,policy,test,winbox,password,web,sensitive,api,rest-api",
+            "local,ssh,ftp,reboot,read,write,policy,test,winbox,password,web,sensitive,api,rest-api",
             "Full administrative access",
         ),
         (
             "*G2",
             "write",
-            "local,ssh,reboot,read,write,test,winbox,password,web,api,rest-api",
+            "local,ssh,ftp,reboot,read,write,test,winbox,password,web,api,rest-api",
             "Read/write network configuration",
         ),
         (
@@ -3495,6 +3545,7 @@ impl SystemBackend for MockBackend {
             distance,
             blackhole: is_blackhole,
             dynamic: false,
+            protocol: String::new(),
             disabled: false,
             comment,
         });
@@ -4375,11 +4426,45 @@ impl SystemBackend for MockBackend {
         record_type: String,
         comment: String,
     ) -> Result<String, String> {
-        if name.trim().is_empty() {
-            return Err("DNS static name cannot be empty".into());
-        }
-        if IpAddr::from_str(&address).is_err() {
-            return Err(format!("invalid DNS static address '{address}'"));
+        self.add_dns_static_ex(
+            name,
+            address,
+            record_type,
+            comment,
+            String::new(),
+            false,
+            String::new(),
+        )
+    }
+
+    fn add_dns_static_ex(
+        &mut self,
+        name: String,
+        address: String,
+        record_type: String,
+        comment: String,
+        forward_to: String,
+        match_subdomain: bool,
+        regexp: String,
+    ) -> Result<String, String> {
+        let is_fwd = record_type.eq_ignore_ascii_case("FWD");
+        if is_fwd {
+            if forward_to.trim().is_empty() {
+                return Err("FWD static record requires forward-to".into());
+            }
+            if name.trim().is_empty() && regexp.trim().is_empty() {
+                return Err("DNS static name cannot be empty".into());
+            }
+        } else {
+            if name.trim().is_empty() && regexp.trim().is_empty() {
+                return Err("DNS static name cannot be empty".into());
+            }
+            if !regexp.trim().is_empty() && regex::Regex::new(&regexp).is_err() {
+                return Err(format!("invalid regexp '{regexp}'"));
+            }
+            if IpAddr::from_str(&address).is_err() {
+                return Err(format!("invalid DNS static address '{address}'"));
+            }
         }
         let id = self.alloc_id();
         self.dns_static.push(DnsStaticRecord {
@@ -4389,6 +4474,9 @@ impl SystemBackend for MockBackend {
             record_type,
             disabled: false,
             comment,
+            forward_to,
+            match_subdomain,
+            regexp,
         });
         Ok(id)
     }

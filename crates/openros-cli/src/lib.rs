@@ -7,6 +7,8 @@
 //! - **Ctrl+X** Safe Mode toggle (`safe-mode take` / `safe-mode release`)
 //! - Persistent command history & search (`Ctrl+R`)
 
+pub mod pager;
+
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, IsTerminal, Write};
@@ -110,6 +112,13 @@ pub fn format_colored_candidate(candidate: &str) -> String {
             | "save"
             | "load"
             | "verify"
+            | "scan"
+            | "get"
+            | "dump"
+            | "m2-power"
+            | "monitor"
+            | "fcc-unlock"
+            | "m2-power-on"
     ) {
         format!("{MAGENTA_BOLD}{candidate}{RESET}")
     } else {
@@ -427,6 +436,14 @@ pub trait CliSession {
         Vec::new()
     }
     fn execute_line(&mut self, line: &str) -> Result<String, String>;
+    /// Optional hook for streaming live progress during `/system package update ...`.
+    fn execute_package_update_stream(
+        &mut self,
+        _action: &str,
+        _stdout: &mut io::Stdout,
+    ) -> Option<io::Result<()>> {
+        None
+    }
 }
 
 struct LocalSession<'a, B: SystemBackend> {
@@ -465,6 +482,19 @@ impl<B: SystemBackend> CliSession for LocalSession<'_, B> {
     fn execute_line(&mut self, line: &str) -> Result<String, String> {
         let out = execute_cli_line(&mut self.vm, self.engine, &mut self.ctx, line, &self.user)?;
         Ok(out.text)
+    }
+
+    fn execute_package_update_stream(
+        &mut self,
+        action: &str,
+        stdout: &mut io::Stdout,
+    ) -> Option<io::Result<()>> {
+        Some(run_local_update_with_progress(
+            self.engine,
+            &self.user,
+            action,
+            stdout,
+        ))
     }
 }
 
@@ -1030,6 +1060,52 @@ fn parameters_for(menu: &MenuSpec, verb: &str) -> Vec<&'static str> {
             vec!["name", "interval", "on-event", "disabled", "comment"]
         }
         ("system/backup", "save" | "load" | "verify") => vec!["name", "password"],
+        ("system/i2c", "m2-power") => vec![
+            "action",
+            "profile",
+            "bus",
+            "address",
+            "mask",
+            "active-low",
+            "config-reg",
+            "output-reg",
+            "value",
+            "reset-pulse-ms",
+            "settle-ms",
+            "pci-rescan",
+            "enabled",
+            "persist",
+        ],
+        ("system/i2c", _) => vec![
+            "bus", "address", "register", "value", "mode", "first", "last", "start", "end",
+        ],
+        ("interface/lte", "set" | "enable" | "disable" | "monitor" | "fcc-unlock") => vec![
+            "numbers",
+            "name",
+            "apn-profile",
+            "disabled",
+            "auto-fcc-unlock",
+        ],
+        ("interface/lte", "m2-power-on") => vec![
+            "profile",
+            "bus",
+            "address",
+            "mask",
+            "active-low",
+            "reset-pulse-ms",
+            "settle-ms",
+            "pci-rescan",
+        ],
+        ("interface/lte/apn", "add" | "set") => vec![
+            "name",
+            "apn",
+            "ip-type",
+            "authentication",
+            "user",
+            "password",
+            "use-peer-dns",
+            "add-default-route",
+        ],
         ("user", "add" | "set") => vec!["name", "group", "password", "disabled", "comment"],
         ("user/group", "add" | "set") => vec!["name", "policy", "comment"],
         ("tool/ping", _) => vec!["address", "count", "size", "interface"],
@@ -1053,7 +1129,11 @@ fn values_for(menu_path: &str, key: &str, interfaces: &[String]) -> Vec<String> 
         | "add-default-route"
         | "use-peer-dns"
         | "vlan-filtering"
-        | "preemption-mode" => {
+        | "preemption-mode"
+        | "active-low"
+        | "pci-rescan"
+        | "persist"
+        | "auto-fcc-unlock" => {
             vec!["yes".into(), "no".into()]
         }
         "protocol-mode" if menu_path == "interface/bridge" => {
@@ -1077,6 +1157,28 @@ fn values_for(menu_path: &str, key: &str, interfaces: &[String]) -> Vec<String> 
             ]
         }
         "mode" if menu_path == "system/ntp/client" => vec!["unicast".into()],
+        "mode" if menu_path == "system/i2c" => vec!["b".into(), "c".into(), "w".into()],
+        "action" if menu_path == "system/i2c" => vec![
+            "discover".into(),
+            "off".into(),
+            "on".into(),
+            "save".into(),
+            "status".into(),
+        ],
+        "profile" if menu_path == "system/i2c" || menu_path == "interface/lte" => vec![
+            "custom".into(),
+            "pca9534".into(),
+            "pca9535".into(),
+            "pcf8574".into(),
+            "tca9534".into(),
+            "tca9535".into(),
+        ],
+        "ip-type" if menu_path == "interface/lte/apn" => {
+            vec!["ipv4".into(), "ipv4v6".into(), "ipv6".into()]
+        }
+        "authentication" if menu_path == "interface/lte/apn" => {
+            vec!["chap".into(), "none".into(), "pap".into()]
+        }
         "kind" if menu_path == "queue/type" => vec![
             "bfifo".into(),
             "cake".into(),
@@ -1678,6 +1780,111 @@ pub fn run_interactive<B: SystemBackend>(engine: &mut Engine<B>, user: &str) -> 
     run_interactive_session(&mut session)
 }
 
+/// Execute `/system package update check-for-updates|download|install` directly against a
+/// local `Engine` while printing live progress updates to `stdout` (using `\r` on TTY).
+fn run_local_update_with_progress<B: SystemBackend>(
+    engine: &mut Engine<B>,
+    user: &str,
+    action: &str,
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    let is_tty = stdout.is_terminal();
+    let paths = engine.package_paths();
+    let mut st = engine.package_update_state();
+    let mut last_line = String::new();
+    let mut on_progress = |s: &openros_engine::packages::PackageUpdateState| {
+        if s.status != last_line {
+            last_line = s.status.clone();
+            if is_tty && s.status.starts_with("downloading:") {
+                let _ = write!(stdout, "\r  status: {}\x1b[K", s.status);
+            } else {
+                if is_tty && s.state == 0 {
+                    let _ = writeln!(stdout);
+                }
+                let _ = writeln!(stdout, "  status: {}", s.status);
+            }
+            let _ = stdout.flush();
+        }
+    };
+    if action == "check" {
+        match openros_engine::packages::check_for_updates_with_progress(&mut st, &mut on_progress) {
+            Ok(_) => {
+                let _ = engine.save_package_update_state(&st);
+                writeln!(
+                    stdout,
+                    "  installed-version: {}\n     latest-version: {}",
+                    st.installed_version, st.latest_version
+                )?;
+            }
+            Err(e) => {
+                let _ = engine.save_package_update_state(&st);
+                writeln!(stdout, "{RED_BOLD}error:{RESET} {e}")?;
+            }
+        }
+    } else {
+        let auto_install = action == "install";
+        let res = openros_engine::packages::download_update_with_progress(
+            &paths,
+            &mut st,
+            None,
+            &mut on_progress,
+        );
+        let _ = engine.save_package_update_state(&st);
+        if is_tty {
+            writeln!(stdout)?;
+        }
+        match res {
+            Ok(p) if auto_install => {
+                writeln!(stdout, "staged: {}", p.display())?;
+                match engine.execute("/system package update install", user) {
+                    Ok(out) => write!(stdout, "{}", out.text)?,
+                    Err(e) => writeln!(stdout, "{RED_BOLD}error:{RESET} {e}")?,
+                }
+            }
+            Ok(p) => {
+                writeln!(stdout, "staged: {}", p.display())?;
+            }
+            Err(e) => {
+                writeln!(stdout, "{RED_BOLD}error:{RESET} {e}")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Split the RouterOS `without-paging` flag off a command line.
+/// Returns the line to execute and whether long output may be paged.
+pub fn split_without_paging(line: &str) -> (String, bool) {
+    if !line.split_whitespace().any(|t| t == "without-paging") {
+        return (line.to_string(), true);
+    }
+    let stripped: Vec<&str> = line
+        .split_whitespace()
+        .filter(|t| *t != "without-paging")
+        .collect();
+    (stripped.join(" "), false)
+}
+
+/// Write command output to an interactive terminal, paging it RouterOS-style when it is
+/// longer than one screen. `dims` is the terminal `(columns, rows)`.
+fn write_paged(
+    stdout: &mut io::Stdout,
+    text: &str,
+    dims: Option<(usize, usize)>,
+    paging: bool,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    if paging
+        && let Some((cols, rows)) = dims
+        && let Some(mut keys) = pager::RawKeys::enter()
+    {
+        let (rows, cols) = pager::effective_size(rows, cols, || keys.query_size(&mut *stdout));
+        return pager::page_output(stdout, text, rows, cols, &mut || keys.read_key());
+    }
+    let _ = (dims, paging);
+    write!(stdout, "{text}")
+}
+
 pub fn run_interactive_session<S: CliSession>(session: &mut S) -> io::Result<()> {
     let stdin = io::stdin();
     if !stdin.is_terminal() {
@@ -1742,6 +1949,16 @@ pub fn run_interactive_session<S: CliSession>(session: &mut S) -> io::Result<()>
                     let _ = rl.add_history_entry(trimmed);
                 }
                 if session.backend_label() != "mock"
+                    && let Some(action) = openros_engine::packages::parse_update_stream_action(
+                        trimmed,
+                        &session.current_context(),
+                    )
+                    && let Some(res) = session.execute_package_update_stream(action, &mut stdout)
+                {
+                    res?;
+                    continue;
+                }
+                if session.backend_label() != "mock"
                     && let Some((program, args)) =
                         parse_streaming_command(trimmed, &session.current_context())
                 {
@@ -1761,10 +1978,11 @@ pub fn run_interactive_session<S: CliSession>(session: &mut S) -> io::Result<()>
                     }
                     continue;
                 }
-                match session.execute_line(trimmed) {
+                let (cmd, paging) = split_without_paging(trimmed);
+                match session.execute_line(&cmd) {
                     Ok(text) => {
                         if !text.is_empty() {
-                            write!(stdout, "{text}")?;
+                            write_paged(&mut stdout, &text, rl.dimensions(), paging)?;
                         }
                     }
                     Err(err) => writeln!(stdout, "{RED_BOLD}error:{RESET} {err}")?,
@@ -1847,6 +2065,21 @@ mod tests {
     use std::io::Cursor;
 
     #[test]
+    fn without_paging_flag_is_removed_from_the_command() {
+        assert_eq!(
+            split_without_paging("/ip route print without-paging"),
+            ("/ip route print".to_string(), false)
+        );
+        assert_eq!(
+            split_without_paging("/ip route print where dst-address~\"10.\""),
+            (
+                "/ip route print where dst-address~\"10.\"".to_string(),
+                true
+            )
+        );
+    }
+
+    #[test]
     fn interactive_session_runs_commands_and_exits() {
         let mut engine = Engine::new(MockBackend::new());
         let script = "/sys id set name=edge1\n/sys id pr\nbadcmd\nquit\n";
@@ -1906,6 +2139,39 @@ mod tests {
         let (_, actions) =
             complete_line_with_context("/ip/firewall/nat add action=m", &[], &ifaces);
         assert_eq!(actions, vec!["masquerade".to_string()]);
+
+        // System I2C/SMBus completion (verbs, parameters, and mode/m2-power values)
+        let (_, i2c_params) = complete_line_with_context("/system/i2c get ", &[], &ifaces);
+        assert!(i2c_params.contains(&"bus=".to_string()));
+        assert!(i2c_params.contains(&"address=".to_string()));
+        assert!(i2c_params.contains(&"register=".to_string()));
+        assert!(i2c_params.contains(&"mode=".to_string()));
+        let (_, i2c_modes) = complete_line_with_context("/system/i2c get mode=", &[], &ifaces);
+        assert_eq!(
+            i2c_modes,
+            vec!["b".to_string(), "c".to_string(), "w".to_string()]
+        );
+        let (_, m2_actions) =
+            complete_line_with_context("/system/i2c m2-power action=", &[], &ifaces);
+        assert!(m2_actions.contains(&"discover".to_string()));
+        assert!(m2_actions.contains(&"on".to_string()));
+        let (_, m2_profiles) =
+            complete_line_with_context("/system/i2c m2-power profile=p", &[], &ifaces);
+        assert!(m2_profiles.contains(&"pca9534".to_string()));
+        assert!(m2_profiles.contains(&"pcf8574".to_string()));
+
+        // 4G/5G LTE & APN tab completion
+        let (_, lte_verbs) = complete_line_with_context("/interface/lte f", &[], &ifaces);
+        assert_eq!(lte_verbs, vec!["fcc-unlock".to_string()]);
+        let (_, apn_params) = complete_line_with_context("/interface/lte/apn add ", &[], &ifaces);
+        assert!(apn_params.contains(&"apn=".to_string()));
+        assert!(apn_params.contains(&"ip-type=".to_string()));
+        let (_, apn_ips) =
+            complete_line_with_context("/interface/lte/apn add ip-type=", &[], &ifaces);
+        assert_eq!(
+            apn_ips,
+            vec!["ipv4".to_string(), "ipv4v6".to_string(), "ipv6".to_string()]
+        );
 
         // Syntax highlighting applies ANSI colors to menus, verbs, params, and invalid tokens
         let hi = highlight_routeros_line("/ip/address add interface=ether1", &[]);

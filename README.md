@@ -4,7 +4,7 @@
 
 [![Website](https://img.shields.io/badge/Website-dionipe.github.io%2FOpenROS--Rust-F27A35?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust)
 [![Documentation](https://img.shields.io/badge/Dokumentasi%20%2F%20User%20Guide-docs.html-1F1917?style=for-the-badge)](https://dionipe.github.io/OpenROS-Rust/docs.html)
-[![Release](https://img.shields.io/badge/Release-v0.8.5-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
+[![Release](https://img.shields.io/badge/Release-v0.8.15-F27A35?style=for-the-badge)](https://github.com/dionipe/OpenROS-Rust/releases/latest)
 
 **OpenROS-Rust** is a high-performance, memory-safe RouterOS-compatible network operating system written in **Rust**, targeting **Linux 7.3 LTS** (with an OS-abstraction layer in `openros-sys` so alternative backends such as FreeBSD can be added cleanly). It is inspired by and compatible with [PawanOsman/OpenROS](https://github.com/PawanOsman/OpenROS), and includes adapted schema data and a disk-creation script under the MIT License (see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 
@@ -21,7 +21,55 @@
 - **RouterOS-Compatible UX**: Hierarchical command menus (`/ip address`, `/interface`, `/interface bridge`, `/interface vlan`, `/ip route`, `/ip firewall`, `/routing bgp`, `/mpls ldp`, `/system identity`, etc.), prefix abbreviation (`/ip add pr`), `[find ...]` queries, Safe Mode with transactional rollback, undo/redo history, WinBox 4 (`8291`), WebFig + HTTPS REST API, and RouterOS binary sentence API (`8728`/`8729`).
 - **Modern Linux 7.3 LTS Data Plane**: Native Netlink (`rtnetlink`), `nftables`, WireGuard, **Hybrid Routing (BIRD 3 + FRR MPLS/LDP/OSPF)**, strongSwan IPsec, deterministic `ether1`/`ether2` port naming, and **eBPF/XDP** fast-path forwarding (FastTrack).
 
-## What's New (`v0.6.x`–`v0.8.5`)
+## What's New (`v0.6.x`–`v0.8.15`)
+
+- **WinBox 4 Interface List Members, `/ip service` Available From & Address-List CIDR Display (`v0.8.15`, Package-Only — PR [#33](https://github.com/dionipe/OpenROS-Rust/pull/33), [#34](https://github.com/dionipe/OpenROS-Rust/pull/34) & [#35](https://github.com/dionipe/OpenROS-Rust/pull/35), by @rizkybs70)**:
+  - **Interface List Members (`[20, 91]`, PR [#33](https://github.com/dionipe/OpenROS-Rust/pull/33))**: Added WinBox `list`/`add`/`remove`/`move` handlers with 1-based enum IDs and stable fallback IDs for legacy `*FFFFFFFF`/`0` sentinel rows, plus WebFig Interface List edit & Member tabs.
+  - **`/ip service` Available From (`[68, 1]`, PR [#34](https://github.com/dionipe/OpenROS-Rust/pull/34))**: Encoded/decoded `M6` IPv4 CIDR, IPv6 prefix, and bare host lists including the cleared-field marker (`0x00FF_0014`).
+  - **Firewall Address-List CIDR Display (PR [#35](https://github.com/dionipe/OpenROS-Rust/pull/35))**: Sent entries via the `s8` string branch so WinBox 4 displays CIDRs verbatim (`172.18.0.0/24`) instead of mask ranges.
+
+- **RouterOS-Style Terminal Pager (`v0.8.14`, Package-Only — PR [#32](https://github.com/dionipe/OpenROS-Rust/pull/32), by @arunnurhuda)**:
+  - **Interactive Pager (`-- [Q quit|D dump|up|down]`)**: Added a unified pager across **CLI/SSH**, **WinBox Terminal**, and **WebFig Terminal** supporting `Space`/`PgDn`, `Enter`/`Down`, `Up`, `PgUp`/`b`, `D`, `Q`/`Esc`/`Ctrl+C`, wrapped/ANSI-aware line counting, and the `without-paging` flag.
+  - **Live Stream Bypass & SSH PTY Sizing**: Added `X-OpenROS-Live: 1` on `/rest/exec/stream` so live commands (`ping`, `torch`, downloads) keep scrolling without paging, plus `24x80` / cursor-query fallback when SSH PTY reports `0x0`.
+
+- **BGP Dynamic Route Flags, Filter Dropdowns, Session Filters & RTBH Blackhole (`v0.8.13`, Package-Only — PR [#31](https://github.com/dionipe/OpenROS-Rust/pull/31), by @arunnurhuda)**:
+  - **Accurate WinBox Route Protocol Flags (`0x112`)**: Added `protocol` to `RouteRecord` (`#[serde(default)]`), `classify_route_protocol()`, and `route_kind_code()` so BIRD/BGP routes display as **`DAb`** (dynamic BGP) instead of `AS` (static).
+  - **RTBH Blackhole Rendering**: `accept` rules with `set blackhole yes`/`=yes`/`true` in the `then` branch now render `dest = RTD_BLACKHOLE;` in BIRD 3.
+  - **Humanized BGP Session Filters & WinBox Chain Dropdown (`[44, 80]`)**: Mapped internal `oros_chain_*` identifiers back to configured chain names in WinBox & WebFig BGP Sessions, hid BIRD defaults (`REJECT`/`ACCEPT`), and added `handle_routing_filter_chains` to populate WinBox Input/Output Filter dropdowns.
+
+- **WinBox Traffic Monitor `owner` Hardening & Unique IPv4 Address IDs (`v0.8.12`, Package-Only — PR [#29](https://github.com/dionipe/OpenROS-Rust/pull/29) & PR [#30](https://github.com/dionipe/OpenROS-Rust/pull/30))**:
+  - **WinBox `Traffic Monitor` & CLI `enable` `owner` Enforcement (PR [#29](https://github.com/dionipe/OpenROS-Rust/pull/29), by @bembenk18)**: Stamped `owner = session.username` on WinBox `Traffic Monitor` (`[20, 49]`) `STD_ADD`/`STD_SET` and updated `owner = actor` on CLI `enable` across `system/scheduler`, `tool/traffic-monitor`, and `tool/netwatch`.
+  - **Unique Linux IPv4 Address IDs for WinBox (PR [#30](https://github.com/dionipe/OpenROS-Rust/pull/30), by @arunnurhuda)**: Extracted `merge_ipv4_records()` in `openros-sys::linux` to guarantee unique `*D<n>` IDs so `/32` addresses (including P2P `network=` peers) never collide or disappear in WinBox.
+
+- **FTLC Native Helpers, Pure-Rust I2C/SMBus & M.2 Power, 4G/5G WWAN & Lenovo M90n-1 IoT Profile (`v0.8.11`, Package-Only — PR [#28](https://github.com/dionipe/OpenROS-Rust/pull/28), by @wenasong)**:
+  - **FTLC Default Native Helper Pipeline**: Added `native/build-ftlc.sh` / `bench-ftlc.sh` (fallback `ftlc` → `musl-gcc` → `gcc` → `clang`) compiling `openros-romon-tx`, `openros-romon-rx`, `openros-torch-cap`, and `openros-rawio` into static ELF binaries with zero external dependencies.
+  - **Pure-Rust I2C/SMBus & M.2 Power Control**: Added `openros-sys::i2c` (`i2cdev 0.6`, zero `unsafe`), `/system i2c print|scan|get|set|dump|m2-power`, SMBus/hwmon/JC42 sensors in `/system health print`, and boot-time M.2 slot power recovery in `openrosd boot-init`.
+  - **4G/5G WWAN Support**: Added `openros-sys::wwan` + `/interface lte` & `/interface lte apn` (including Sierra EM7430 and Dell DW5821e / Foxconn T77W968), HTTP `GET` guards for `fcc-unlock`/`m2-power-on`, APN `password` redaction, kernel driver config, and optional `qmicli`/`mbimcli`/`usb_modeswitch` bundling.
+  - **Lenovo ThinkCentre M90n-1 Nano IoT Bare-Metal Profile**: Added `image/build-m90n-iot.sh` and `image/m90n-iot/*` (monolithic kernel, Hybrid BIOS/UEFI ISO, USB installer, `.orospkg`).
+  - **Rootless Audit Cache Fallback**: Fixed `OPENROS_RUST_CACHE` fallback in `scripts/cve_kev_audit.py`.
+
+- **Live Package Update Progress & Cancel (`v0.8.10`, Package-Only)**:
+  - **Engine (`openros-engine::packages`)**: Non-blocking `curl` polling with `Content-Length`, bytes downloaded, percentage, speed (`MiB/s`), archive/SHA256 verification states, and global active-job cancellation (`Cancel` / `Ctrl+C`).
+  - **WinBox (`[24, 24]`)**: Check For Updates, Download, and Download & Install run in a background thread without blocking the session loop, pushing live `status`/`state` updates to subscribed windows; `Cancel` stops the active `curl` download immediately.
+  - **WebFig & REST**: Added `System -> Packages -> Check For Updates` tab with channel selector, live progress bar, changelog, and Check/Download/Download & Install/Cancel buttons backed by `GET /rest/system/package/update/status` and `POST /rest/system/package/update/action`.
+  - **SSH / Console / WinBox & Web Terminals**: Live streaming progress output for `/system package update check-for-updates`, `download`, and `install` (`\r` updates on interactive TTYs, streaming HTTP chunks on `/rest/exec/stream`).
+
+- **Event-Script User-Mgmt Lock, Log Masking, Self-Group Lock & Persistent SSH Host Keys (`v0.8.9`, Package-Only — PR [#27](https://github.com/dionipe/OpenROS-Rust/pull/27))**:
+  - **Block `/user` Management in Event Scripts**: `scheduler`, `netwatch`, and `traffic-monitor` now block any statement modifying `/user` or `/user/group` (even when owned by a `full` user) and log a warning. User management is restricted to GUI (WebFig/WinBox), REST API (mutating methods + auth), and interactive terminal.
+  - **Mask Embedded Script Secrets in `/log`**: `redact_command_secrets()` now masks secrets inside quoted script parameters (e.g. `on-event="/user add ... password=***"`) so plaintext passwords never appear in `/log`.
+  - **Prevent Self-Group Downgrade**: Logged-in users cannot change their own `group` (enforced across CLI/WinBox/ROSAPI and REST `PATCH` `403 Forbidden`) and the `group` selector + `Remove` button are locked in WebFig when editing your own account.
+  - **Persistent SSH Host Keys (PR [#27](https://github.com/dionipe/OpenROS-Rust/pull/27), by @idpanyoet)**: Bind-mounts `/rw/etc/dropbear` to `/etc/dropbear` at boot so Dropbear SSH host keys survive reboots.
+
+- **REST API `GET` Read-Only Enforcement (`v0.8.8`, Package-Only)**:
+  - **Prevent CLI Mutations via HTTP `GET`**: Rejected any `/rest/...` `GET` path containing `=` or mutating/action verb segments (`add`, `set`, `unset`, `remove`, `delete`, `enable`, `disable`, `move`, `comment`, `reset`, `reboot`, `shutdown`, etc.) with `405 Method Not Allowed`. Mutations must use `PUT` (create), `POST`/`PATCH` (update), or `DELETE` (remove), closing CSRF/method-safety bypasses via browser URL navigation.
+
+- **Critical Privilege-Escalation Fix in `traffic-monitor` & `netwatch`, plus WinBox `[65]` Log Cleanup (`v0.8.7`, Package-Only)**:
+  - **`traffic-monitor` & `netwatch` `owner` Enforcement**: Fixed a critical privilege escalation where `/tool/traffic-monitor` executed `on-event` hardcoded as `"admin"` (and `/tool/netwatch` ran scripts as `"netwatch"`), allowing a `write`-group user to create a `full`-admin account. Both daemon workers now execute strictly as the entry's real `owner` (fail-closed if empty). CLI generic `add`/`set` and REST `PUT`/`POST`/`PATCH` always overwrite `owner = actor` across `system/scheduler`, `tool/traffic-monitor`, and `tool/netwatch`.
+  - **WinBox 4 Log Spam Fix**: Handled `([65], STD_LIST)` silently to eliminate `winbox: unhandled list to=[65]` spam in `/log`.
+
+- **SSH `pbkdf2_sha256` Double-Hash Fix, WinBox Diagnostic & Log Spam Cleanup (`v0.8.6`, Package-Only)**:
+  - **SSH `/etc/passwd` Sync Fix (`sync_ssh_passwd`)**: Fixed a `v0.8.2` regression where `pbkdf2_sha256$...` password hashes were double-hashed into `/etc/passwd`, causing Dropbear SSH login failures while WebFig succeeded. `protect_user_credentials()` and WebFig/REST login now store an irreversible Linux `$6$` SHA-512 crypt hash in `ssh-hash` (redacted across `/user print`, `/export`, REST `GET`, and ROSAPI) alongside `password` (`pbkdf2_sha256$...`) and `winbox-verifier` — zero plaintext at rest. If `ssh-hash` is missing, SSH is locked with `!` instead of double-hashing.
+  - **WinBox Login Diagnostics & Log Spam Fix**: Updated WinBox failed-login detection from `is_crypt_hash` to `is_stored_password_hash` so users with PBKDF2 hashes missing a `winbox-verifier` get a clear recovery message, and silenced unhandled WinBox 4 probes (`([24, 1], STD_LIST)` and `([65], STD_ITEM_GET | STD_GET)`).
 
 - **Full Security Hardening Release: Scheduler Privilege Fix, Console Login Prompt, ROSAPI Secret Redaction & Policy RBAC (`v0.8.5` — PR [#23](https://github.com/dionipe/OpenROS-Rust/pull/23) + Hardening Audit)**:
   - **Scheduler `owner` Privilege-Escalation Fix (PR [#23](https://github.com/dionipe/OpenROS-Rust/pull/23), by @AASHS25 + REST follow-up)**: Removed `"scheduler"` from the unconditional bypass list in `actor_has_policy()`, stamped/re-stamped `owner = actor` across CLI `add`/`set` **and** REST `PUT`/`POST`/`PATCH /rest/generic/system/scheduler`, and executed scheduled jobs in the daemon strictly under their real `owner`.
@@ -404,9 +452,98 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>BoxPhone</strong><br />
       <a href="https://boxphone.io">boxphone.io</a>
     </td>
-    <td width="25%"></td>
-    <td width="25%"></td>
-    <td width="25%"></td>
+    <td align="center" width="25%">
+      <a href="https://sumopod.com" target="_blank">
+        <img src="sponsor/sumopod.png" alt="SumoPod" height="60" />
+      </a>
+      <br />
+      <strong>SumoPod</strong><br />
+      <a href="https://sumopod.com">sumopod.com</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://maintek.net.id" target="_blank">
+        <img src="sponsor/maintek.png" alt="MAJUIN - PT Maintek Juara Intisolusi" height="60" />
+      </a>
+      <br />
+      <strong>MAJUIN</strong><br />
+      <a href="https://maintek.net.id">maintek.net.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://hosmon.net" target="_blank">
+        <img src="sponsor/hosmon.png" alt="HOSMON.NET" height="60" />
+      </a>
+      <br />
+      <strong>HOSMON.NET</strong><br />
+      <a href="https://hosmon.net">hosmon.net</a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="25%">
+      <a href="https://www.kencengsolusindo.co.id" target="_blank">
+        <img src="sponsor/kencengsolusindo.png" alt="Kenceng Solusindo" height="60" />
+      </a>
+      <br />
+      <strong>Kenceng Solusindo</strong><br />
+      <a href="https://www.kencengsolusindo.co.id">kencengsolusindo.co.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://winartha.net.id" target="_blank">
+        <img src="sponsor/winartha.png" alt="WinArtha" height="60" />
+      </a>
+      <br />
+      <strong>WinArtha</strong><br />
+      <a href="https://winartha.net.id">winartha.net.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://cloudolt.id" target="_blank">
+        <img src="sponsor/cloudolt.png" alt="CloudOLT" height="60" />
+      </a>
+      <br />
+      <strong>CloudOLT</strong><br />
+      <a href="https://cloudolt.id">cloudolt.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://armeda.id" target="_blank">
+        <img src="sponsor/armeda.png" alt="ARMEDA - PT. Arus Media Data" height="60" />
+      </a>
+      <br />
+      <strong>ARMEDA</strong><br />
+      <a href="https://armeda.id">armeda.id</a>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="25%">
+      <a href="https://roostercorp.id" target="_blank">
+        <img src="sponsor/roostercorp.png" alt="RoosterCorp - RST IT Solutions" height="60" />
+      </a>
+      <br />
+      <strong>RoosterCorp</strong><br />
+      <a href="https://roostercorp.id">roostercorp.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://pakaicloud.com" target="_blank">
+        <img src="sponsor/pakaicloud.png" alt="Pakaicloud" height="60" />
+      </a>
+      <br />
+      <strong>Pakaicloud</strong><br />
+      <a href="https://pakaicloud.com">pakaicloud.com</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://lexxadata.net.id" target="_blank">
+        <img src="sponsor/lexxadata.png" alt="Lexxa Data" height="60" />
+      </a>
+      <br />
+      <strong>Lexxa Data</strong><br />
+      <a href="https://lexxadata.net.id">lexxadata.net.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://paymenku.com" target="_blank">
+        <img src="sponsor/paymenku.png" alt="Paymenku" height="60" />
+      </a>
+      <br />
+      <strong>Paymenku</strong><br />
+      <a href="https://paymenku.com">paymenku.com</a>
+    </td>
   </tr>
 </table>
 
@@ -416,9 +553,12 @@ Thank you to everyone who has contributed to **OpenROS-Rust**!
 
 - **[@AgungBahtiarr](https://github.com/AgungBahtiarr)** (Agung Bahtiar) — Low-memory 128 MB boot fix (initramfs LZMA2 dict & zram swap, [#5](https://github.com/dionipe/OpenROS-Rust/issues/5), [#6](https://github.com/dionipe/OpenROS-Rust/pull/6))
 - **[@iluser](https://github.com/iluser)** (ILWAN) — Hotspot `table inet openros_hotspot`, removal of `fib daddr`, and `CONFIG_NFT_FIB_*` kernel support ([#8](https://github.com/dionipe/OpenROS-Rust/pull/8))
-- **[@idpanyoet](https://github.com/idpanyoet)** (PanyOet) — MikroTik Android app compatibility (bare `7.3` version, Hotspot active count, Detect Internet defaults, [#11](https://github.com/dionipe/OpenROS-Rust/pull/11)), WebFig login-flash & live Interfaces table fixes ([#12](https://github.com/dionipe/OpenROS-Rust/pull/12)), and detailed firewall boot validation report ([#9](https://github.com/dionipe/OpenROS-Rust/issues/9))
+- **[@idpanyoet](https://github.com/idpanyoet)** (PanyOet) — MikroTik Android app compatibility (bare `7.3` version, Hotspot active count, Detect Internet defaults, [#11](https://github.com/dionipe/OpenROS-Rust/pull/11)), WebFig login-flash & live Interfaces table fixes ([#12](https://github.com/dionipe/OpenROS-Rust/pull/12)), persistent Dropbear SSH host keys across reboots ([#27](https://github.com/dionipe/OpenROS-Rust/pull/27)), and detailed firewall boot validation report ([#9](https://github.com/dionipe/OpenROS-Rust/issues/9))
 - **[@AASHS25](https://github.com/AASHS25)** — `/interface ethernet monitor` SFP/SFP+/SFP28 DDM diagnostics (SFF-8472 decoder & `ethtool` generic-netlink reader, [#13](https://github.com/dionipe/OpenROS-Rust/pull/13)), Clippy `is_multiple_of` cleanup ([#14](https://github.com/dionipe/OpenROS-Rust/pull/14)), `rustls-pemfile` → `rustls-pki-types` TLS migration ([#15](https://github.com/dionipe/OpenROS-Rust/pull/15)), `resolve_file_path` `Files` directory sandbox fix ([#19](https://github.com/dionipe/OpenROS-Rust/pull/19)), strict structural password-hash validation ([#20](https://github.com/dionipe/OpenROS-Rust/pull/20)), generic REST `GET` secret-field redaction ([#21](https://github.com/dionipe/OpenROS-Rust/pull/21)), container `root-dir` recursive-delete sandbox fix ([#22](https://github.com/dionipe/OpenROS-Rust/pull/22)), and scheduler `owner` privilege-escalation fix ([#23](https://github.com/dionipe/OpenROS-Rust/pull/23))
-- **[@bembenk18](https://github.com/bembenk18)** (Bay) — Web XSS/CRLF/security-header hardening across `/userman`, WebFig & Hotspot redirects, plus `/rest/user-manager/reload` endpoint & input validation fixes ([#18](https://github.com/dionipe/OpenROS-Rust/pull/18))
+- **[@bembenk18](https://github.com/bembenk18)** (Bay) — Web XSS/CRLF/security-header hardening across `/userman`, WebFig & Hotspot redirects, plus `/rest/user-manager/reload` endpoint & input validation fixes ([#18](https://github.com/dionipe/OpenROS-Rust/pull/18)), and WinBox `Traffic Monitor` / CLI `enable` `owner` enforcement ([#29](https://github.com/dionipe/OpenROS-Rust/pull/29))
+- **[@wenasong](https://github.com/wenasong)** — FTLC native helpers pipeline (`openros-romon-tx/rx`, `openros-torch-cap`, `openros-rawio`), pure-Rust I2C/SMBus & M.2 slot power control, 4G/5G WWAN support (`/interface lte`), and Lenovo ThinkCentre M90n-1 Nano IoT bare-metal profile ([#28](https://github.com/dionipe/OpenROS-Rust/pull/28))
+- **[@arunnurhuda](https://github.com/arunnurhuda)** (Arun Nurhuda) — Pure `merge_ipv4_records()` fix ensuring unique `*D<n>` IDs so `/32` P2P IPv4 addresses never collide or disappear in WinBox ([#30](https://github.com/dionipe/OpenROS-Rust/pull/30)), BGP dynamic route flags (`DAb`), RTBH `RTD_BLACKHOLE`, humanized session filters & WinBox `[44, 80]` chain dropdown ([#31](https://github.com/dionipe/OpenROS-Rust/pull/31)), and RouterOS-style interactive terminal pager across CLI/SSH, WinBox & WebFig ([#32](https://github.com/dionipe/OpenROS-Rust/pull/32))
+- **[@rizkybs70](https://github.com/rizkybs70)** (Rizky Bintang S) — WinBox Interface List Members (`[20, 91]`) & WebFig tabs ([#33](https://github.com/dionipe/OpenROS-Rust/pull/33)), `/ip service` Available From (`M6`) encode/decode ([#34](https://github.com/dionipe/OpenROS-Rust/pull/34)), firewall address-list CIDR string rendering in WinBox 4 ([#35](https://github.com/dionipe/OpenROS-Rust/pull/35)), SSH `openrosd exec` IPC/ACL fail-closed fix ([#36](https://github.com/dionipe/OpenROS-Rust/pull/36)), firewall `time=` / `add-src-to-address-list` / `to-ports` dst-nat & NAT set mirroring ([#37](https://github.com/dionipe/OpenROS-Rust/pull/37)), and DNS `regexp=`/`FWD` static zones & address-list hostnames ([#39](https://github.com/dionipe/OpenROS-Rust/pull/39))
 
 [![Contributors](https://contrib.rocks/image?repo=dionipe/OpenROS-Rust)](https://github.com/dionipe/OpenROS-Rust/graphs/contributors)
 

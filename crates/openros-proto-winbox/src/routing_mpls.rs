@@ -983,12 +983,25 @@ pub(crate) fn handle_bgp_sessions<B: SystemBackend>(
         STD_LIST => {
             let mut objs = Vec::new();
             if live {
-                for (idx, sess) in openros_routing::live_bird_bgp_sessions()
-                    .into_iter()
-                    .enumerate()
-                {
+                let cfg = {
+                    let g = engine.lock().expect("engine mutex poisoned");
+                    openros_routing::routing_config_from_tables(
+                        &g.backend().snapshot().generic_tables,
+                    )
+                };
+                let chains = openros_routing::configured_chain_names(&cfg);
+                let mut sessions = openros_routing::live_bird_bgp_sessions();
+                openros_routing::humanize_session_filters(&mut sessions, &cfg);
+                for (idx, sess) in sessions.into_iter().enumerate() {
                     let mut o = M2Message::new();
                     o.add_u32(STD_ID, (idx + 1) as u32);
+                    // Only real chains are shown; BIRD's own `REJECT`/`ACCEPT` defaults are not.
+                    if chains.contains(&sess.input_filter) {
+                        o.add_string(0x2C202A, &sess.input_filter);
+                    }
+                    if chains.contains(&sess.output_filter) {
+                        o.add_string(0x2C2019, &sess.output_filter);
+                    }
                     let display_name = if !sess.description.is_empty() {
                         sess.description.clone()
                     } else {
@@ -1166,6 +1179,28 @@ pub(crate) fn handle_bgp_vpn<B: SystemBackend>(
 // ============================================================================
 // 6. Routing Filter Rules ([44, 81]) — Full CRUD + FRR Sync
 // ============================================================================
+
+/// Routing Filter chain names (`[44, 80]`): feeds the Input/Output Filter dropdowns of BGP
+/// connections and templates. Chains come from filter rules and from BGP references.
+pub(crate) fn handle_routing_filter_chains<B: SystemBackend>(
+    msg: &M2Message,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    let cfg = {
+        let g = engine.lock().expect("engine mutex poisoned");
+        openros_routing::routing_config_from_tables(&g.backend().snapshot().generic_tables)
+    };
+    let objs = openros_routing::configured_chain_names(&cfg)
+        .into_iter()
+        .map(|name| {
+            let mut o = M2Message::new();
+            o.add_u32(STD_ID, stable_obj_id(&name));
+            o.add_string(STD_NAME, &name);
+            o
+        })
+        .collect();
+    list_reply(msg, objs)
+}
 
 pub(crate) fn handle_routing_filter_rules<B: SystemBackend>(
     msg: &M2Message,

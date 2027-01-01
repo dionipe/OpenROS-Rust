@@ -182,6 +182,7 @@ a{color:var(--accent);text-decoration:none}
 .kpi .k-sub{font-size:11px;color:var(--text-muted);margin-top:2px}
 .prog{height:6px;background:var(--bg-pill);border-radius:999px;overflow:hidden;margin-top:6px}
 .prog > i{display:block;height:100%;background:var(--accent);border-radius:999px;transition:width .3s}
+@keyframes pulse{0%,100%{opacity:.45}50%{opacity:1}}
 /* Form layout */
 .form-grid{display:grid;grid-template-columns:180px 1fr;gap:8px 14px;align-items:center;max-width:680px}
 .form-grid label{text-align:right;font-weight:500;color:var(--text-muted);font-size:12px}
@@ -379,7 +380,7 @@ a{color:var(--accent);text-decoration:none}
 </pre>
   <div id="term-in-row">
     <span id="term-prompt">[admin@OpenROS] &gt;</span>
-    <input id="term-in" placeholder="Enter command..." onkeydown="termKey(event)">
+    <input id="term-in" placeholder="Enter command..." onkeydown="termKey(event)" oninput="if(termPager) this.value=''">
   </div>
 </div>
 
@@ -494,10 +495,15 @@ const VIEWS = {
     title:'Interfaces', icon:'iface',
     tabs:[
       { id:'all', label:'Interface', kind:'live_ifaces', filterType:null },
-      { id:'list', label:'Interface List', endpoint:'/rest/interface/list', noEdit:true, cols:[
+      { id:'list', label:'Interface List', endpoint:'/rest/interface/list', cols:[
         {k:'name',l:'Name'},{k:'include',l:'Include'},{k:'exclude',l:'Exclude'},{k:'comment',l:'Comment'}
       ], fields:[
         {k:'name',l:'Name',req:true},{k:'include',l:'Include'},{k:'exclude',l:'Exclude'},{k:'comment',l:'Comment'}
+      ]},
+      { id:'list-member', label:'Interface List Member', endpoint:'/rest/interface/list/member', cols:[
+        {k:'list',l:'List'},{k:'interface',l:'Interface'},{k:'comment',l:'Comment'}
+      ], fields:[
+        {k:'list',l:'List',req:true,def:'WAN'},{k:'interface',l:'Interface',req:true,def:'eth0'},{k:'comment',l:'Comment'}
       ]},
       { id:'ether', label:'Ethernet', kind:'live_ifaces', filterType:'ether' },
       { id:'bridge', label:'Bridge', endpoint:'/rest/interface/bridge', cols:[
@@ -1213,11 +1219,14 @@ const VIEWS = {
   'system/clock': { title:'System Clock', icon:'system', tabs:[{ id:'clk', label:'Clock', kind:'singleton', endpoint:'/rest/system/clock', fields:[{k:'time-zone-name',l:'Time Zone Name',def:'Asia/Jakarta'}]}] },
   'system/packages': {
     title:'Packages', icon:'system',
-    tabs:[{ id:'list', label:'Packages', endpoint:'/rest/system/package', readonly:true, cols:[
-      {k:'name',l:'Name'},{k:'version',l:'Version'},{k:'installed',l:'Installed'},{k:'build-time',l:'Build Time'},{k:'scheduled',l:'Scheduled'}
-    ]}],
+    tabs:[
+      { id:'list', label:'Packages', endpoint:'/rest/system/package', readonly:true, cols:[
+        {k:'name',l:'Name'},{k:'version',l:'Version'},{k:'installed',l:'Installed'},{k:'build-time',l:'Build Time'},{k:'scheduled',l:'Scheduled'}
+      ]},
+      { id:'update', label:'Check For Updates', kind:'pkg_update' }
+    ],
     actions:[
-      { label:'Check For Updates', fn:()=>quickExec('/system package update check-for-updates') },
+      { label:'Check For Updates', fn:()=>{ switchSubTab('update'); runPkgUpdateAction('check'); } },
       { label:'Reboot to Apply', danger:true, fn:()=>confirmExec('Reboot to apply scheduled packages?','/system reboot') }
     ],
     configs:[{ label:'Upload .orospkg in Files', fn:()=>navigate('files') }]
@@ -1792,6 +1801,8 @@ async function refreshCurrent(){
     }else if(tab.kind === 'resources'){
       await pollOverview();
       renderResourcesView();
+    }else if(tab.kind === 'pkg_update'){
+      await renderPkgUpdateView();
     }else if(tab.kind === 'license'){
       await renderLicenseView();
     }else if(tab.kind === 'quickset'){
@@ -2067,6 +2078,7 @@ async function saveIfaceModal(name){
 function openFormModal(existing){
   const tab = activeTabSpec();
   const isEdit = !!existing;
+  const isSelfUser = isEdit && tab.endpoint === '/rest/user' && creds && existing.name === creds.user;
   window._modalOriginal = isEdit ? { ...existing } : null;
   const id = isEdit ? (existing['.id'] || existing.name) : null;
   document.getElementById('modal-title').textContent = (isEdit ? 'Edit ' : 'New ') + tab.label;
@@ -2082,7 +2094,8 @@ function openFormModal(existing){
       // [V-01] Preserve any existing custom value (e.g. custom user group) not in static opts
       const opts = f.opts.slice();
       if(isEdit && val !== '' && !opts.includes(String(val))) opts.push(String(val));
-      fieldsHtml += `<select id="ef-${f.k}">${opts.map(o=>`<option value="${esc(o)}" ${String(val)===o?'selected':''}>${esc(o||'(none)')}</option>`).join('')}</select>`;
+      const lockSelfGroup = isSelfUser && f.k === 'group';
+      fieldsHtml += `<select id="ef-${f.k}"${lockSelfGroup?' disabled title="Cannot change your own group while logged in"':''}>${opts.map(o=>`<option value="${esc(o)}" ${String(val)===o?'selected':''}>${esc(o||'(none)')}</option>`).join('')}</select>`;
     }else if(f.type === 'textarea'){
       fieldsHtml += `<textarea id="ef-${f.k}" placeholder="${esc(f.placeholder||'')}">${esc(val)}</textarea>`;
     }else{
@@ -2092,7 +2105,7 @@ function openFormModal(existing){
   fieldsHtml += '</div>';
   document.getElementById('modal-body').innerHTML = fieldsHtml;
   document.getElementById('modal-ftr').innerHTML = `
-    ${isEdit && !tab.noAdd ? `<button class="btn danger" style="margin-right:auto" data-id="${esc(id)}" onclick="deleteFromModal(this.dataset.id)">Remove</button>` : ''}
+    ${isEdit && !tab.noAdd && !isSelfUser ? `<button class="btn danger" style="margin-right:auto" data-id="${esc(id)}" onclick="deleteFromModal(this.dataset.id)">Remove</button>` : ''}
     <button class="btn" onclick="closeModal()">Cancel</button>
     <button class="btn primary" data-id="${isEdit?esc(id):''}" onclick="saveFormModal(this.dataset.id||null)">OK</button>`;
   document.getElementById('modal-bg').classList.add('open');
@@ -2212,6 +2225,99 @@ function renderResourcesView(){
         </div>
       </div>
     </div>`;
+}
+
+let _pkgUpdateTimer = null;
+
+function stopPkgUpdatePolling(){
+  if(_pkgUpdateTimer){
+    clearInterval(_pkgUpdateTimer);
+    _pkgUpdateTimer = null;
+  }
+}
+
+async function renderPkgUpdateView(){
+  stopPkgUpdatePolling();
+  const pane = document.getElementById('content-pane');
+  const st = await api('GET', '/rest/system/package/update/status');
+  const ch = st.channel || 'stable';
+  const busy = !!st.busy || st.state === 2;
+  const pct = (typeof st.progress_pct === 'number') ? st.progress_pct : (busy ? null : 0);
+  const canDownload = !!st.download_available && st.state === 1 && !busy;
+  const barWidth = (pct !== null && pct > 0) ? pct : (busy ? 35 : 0);
+  const barStyle = busy && pct === null ? 'width:35%;opacity:.75;animation:pulse 1.2s infinite ease-in-out' : `width:${barWidth}%`;
+  const statusColor = String(st.status||'').startsWith('ERROR:') ? 'var(--danger)' : (busy ? 'var(--accent)' : 'var(--text-strong)');
+
+  pane.innerHTML = `
+    <div class="pane-pad">
+      <div class="grid-4" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))">
+        <div class="kpi"><div class="k-lbl">Installed Version</div><div class="k-val">${esc(st.installed_version || '-')}</div></div>
+        <div class="kpi"><div class="k-lbl">Latest Version</div><div class="k-val">${esc(st.latest_version || '-')}</div></div>
+        <div class="kpi"><div class="k-lbl">Channel</div><div class="k-val" style="font-size:15px">${esc(ch)}</div></div>
+        <div class="kpi"><div class="k-lbl">Progress</div><div class="k-val" id="pu-pct">${pct !== null && busy ? (pct + '%') : (busy ? '...' : (st.state===1?'Ready':'Idle'))}</div></div>
+      </div>
+      <div class="card">
+        <h3>System Package Update</h3>
+        <div class="form-grid" style="grid-template-columns:150px 1fr">
+          <label>Channel</label>
+          <select id="pu-channel">
+            ${['stable','long-term','testing','development'].map(c=>`<option value="${c}" ${c===ch?'selected':''}>${c}</option>`).join('')}
+          </select>
+          <label>Status</label>
+          <div>
+            <div id="pu-status" style="font-weight:600;color:${statusColor}">${esc(st.status || 'System is up to date')}</div>
+            <div class="prog" style="height:8px;margin-top:8px"><i id="pu-bar" style="${barStyle}"></i></div>
+          </div>
+        </div>
+        <div class="form-actions" style="flex-wrap:wrap">
+          <button class="btn primary" ${busy?'disabled':''} onclick="runPkgUpdateAction('check')">Check For Updates</button>
+          <button class="btn" ${canDownload?'':'disabled'} onclick="runPkgUpdateAction('download')">Download</button>
+          <button class="btn primary" ${canDownload?'':'disabled'} onclick="runPkgUpdateAction('install')">Download &amp; Install</button>
+          ${busy ? `<button class="btn danger" onclick="runPkgUpdateAction('cancel')">Cancel</button>` : ''}
+          <button class="btn" style="margin-left:auto" onclick="confirmExec('Reboot router to apply upgrade?','/system reboot')">Reboot</button>
+        </div>
+      </div>
+      ${st.changelog ? `<div class="card"><h3>Changelog</h3><pre class="code-area" style="min-height:140px;max-height:280px;overflow:auto;margin:0;white-space:pre-wrap">${esc(st.changelog)}</pre></div>` : ''}
+    </div>`;
+
+  if(busy){
+    _pkgUpdateTimer = setInterval(async ()=>{
+      if(currentViewId !== 'system/packages' || currentSubTabId !== 'update'){
+        stopPkgUpdatePolling();
+        return;
+      }
+      try{
+        const s = await api('GET', '/rest/system/package/update/status');
+        const stillBusy = !!s.busy || s.state === 2;
+        const stEl = document.getElementById('pu-status');
+        const barEl = document.getElementById('pu-bar');
+        const pctEl = document.getElementById('pu-pct');
+        if(stEl) stEl.textContent = s.status || '';
+        if(typeof s.progress_pct === 'number'){
+          if(barEl){ barEl.style.width = s.progress_pct + '%'; barEl.style.opacity = '1'; }
+          if(pctEl) pctEl.textContent = s.progress_pct + '%';
+        }
+        if(!stillBusy){
+          stopPkgUpdatePolling();
+          renderPkgUpdateView();
+        }
+      }catch(_){
+        stopPkgUpdatePolling();
+      }
+    }, 1000);
+  }
+}
+
+async function runPkgUpdateAction(action){
+  const chEl = document.getElementById('pu-channel');
+  const channel = chEl ? chEl.value : undefined;
+  try{
+    const r = await api('POST', '/rest/system/package/update/action', channel ? {action, channel} : {action});
+    toast(r.status || ('Update action: ' + action));
+    await renderPkgUpdateView();
+  }catch(e){
+    toast(e.message, true);
+  }
 }
 
 async function renderLicenseView(){
@@ -3439,6 +3545,77 @@ function toggleTerminal(){
 
 let termAbortCtrl = null;
 
+// RouterOS-style pager: long command results stop after one screen with
+// "-- [Q quit|D dump|up|down]". Space/PgDn next page, Enter/Down next line, D dump, Q/Esc stop,
+// Up/PgUp scroll back. Live commands (ping, torch) are never paged.
+const TERM_PAGER_PROMPT = '-- [Q quit|D dump|up|down]';
+let termPager = null;
+
+function termPageRows(out){
+  const lh = parseFloat(getComputedStyle(out).lineHeight) || 17;
+  return Math.max(3, Math.floor(out.clientHeight / lh) - 1); // last row holds the prompt
+}
+
+function termPagerStripPrompt(out){
+  if(out.textContent.endsWith(TERM_PAGER_PROMPT)){
+    out.textContent = out.textContent.slice(0, -TERM_PAGER_PROMPT.length);
+  }
+}
+
+function termPagerMore(n){
+  const p = termPager;
+  if(!p) return;
+  termPagerStripPrompt(p.out);
+  const next = p.lines.slice(p.shown, p.shown + n);
+  p.shown += next.length;
+  p.out.textContent += next.join('\n') + '\n';
+  if(p.shown >= p.lines.length){
+    termPager = null;   // last line is on screen: leave the pager, like RouterOS
+  }else{
+    p.out.textContent += TERM_PAGER_PROMPT;
+  }
+  p.out.scrollTop = p.out.scrollHeight;
+}
+
+function termWritePaged(out, text){
+  const lines = text.replace(/\r/g, '').replace(/\n$/, '').split('\n');
+  const rows = termPageRows(out);
+  if(lines.length <= rows){
+    out.textContent += text;
+    return;
+  }
+  termPager = {out, lines, shown: 0};
+  termPagerMore(rows);
+}
+
+// Handle a key press while the pager is waiting; returns true when it consumed the key.
+function termPagerKey(ev){
+  const p = termPager;
+  if(!p) return false;
+  const out = p.out;
+  if(!out.textContent.endsWith(TERM_PAGER_PROMPT)){ termPager = null; return false; } // output cleared
+  const k = ev.key;
+  const lh = parseFloat(getComputedStyle(out).lineHeight) || 17;
+  if(ev.ctrlKey && (k === 'c' || k === 'C') || k === 'q' || k === 'Q' || k === 'Escape'){
+    termPagerStripPrompt(out);
+    termPager = null;
+  }else if(k === ' ' || k === 'PageDown'){
+    termPagerMore(termPageRows(out));
+  }else if(k === 'Enter' || k === 'ArrowDown'){
+    termPagerMore(1);
+  }else if(k === 'd' || k === 'D'){
+    termPagerMore(p.lines.length - p.shown);
+  }else if(k === 'ArrowUp'){
+    out.scrollTop -= lh;
+  }else if(k === 'PageUp' || k === 'b' || k === 'B'){
+    out.scrollTop -= Math.max(lh, out.clientHeight - lh);
+  }else if(k === 'Tab' || k === 'Shift' || k === 'Control' || k === 'Alt' || k === 'Meta'){
+    return false;
+  }
+  ev.preventDefault();
+  return true;
+}
+
 function stopTermStream(){
   if(termAbortCtrl){
     termAbortCtrl.abort();
@@ -3453,6 +3630,7 @@ function stopTermStream(){
 
 async function termKey(ev){
   const inp = ev.target;
+  if(termPagerKey(ev)) return;
   if(ev.ctrlKey && (ev.key === 'c' || ev.key === 'C')){
     if(termAbortCtrl){
       ev.preventDefault();
@@ -3478,14 +3656,17 @@ async function termKey(ev){
   }
   if(ev.key !== 'Enter') return;
   if(termAbortCtrl){ stopTermStream(); }
-  const cmd = inp.value.trim();
-  if(!cmd) return;
+  const typed = inp.value.trim();
+  if(!typed) return;
   inp.value = '';
-  termHistory.push(cmd);
+  termHistory.push(typed);
   termHistIdx = -1;
+  // RouterOS flag: "print without-paging" prints everything at once.
+  const paging = !/(^|\s)without-paging(\s|$)/.test(typed);
+  const cmd = paging ? typed : typed.replace(/(^|\s)without-paging(?=\s|$)/g, '').trim();
   const out = document.getElementById('term-out');
   const stopBtn = document.getElementById('term-stop-btn');
-  out.textContent += `\n${document.getElementById('term-prompt').textContent} ${cmd}\n`;
+  out.textContent += `\n${document.getElementById('term-prompt').textContent} ${typed}\n`;
   out.scrollTop = out.scrollHeight;
   termAbortCtrl = new AbortController();
   if(stopBtn) stopBtn.style.display = '';
@@ -3504,6 +3685,9 @@ async function termKey(ev){
     if(!res.ok){
       const errTxt = await res.text();
       out.textContent += `error: ${errTxt || res.statusText}\n`;
+    }else if(paging && res.headers.get('X-OpenROS-Live') !== '1'){
+      // A finished result: show it one screen at a time when it is longer than the terminal.
+      termWritePaged(out, await res.text());
     }else if(res.body && res.body.getReader){
       const reader = res.body.getReader();
       const dec = new TextDecoder();

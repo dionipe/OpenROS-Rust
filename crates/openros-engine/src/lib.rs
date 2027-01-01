@@ -236,16 +236,25 @@ impl<B: SystemBackend> Engine<B> {
         id: &str,
         mut fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
-        if table == "user" && fields.contains_key("password") {
-            let uname = fields.get("name").cloned().unwrap_or_else(|| {
-                self.backend
-                    .list_generic("user")
-                    .into_iter()
-                    .find(|r| r.get(".id").map(String::as_str) == Some(id))
-                    .and_then(|r| r.get("name").cloned())
-                    .unwrap_or_default()
-            });
-            protect_user_credentials(&uname, &mut fields);
+        if table == "user" {
+            let disabling = fields.get("disabled").map(String::as_str) == Some("yes");
+            let demoting = fields
+                .get("group")
+                .is_some_and(|g| !self.is_full_policy_group(g));
+            if disabling || demoting {
+                self.ensure_active_full_admin_remains(&[id.to_string()])?;
+            }
+            if fields.contains_key("password") {
+                let uname = fields.get("name").cloned().unwrap_or_else(|| {
+                    self.backend
+                        .list_generic("user")
+                        .into_iter()
+                        .find(|r| r.get(".id").map(String::as_str) == Some(id))
+                        .and_then(|r| r.get("name").cloned())
+                        .unwrap_or_default()
+                });
+                protect_user_credentials(&uname, &mut fields);
+            }
         }
         self.backend.set_generic(table, id, fields)?;
         self.bump_revision();
@@ -284,7 +293,46 @@ impl<B: SystemBackend> Engine<B> {
         migrated
     }
 
+    fn is_full_policy_group(&self, group_name: &str) -> bool {
+        if group_name == "full" {
+            return true;
+        }
+        self.backend
+            .list_generic("user/group")
+            .into_iter()
+            .find(|g| g.get("name").map(String::as_str) == Some(group_name))
+            .and_then(|g| g.get("policy").cloned())
+            .is_some_and(|p| p.split(',').map(str::trim).any(|tok| tok == "policy"))
+    }
+
+    /// Ensure at least one enabled user with `policy` privilege remains after removing,
+    /// disabling, or demoting the users identified by `affected_targets` (`.id` or `name`).
+    fn ensure_active_full_admin_remains(&self, affected_targets: &[String]) -> Result<(), String> {
+        let rows = self.backend.list_generic("user");
+        let remaining_full = rows
+            .iter()
+            .filter(|r| {
+                let id = r.get(".id").map(String::as_str).unwrap_or("");
+                let name = r.get("name").map(String::as_str).unwrap_or("");
+                let affected = affected_targets.iter().any(|t| t == id || t == name);
+                if affected {
+                    return false;
+                }
+                let disabled = r.get("disabled").map(String::as_str) == Some("yes");
+                let group = r.get("group").map(String::as_str).unwrap_or("");
+                !disabled && self.is_full_policy_group(group)
+            })
+            .count();
+        if remaining_full == 0 {
+            return Err("cannot remove or disable the last active full administrator".into());
+        }
+        Ok(())
+    }
+
     pub fn remove_generic_entry(&mut self, table: &str, id: &str) -> Result<(), String> {
+        if table == "user" {
+            self.ensure_active_full_admin_remains(&[id.to_string()])?;
+        }
         self.backend.remove_generic(table, id)?;
         self.bump_revision();
         self.persist_if_enabled()?;
@@ -708,7 +756,7 @@ impl<B: SystemBackend> Engine<B> {
             Some(Policy::Local),     // 0: local
             None,                    // 1: telnet
             Some(Policy::Ssh),       // 2: ssh
-            None,                    // 3: ftp
+            Some(Policy::Ftp),       // 3: ftp
             Some(Policy::Reboot),    // 4: reboot
             Some(Policy::Read),      // 5: read
             Some(Policy::Write),     // 6: write
@@ -784,10 +832,18 @@ impl<B: SystemBackend> Engine<B> {
                 return Ok(CommandOutput::empty());
             }
             "/export" if tokens.len() == 1 => {
-                return Ok(CommandOutput::message(self.export_all()));
+                if !self.actor_has_policy(actor, openros_auth::Policy::Read) {
+                    return Err("not enough permissions".into());
+                }
+                let inc_sens = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                return Ok(CommandOutput::message(self.export_all_for(inc_sens)));
             }
             "export" if tokens.len() == 1 && self.context.is_empty() => {
-                return Ok(CommandOutput::message(self.export_all()));
+                if !self.actor_has_policy(actor, openros_auth::Policy::Read) {
+                    return Err("not enough permissions".into());
+                }
+                let inc_sens = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                return Ok(CommandOutput::message(self.export_all_for(inc_sens)));
             }
             "/ping" | "ping" | "/tool/ping" | "tool/ping" => {
                 return self.exec_ping(&tokens[1..]);
@@ -799,7 +855,20 @@ impl<B: SystemBackend> Engine<B> {
                 if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
                     return Err("not enough permissions".into());
                 }
-                let Some((desc, prev)) = self.history.undo(self.backend.snapshot()) else {
+                let current = self.backend.snapshot();
+                if let Some(entry) = self.history.peek_undo() {
+                    let touches_users = entry.snapshot.generic_tables.get("user")
+                        != current.generic_tables.get("user")
+                        || entry.snapshot.generic_tables.get("user/group")
+                            != current.generic_tables.get("user/group");
+                    if touches_users && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+                    {
+                        return Err(
+                            "not enough permissions (requires policy to undo user changes)".into(),
+                        );
+                    }
+                }
+                let Some((desc, prev)) = self.history.undo(current) else {
                     return Err("nothing to undo".into());
                 };
                 self.backend.restore(prev)?;
@@ -808,13 +877,27 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 self.bump_revision();
                 self.persist_if_enabled()?;
-                return Ok(CommandOutput::message(format!("Undone: {desc}\n")));
+                let safe_desc = redact_command_secrets(&desc);
+                return Ok(CommandOutput::message(format!("Undone: {safe_desc}\n")));
             }
             "/redo" | "redo" if tokens.len() == 1 => {
                 if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
                     return Err("not enough permissions".into());
                 }
-                let Some((desc, next)) = self.history.redo(self.backend.snapshot()) else {
+                let current = self.backend.snapshot();
+                if let Some(entry) = self.history.peek_redo() {
+                    let touches_users = entry.snapshot.generic_tables.get("user")
+                        != current.generic_tables.get("user")
+                        || entry.snapshot.generic_tables.get("user/group")
+                            != current.generic_tables.get("user/group");
+                    if touches_users && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+                    {
+                        return Err(
+                            "not enough permissions (requires policy to redo user changes)".into(),
+                        );
+                    }
+                }
+                let Some((desc, next)) = self.history.redo(current) else {
                     return Err("nothing to redo".into());
                 };
                 self.backend.restore(next)?;
@@ -823,7 +906,8 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 self.bump_revision();
                 self.persist_if_enabled()?;
-                return Ok(CommandOutput::message(format!("Redone: {desc}\n")));
+                let safe_desc = redact_command_secrets(&desc);
+                return Ok(CommandOutput::message(format!("Redone: {safe_desc}\n")));
             }
             "?" | "help" => {
                 return Ok(CommandOutput::message(self.render_help()));
@@ -859,6 +943,12 @@ impl<B: SystemBackend> Engine<B> {
                     || menu_path == "tool/profile"
                     || menu_path == "tool/bandwidth-test"
                 {
+                    if menu_path == "system/reset-configuration"
+                        && (!self.actor_has_policy(actor, openros_auth::Policy::Write)
+                            || !self.actor_has_policy(actor, openros_auth::Policy::Policy))
+                    {
+                        return Err("not enough permissions (requires policy)".into());
+                    }
                     if matches!(
                         menu_path.as_str(),
                         "system/reboot"
@@ -897,6 +987,23 @@ impl<B: SystemBackend> Engine<B> {
             Some(v) => {
                 // [R-01] & [V-03] Enforce RBAC policies inside the command engine so
                 // CLI, SSH, REST, ROSAPI, and WinBox Terminal cannot bypass read/write/policy boundaries.
+                let m2_power_action = if menu_path == "system/i2c" && v == "m2-power" {
+                    let (_, kv_m2) = parse_args(&args);
+                    let action = kv_m2
+                        .get("action")
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .unwrap_or_else(|| "status".into());
+                    let persist = matches!(
+                        kv_m2
+                            .get("persist")
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .as_deref(),
+                        Some("yes" | "true" | "1")
+                    );
+                    Some((action, persist))
+                } else {
+                    None
+                };
                 let is_read_only_verb = matches!(
                     v.as_str(),
                     "print"
@@ -917,22 +1024,38 @@ impl<B: SystemBackend> Engine<B> {
                         | "status"
                         | "scan"
                         | "check"
+                        | "dump"
+                ) || matches!(
+                    m2_power_action.as_ref(),
+                    Some((act, false)) if matches!(act.as_str(), "discover" | "status")
                 );
-                if !is_read_only_verb {
+                if is_read_only_verb {
+                    if !self.actor_has_policy(actor, openros_auth::Policy::Read) {
+                        return Err("not enough permissions".into());
+                    }
+                } else {
                     if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
                         return Err("not enough permissions".into());
                     }
                     if (menu_path == "user"
                         || menu_path == "user/group"
-                        || menu_path.starts_with("user/"))
+                        || menu_path.starts_with("user/")
+                        || menu_path == "system/reset-configuration"
+                        || (menu_path == "system/backup" && v == "load"))
                         && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
                     {
                         return Err("not enough permissions (requires policy)".into());
                     }
+                    if menu_path == "system/backup"
+                        && matches!(v.as_str(), "save" | "load" | "verify")
+                        && !self.actor_has_policy(actor, openros_auth::Policy::Sensitive)
+                    {
+                        return Err("not enough permissions (requires sensitive)".into());
+                    }
                 }
 
                 // [J-02] Include `sign` so signed certificate metadata persists across restarts
-                let is_mutation = matches!(
+                let is_mutation = (matches!(
                     v.as_str(),
                     "add"
                         | "remove"
@@ -944,7 +1067,10 @@ impl<B: SystemBackend> Engine<B> {
                         | "sign"
                         | "uninstall"
                         | "unschedule"
-                ) && menu_path != "safe-mode";
+                ) || matches!(
+                    m2_power_action.as_ref(),
+                    Some((act, persist)) if act == "save" || *persist
+                )) && menu_path != "safe-mode";
                 let is_firewall_related = menu_path.starts_with("ip/firewall/")
                     || menu_path.starts_with("ipv6/firewall/")
                     || menu_path.starts_with("ip/hotspot")
@@ -1225,7 +1351,9 @@ impl<B: SystemBackend> Engine<B> {
                         let expanded_args = self.expand_find_expressions(menu, &args, actor)?;
                         self.dispatch(menu, &v, &expanded_args, actor)?
                     }
-                    ResolvedMenu::Schema(ref path) => self.dispatch_schema_menu(path, &v, &args)?,
+                    ResolvedMenu::Schema(ref path) => {
+                        self.dispatch_schema_menu(path, &v, &args, actor)?
+                    }
                 };
 
                 // [H-16] Apply `print where <k=v | k!=v | k~pat>` filter uniformly on CLI print output
@@ -1379,7 +1507,8 @@ impl<B: SystemBackend> Engine<B> {
                         sync_radvd_from_snapshot(&self.backend.snapshot());
                     }
                     if let Some(snap) = before {
-                        self.history.record_before(line.trim(), snap);
+                        self.history
+                            .record_before(redact_command_secrets(line.trim()), snap);
                     }
                     self.record_log(
                         "system,info,account",
@@ -1387,6 +1516,17 @@ impl<B: SystemBackend> Engine<B> {
                     );
                     self.bump_revision();
                     self.persist_if_enabled()?;
+                }
+                let mut out = out;
+                // OR-13: Centrally redact secret-shaped fields for any actor lacking `Policy::Sensitive`.
+                if !self.actor_has_policy(actor, openros_auth::Policy::Sensitive) {
+                    for row in &mut out.rows {
+                        row.retain(|k, _| {
+                            !is_secret_param_key(k)
+                                && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-hash"
+                        });
+                    }
                 }
                 Ok(out)
             }
@@ -1511,8 +1651,9 @@ impl<B: SystemBackend> Engine<B> {
         path: &str,
         verb: &str,
         args: &[String],
+        actor: &str,
     ) -> Result<CommandOutput, String> {
-        let (positional, kv) = parse_args(args);
+        let (positional, mut kv) = parse_args(args);
         // [I-07] Unify CLI `/container` with WinBox/WebFig `container/list` table
         let path = if path == "container" {
             "container/list"
@@ -1617,19 +1758,32 @@ impl<B: SystemBackend> Engine<B> {
         }
         match verb {
             "print" => {
-                let rows = self.backend.list_generic(path);
+                let has_sensitive = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                let mut rows = self.backend.list_generic(path);
                 let mut lines = vec![format!(
                     "Flags: X - DISABLED (/{path} [RouterOS 7.24.8 schema])"
                 )];
-                for (i, r) in rows.iter().enumerate() {
+                for (i, r) in rows.iter_mut().enumerate() {
                     let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
                         "X"
                     } else {
                         " "
                     };
+                    if !has_sensitive {
+                        r.retain(|k, _| {
+                            !is_secret_param_key(k)
+                                && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-hash"
+                        });
+                    }
                     let fields: Vec<String> = r
                         .iter()
-                        .filter(|(k, _)| k.as_str() != ".id" && k.as_str() != "disabled")
+                        .filter(|(k, _)| {
+                            k.as_str() != ".id"
+                                && k.as_str() != "disabled"
+                                && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-hash"
+                        })
                         .map(|(k, v)| format!("{k}={v}"))
                         .collect();
                     lines.push(format!(" {:<2} {} {}", i, flag, fields.join(" ")));
@@ -1640,6 +1794,12 @@ impl<B: SystemBackend> Engine<B> {
                 })
             }
             "add" => {
+                if matches!(
+                    path,
+                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                ) {
+                    kv.insert("owner".into(), actor.to_string());
+                }
                 let id = self.backend.add_generic(path, kv)?;
                 Ok(ret_output(id))
             }
@@ -1648,6 +1808,12 @@ impl<B: SystemBackend> Engine<B> {
                 let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
                 let mut updates = kv.clone();
                 updates.remove("numbers");
+                if matches!(
+                    path,
+                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                ) {
+                    updates.insert("owner".into(), actor.to_string());
+                }
                 for t in targets {
                     self.backend.set_generic(path, &t, updates.clone())?;
                 }
@@ -1669,15 +1835,159 @@ impl<B: SystemBackend> Engine<B> {
                     "disabled".into(),
                     if verb == "disable" { "yes" } else { "no" }.into(),
                 );
+                if verb == "enable"
+                    && matches!(
+                        path,
+                        "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                    )
+                {
+                    upd.insert("owner".into(), actor.to_string());
+                }
                 for t in targets {
                     self.backend.set_generic(path, &t, upd.clone())?;
                 }
                 Ok(CommandOutput::empty())
             }
-            "export" => Ok(CommandOutput::message(self.export_all())),
+            "export" => {
+                let inc_sens = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                Ok(CommandOutput::message(self.export_all_for(inc_sens)))
+            }
             _ => Err(format!(
                 "verb '{verb}' on '/{path}' is recognized in RouterOS 7.24.8 schema but not executable here"
             )),
+        }
+    }
+
+    fn merged_lte_rows(
+        &self,
+    ) -> (
+        Vec<BTreeMap<String, String>>,
+        Vec<openros_sys::wwan::WwanModem>,
+    ) {
+        let modems = if self.backend.backend_name() == "mock" {
+            Vec::new()
+        } else {
+            openros_sys::wwan::discover_modems()
+        };
+        let saved_rows = self.backend.list_generic("interface/lte");
+        let mut matched_saved: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut rows = Vec::new();
+
+        for (idx, m) in modems.iter().enumerate() {
+            let saved = saved_rows.iter().find(|r| {
+                r.get("name").map(String::as_str) == Some(m.name.as_str())
+                    || r.get("bus-id").map(String::as_str) == Some(m.bus_id.as_str())
+            });
+            if let Some(s) = saved
+                && let Some(n) = s.get("name")
+            {
+                matched_saved.insert(n.clone());
+            }
+            let disabled = saved.and_then(|s| s.get("disabled")).map(String::as_str) == Some("yes");
+            let running = m.netdev.is_some() && !disabled && !m.qdl_mode;
+            let apn_profile = saved
+                .and_then(|s| s.get("apn-profile"))
+                .cloned()
+                .unwrap_or_else(|| "default".into());
+            let auto_fcc = saved
+                .and_then(|s| s.get("auto-fcc-unlock"))
+                .cloned()
+                .unwrap_or_else(|| {
+                    if m.fcc_unlock != openros_sys::wwan::FccUnlockMethod::None {
+                        "yes".into()
+                    } else {
+                        "no".into()
+                    }
+                });
+            let mut r = BTreeMap::new();
+            r.insert(
+                ".id".into(),
+                saved
+                    .and_then(|s| s.get(".id"))
+                    .cloned()
+                    .unwrap_or_else(|| format!("*L{:X}", idx + 1)),
+            );
+            r.insert(
+                "name".into(),
+                saved
+                    .and_then(|s| s.get("name"))
+                    .cloned()
+                    .unwrap_or_else(|| m.name.clone()),
+            );
+            r.insert("bus-id".into(), m.bus_id.clone());
+            r.insert("vendor".into(), m.vendor.clone());
+            r.insert("model".into(), m.model.clone());
+            r.insert("vid-pid".into(), m.vid_pid());
+            r.insert("generation".into(), m.generation.clone());
+            r.insert("transport".into(), m.transport.as_str().into());
+            r.insert("driver".into(), m.driver.clone());
+            r.insert(
+                "netdev".into(),
+                m.netdev.clone().unwrap_or_else(|| "-".into()),
+            );
+            r.insert(
+                "control-port".into(),
+                m.control_port.clone().unwrap_or_else(|| "-".into()),
+            );
+            r.insert("at-ports".into(), m.at_ports.join(","));
+            r.insert("fcc-unlock".into(), m.fcc_unlock.as_str().into());
+            r.insert(
+                "qdl-mode".into(),
+                if m.qdl_mode { "yes" } else { "no" }.into(),
+            );
+            r.insert("apn-profile".into(), apn_profile);
+            r.insert("auto-fcc-unlock".into(), auto_fcc);
+            r.insert(
+                "disabled".into(),
+                if disabled { "yes" } else { "no" }.into(),
+            );
+            r.insert("running".into(), if running { "yes" } else { "no" }.into());
+            rows.push(r);
+        }
+
+        for s in saved_rows {
+            let name = s.get("name").cloned().unwrap_or_default();
+            if name.is_empty() || matched_saved.contains(&name) {
+                continue;
+            }
+            let mut r = s;
+            r.entry("model".into())
+                .or_insert_with(|| "(not attached)".into());
+            r.entry("apn-profile".into())
+                .or_insert_with(|| "default".into());
+            r.entry("auto-fcc-unlock".into())
+                .or_insert_with(|| "yes".into());
+            r.entry("disabled".into()).or_insert_with(|| "no".into());
+            r.insert("running".into(), "no".into());
+            rows.push(r);
+        }
+
+        (rows, modems)
+    }
+
+    fn list_lte_apn_rows(&self) -> Vec<BTreeMap<String, String>> {
+        let saved = self.backend.list_generic("interface/lte/apn");
+        let has_default = saved
+            .iter()
+            .any(|r| r.get("name").map(String::as_str) == Some("default"));
+        let mut out = Vec::with_capacity(saved.len() + usize::from(!has_default));
+        if !has_default {
+            out.push(default_lte_apn_row());
+        }
+        out.extend(saved);
+        out
+    }
+
+    fn resolve_lte_apn_config(&self, name: &str) -> openros_sys::wwan::LteApnConfig {
+        let rows = self.list_lte_apn_rows();
+        let row = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some(name))
+            .or_else(|| rows.first());
+        match row {
+            Some(r) => lte_apn_config_from_row(r),
+            None => openros_sys::wwan::LteApnConfig::default(),
         }
     }
 
@@ -2667,12 +2977,377 @@ impl<B: SystemBackend> Engine<B> {
                     ));
                 }
                 if sensors.is_empty() {
-                    lines.push(" (no hardware hwmon/thermal sensors exposed by platform)".into());
+                    lines.push(
+                        " (no hardware hwmon/thermal/SMBus sensors exposed by platform)".into(),
+                    );
                 }
                 Ok(CommandOutput {
                     text: format!("{}\n", lines.join("\n")),
                     rows: sensors,
                 })
+            }
+            ("system/i2c", "print") => {
+                let buses = openros_sys::i2c::list_buses();
+                let mut lines = vec![
+                    " #  BUS  DEVICE       TYPE   NAME                             DEVICES"
+                        .to_string(),
+                ];
+                let mut rows = Vec::with_capacity(buses.len());
+                for (i, b) in buses.iter().enumerate() {
+                    let devices_str = b
+                        .bound_devices
+                        .iter()
+                        .map(|d| match &d.driver {
+                            Some(drv) if drv != &d.name => {
+                                format!("0x{:02x}:{}({drv})", d.address, d.name)
+                            }
+                            _ => format!("0x{:02x}:{}", d.address, d.name),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    lines.push(format!(
+                        " {:<2} {:<4} {:<12} {:<6} {:<32} {}",
+                        i,
+                        b.bus,
+                        b.device,
+                        b.adapter_type,
+                        b.name,
+                        if devices_str.is_empty() {
+                            "-"
+                        } else {
+                            &devices_str
+                        }
+                    ));
+                    let mut r = BTreeMap::new();
+                    r.insert(".id".into(), format!("*I{:X}", b.bus));
+                    r.insert("bus".into(), b.bus.to_string());
+                    r.insert("device".into(), b.device.clone());
+                    r.insert("type".into(), b.adapter_type.clone());
+                    r.insert("name".into(), b.name.clone());
+                    r.insert(
+                        "dev-node".into(),
+                        if b.has_dev_node { "yes" } else { "no" }.into(),
+                    );
+                    r.insert("devices".into(), devices_str);
+                    rows.push(r);
+                }
+                if buses.is_empty() {
+                    lines
+                        .push(" (no I2C/SMBus adapters exposed under /sys/bus/i2c/devices)".into());
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("system/i2c", "scan") => {
+                let bus = parse_i2c_bus(&kv, &positional)?;
+                let first = match kv.get("first") {
+                    Some(raw) => openros_sys::i2c::parse_u8_hex_or_dec(raw)?,
+                    None => openros_sys::i2c::MIN_I2C_ADDR,
+                };
+                let last = match kv.get("last") {
+                    Some(raw) => openros_sys::i2c::parse_u8_hex_or_dec(raw)?,
+                    None => openros_sys::i2c::MAX_I2C_ADDR,
+                };
+                let entries = openros_sys::i2c::scan_bus(bus, first, last)?;
+                let grid = openros_sys::i2c::format_scan_grid(bus, &entries);
+                let mut rows = Vec::new();
+                for e in &entries {
+                    if e.status == openros_sys::i2c::I2cSlotStatus::Empty {
+                        continue;
+                    }
+                    let mut r = BTreeMap::new();
+                    r.insert("bus".into(), bus.to_string());
+                    r.insert("address".into(), format!("0x{:02x}", e.address));
+                    r.insert(
+                        "status".into(),
+                        match e.status {
+                            openros_sys::i2c::I2cSlotStatus::Present => "present".into(),
+                            openros_sys::i2c::I2cSlotStatus::BusyByDriver => "busy".into(),
+                            openros_sys::i2c::I2cSlotStatus::Empty => "empty".into(),
+                        },
+                    );
+                    if let Some(name) = &e.name {
+                        r.insert("name".into(), name.clone());
+                    }
+                    if let Some(drv) = &e.driver {
+                        r.insert("driver".into(), drv.clone());
+                    }
+                    rows.push(r);
+                }
+                Ok(CommandOutput {
+                    text: format!("{grid}\n"),
+                    rows,
+                })
+            }
+            ("system/i2c", "get") => {
+                let bus = parse_i2c_bus(&kv, &positional)?;
+                let addr_raw = kv.get("address").ok_or(
+                    "usage: /system i2c get bus=<n> address=<hex|dec> [register=<hex|dec>] [mode=b|w|c]",
+                )?;
+                let addr = openros_sys::i2c::validate_i2c_address(
+                    openros_sys::i2c::parse_u8_hex_or_dec(addr_raw)?,
+                )?;
+                let reg = match kv.get("register") {
+                    Some(raw) => Some(openros_sys::i2c::parse_u8_hex_or_dec(raw)?),
+                    None => None,
+                };
+                let mode = match kv.get("mode") {
+                    Some(raw) => openros_sys::i2c::SmbusMode::parse(raw)?,
+                    None => openros_sys::i2c::SmbusMode::Byte,
+                };
+                let val = openros_sys::i2c::smbus_get(bus, addr, reg, mode)?;
+                let hex_val = if mode == openros_sys::i2c::SmbusMode::Word {
+                    format!("0x{val:04x}")
+                } else {
+                    format!("0x{val:02x}")
+                };
+                let reg_str = reg
+                    .map(|r| format!("0x{r:02x}"))
+                    .unwrap_or_else(|| "-".into());
+                let mut row = BTreeMap::new();
+                row.insert("bus".into(), bus.to_string());
+                row.insert("address".into(), format!("0x{addr:02x}"));
+                row.insert("register".into(), reg_str.clone());
+                row.insert("mode".into(), mode.label().into());
+                row.insert("value".into(), hex_val.clone());
+                row.insert("decimal".into(), val.to_string());
+                Ok(CommandOutput {
+                    text: format!(
+                        "bus=i2c-{bus} address=0x{addr:02x} register={reg_str} mode={} value={hex_val} ({val})\n",
+                        mode.label()
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("system/i2c", "set") => {
+                let bus = parse_i2c_bus(&kv, &positional)?;
+                let addr_raw = kv.get("address").ok_or(
+                    "usage: /system i2c set bus=<n> address=<hex|dec> register=<hex|dec> value=<hex|dec> [mode=b|w|c]",
+                )?;
+                let addr = openros_sys::i2c::validate_i2c_address(
+                    openros_sys::i2c::parse_u8_hex_or_dec(addr_raw)?,
+                )?;
+                let mode = match kv.get("mode") {
+                    Some(raw) => openros_sys::i2c::SmbusMode::parse(raw)?,
+                    None => openros_sys::i2c::SmbusMode::Byte,
+                };
+                let reg = match kv.get("register") {
+                    Some(raw) => openros_sys::i2c::parse_u8_hex_or_dec(raw)?,
+                    None if mode == openros_sys::i2c::SmbusMode::ByteNoReg => 0,
+                    None => {
+                        return Err(
+                            "usage: /system i2c set bus=<n> address=<hex|dec> register=<hex|dec> value=<hex|dec> [mode=b|w|c]".into(),
+                        );
+                    }
+                };
+                let val_raw = kv.get("value").ok_or(
+                    "usage: /system i2c set bus=<n> address=<hex|dec> register=<hex|dec> value=<hex|dec> [mode=b|w|c]",
+                )?;
+                let value = openros_sys::i2c::parse_u16_hex_or_dec(val_raw)?;
+                openros_sys::i2c::smbus_set(bus, addr, reg, value, mode)?;
+                let hex_val = if mode == openros_sys::i2c::SmbusMode::Word {
+                    format!("0x{value:04x}")
+                } else {
+                    format!("0x{value:02x}")
+                };
+                let mut row = BTreeMap::new();
+                row.insert("bus".into(), bus.to_string());
+                row.insert("address".into(), format!("0x{addr:02x}"));
+                row.insert("register".into(), format!("0x{reg:02x}"));
+                row.insert("mode".into(), mode.label().into());
+                row.insert("value".into(), hex_val.clone());
+                row.insert("decimal".into(), value.to_string());
+                Ok(CommandOutput {
+                    text: format!(
+                        "wrote {hex_val} ({value}) to i2c-{bus}@0x{addr:02x} register=0x{reg:02x} mode={}\n",
+                        mode.label()
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("system/i2c", "dump") => {
+                let bus = parse_i2c_bus(&kv, &positional)?;
+                let addr_raw = kv.get("address").ok_or(
+                    "usage: /system i2c dump bus=<n> address=<hex|dec> [start=0x00] [end=0xff]",
+                )?;
+                let addr = openros_sys::i2c::validate_i2c_address(
+                    openros_sys::i2c::parse_u8_hex_or_dec(addr_raw)?,
+                )?;
+                let start = match kv.get("start") {
+                    Some(raw) => openros_sys::i2c::parse_u8_hex_or_dec(raw)?,
+                    None => 0x00,
+                };
+                let end = match kv.get("end") {
+                    Some(raw) => openros_sys::i2c::parse_u8_hex_or_dec(raw)?,
+                    None => 0xff,
+                };
+                let bytes = openros_sys::i2c::smbus_dump(bus, addr, start, end)?;
+                let table = openros_sys::i2c::format_dump_table(bus, addr, start, end, &bytes);
+                let mut rows = Vec::with_capacity(bytes.len());
+                for (&reg, maybe_byte) in &bytes {
+                    let mut r = BTreeMap::new();
+                    r.insert("bus".into(), bus.to_string());
+                    r.insert("address".into(), format!("0x{addr:02x}"));
+                    r.insert("register".into(), format!("0x{reg:02x}"));
+                    match maybe_byte {
+                        Some(b) => {
+                            r.insert("value".into(), format!("0x{b:02x}"));
+                            r.insert("decimal".into(), b.to_string());
+                        }
+                        None => {
+                            r.insert("value".into(), "XX".into());
+                        }
+                    }
+                    rows.push(r);
+                }
+                Ok(CommandOutput {
+                    text: format!("{table}\n"),
+                    rows,
+                })
+            }
+            ("system/i2c", "m2-power") => {
+                let action = kv
+                    .get("action")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "status".into());
+                match action.as_str() {
+                    "discover" => {
+                        let cands = openros_sys::i2c::discover_m2_power_expanders()?;
+                        let mut lines = vec![
+                            " #  BUS  ADDRESS  STATUS   FAMILY                        BOUND"
+                                .to_string(),
+                        ];
+                        let mut rows = Vec::with_capacity(cands.len());
+                        for (i, c) in cands.iter().enumerate() {
+                            let status_s = match c.status {
+                                openros_sys::i2c::I2cSlotStatus::Present => "present",
+                                openros_sys::i2c::I2cSlotStatus::BusyByDriver => "busy",
+                                openros_sys::i2c::I2cSlotStatus::Empty => "empty",
+                            };
+                            let bound_s = match (&c.bound_name, &c.bound_driver) {
+                                (Some(n), Some(d)) if n != d => format!("{n}({d})"),
+                                (Some(n), _) => n.clone(),
+                                (None, Some(d)) => d.clone(),
+                                (None, None) => "-".into(),
+                            };
+                            lines.push(format!(
+                                " {:<2} {:<4} 0x{:02x}     {:<8} {:<29} {}",
+                                i, c.bus, c.address, status_s, c.guessed_family, bound_s
+                            ));
+                            let mut r = BTreeMap::new();
+                            r.insert("bus".into(), c.bus.to_string());
+                            r.insert("device".into(), c.device.clone());
+                            r.insert("bus-name".into(), c.bus_name.clone());
+                            r.insert("address".into(), format!("0x{:02x}", c.address));
+                            r.insert("status".into(), status_s.into());
+                            r.insert("family".into(), c.guessed_family.clone());
+                            if let Some(bn) = &c.bound_name {
+                                r.insert("bound-name".into(), bn.clone());
+                            }
+                            if let Some(bd) = &c.bound_driver {
+                                r.insert("bound-driver".into(), bd.clone());
+                            }
+                            rows.push(r);
+                        }
+                        if cands.is_empty() {
+                            lines.push(
+                                " (no I2C GPIO expanders found on 0x20..=0x27 or 0x38..=0x3f)"
+                                    .into(),
+                            );
+                        }
+                        Ok(CommandOutput {
+                            text: format!("{}\n", lines.join("\n")),
+                            rows,
+                        })
+                    }
+                    "status" => {
+                        let saved = self
+                            .backend
+                            .list_generic("system/i2c/m2-power")
+                            .into_iter()
+                            .next();
+                        if let Some(row) = saved {
+                            let text = format_m2_power_status_row(&row);
+                            Ok(CommandOutput {
+                                text,
+                                rows: vec![row],
+                            })
+                        } else {
+                            Ok(CommandOutput {
+                                text: "  enabled: no\n  (no M.2 I2C power profile persisted; run /system i2c m2-power action=discover)\n"
+                                    .into(),
+                                rows: Vec::new(),
+                            })
+                        }
+                    }
+                    "save" => {
+                        let existing = self
+                            .backend
+                            .list_generic("system/i2c/m2-power")
+                            .into_iter()
+                            .next();
+                        let base_cfg = existing
+                            .as_ref()
+                            .and_then(|r| m2_power_config_from_row(r).ok().map(|(_, c)| c));
+                        let cfg = parse_m2_power_config_from_kv(&kv, base_cfg.as_ref())?;
+                        let enabled = parse_bool_flag_opt(kv.get("enabled"))?.unwrap_or(true);
+                        let row = m2_power_config_to_row(enabled, &cfg);
+                        if let Some(id) = existing.as_ref().and_then(|r| r.get(".id")).cloned() {
+                            self.backend
+                                .set_generic("system/i2c/m2-power", &id, row.clone())?;
+                        } else {
+                            self.backend
+                                .add_generic("system/i2c/m2-power", row.clone())?;
+                        }
+                        Ok(CommandOutput {
+                            text: format!(
+                                "saved M.2 I2C power profile:\n{}",
+                                format_m2_power_status_row(&row)
+                            ),
+                            rows: vec![row],
+                        })
+                    }
+                    "on" | "off" => {
+                        let power_on = action == "on";
+                        let existing = self
+                            .backend
+                            .list_generic("system/i2c/m2-power")
+                            .into_iter()
+                            .next();
+                        let base_cfg = existing
+                            .as_ref()
+                            .and_then(|r| m2_power_config_from_row(r).ok().map(|(_, c)| c));
+                        let cfg = parse_m2_power_config_from_kv(&kv, base_cfg.as_ref())?;
+                        let persist = parse_bool_flag_opt(kv.get("persist"))?.unwrap_or(false);
+                        let report = if power_on {
+                            openros_sys::i2c::apply_m2_power_on(&cfg)?
+                        } else {
+                            openros_sys::i2c::apply_m2_power_off(&cfg)?
+                        };
+                        if persist {
+                            let enabled =
+                                parse_bool_flag_opt(kv.get("enabled"))?.unwrap_or(power_on);
+                            let save_row = m2_power_config_to_row(enabled, &cfg);
+                            if let Some(id) = existing.as_ref().and_then(|r| r.get(".id")).cloned()
+                            {
+                                self.backend
+                                    .set_generic("system/i2c/m2-power", &id, save_row)?;
+                            } else {
+                                self.backend.add_generic("system/i2c/m2-power", save_row)?;
+                            }
+                        }
+                        let (text, row) = format_m2_power_report(&report, persist);
+                        Ok(CommandOutput {
+                            text,
+                            rows: vec![row],
+                        })
+                    }
+                    other => Err(format!(
+                        "invalid m2-power action '{other}' (expected discover|status|on|off|save)"
+                    )),
+                }
             }
             ("system/resource/cpu", "print") => {
                 let rows = read_resource_cpu_rows();
@@ -4172,7 +4847,7 @@ impl<B: SystemBackend> Engine<B> {
                         openros_backup::BackupMode::PortablePassphrase,
                     ),
                     None => (
-                        b"openros-device-key".to_vec(),
+                        self.device_backup_key()?,
                         openros_backup::BackupMode::DeviceKey,
                     ),
                 };
@@ -4190,11 +4865,10 @@ impl<B: SystemBackend> Engine<B> {
                     .or_else(|| positional.first())
                     .ok_or("missing parameter 'name'")?;
                 let path = self.resolve_file_path(raw_name);
-                let secret = kv
-                    .get("password")
-                    .filter(|p| !p.is_empty())
-                    .map(|p| p.as_bytes().to_vec())
-                    .unwrap_or_else(|| b"openros-device-key".to_vec());
+                let secret = match kv.get("password").filter(|p| !p.is_empty()) {
+                    Some(p) => p.as_bytes().to_vec(),
+                    None => self.device_backup_key()?,
+                };
                 let meta = openros_backup::verify_backup(&path, &secret)?;
                 Ok(CommandOutput::message(format!(
                     "Backup OK: identity={}, mode={:?}, bytes={}\n",
@@ -4207,11 +4881,10 @@ impl<B: SystemBackend> Engine<B> {
                     .or_else(|| positional.first())
                     .ok_or("missing parameter 'name'")?;
                 let path = self.resolve_file_path(raw_name);
-                let secret = kv
-                    .get("password")
-                    .filter(|p| !p.is_empty())
-                    .map(|p| p.as_bytes().to_vec())
-                    .unwrap_or_else(|| b"openros-device-key".to_vec());
+                let secret = match kv.get("password").filter(|p| !p.is_empty()) {
+                    Some(p) => p.as_bytes().to_vec(),
+                    None => self.device_backup_key()?,
+                };
                 let snap = openros_backup::load_backup(&path, &secret)?;
                 self.backend.restore(snap)?;
                 // [H-11] Clear undo/redo history after full backup load so /undo cannot wipe restored state
@@ -4416,6 +5089,480 @@ impl<B: SystemBackend> Engine<B> {
                     std::fs::remove_file(&path)
                         .map_err(|e| format!("failed to remove '{}': {e}", t))?;
                 }
+                Ok(CommandOutput::empty())
+            }
+
+            // ---- 4G/5G WWAN / LTE interfaces & APN profiles ----
+            ("interface/lte", "print") => {
+                let (rows, _modems) = self.merged_lte_rows();
+                let mut lines = vec![
+                    "Flags: R - RUNNING; X - DISABLED".to_string(),
+                    " #  FLAGS NAME   MODEL                     VID:PID   GEN       DRIVER     NETDEV    CTRL             APN"
+                        .to_string(),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    let mut flags = String::new();
+                    if r.get("running").map(String::as_str) == Some("yes") {
+                        flags.push('R');
+                    }
+                    if r.get("disabled").map(String::as_str) == Some("yes") {
+                        flags.push('X');
+                    }
+                    lines.push(format!(
+                        " {:<2} {:<5} {:<6} {:<25} {:<9} {:<9} {:<10} {:<9} {:<16} {}",
+                        i,
+                        flags,
+                        r.get("name").map(String::as_str).unwrap_or(""),
+                        r.get("model").map(String::as_str).unwrap_or(""),
+                        r.get("vid-pid").map(String::as_str).unwrap_or("-"),
+                        r.get("generation").map(String::as_str).unwrap_or("-"),
+                        r.get("driver").map(String::as_str).unwrap_or("-"),
+                        r.get("netdev").map(String::as_str).unwrap_or("-"),
+                        r.get("control-port").map(String::as_str).unwrap_or("-"),
+                        r.get("apn-profile")
+                            .map(String::as_str)
+                            .unwrap_or("default"),
+                    ));
+                }
+                if rows.is_empty() {
+                    lines.push(
+                        " (no 4G/5G LTE modems detected; run /system i2c m2-power action=discover if using an M.2 slot)"
+                            .into(),
+                    );
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("interface/lte", "monitor") => {
+                let (_, modems) = self.merged_lte_rows();
+                let target = kv
+                    .get("numbers")
+                    .or_else(|| kv.get("name"))
+                    .or_else(|| positional.first())
+                    .map(String::as_str);
+                let modem = select_wwan_modem(&modems, target).ok_or_else(|| {
+                    "no 4G/5G LTE modem detected (run /system i2c m2-power action=discover or /interface lte m2-power-on)"
+                        .to_string()
+                })?;
+                let st = openros_sys::wwan::query_modem_status(modem);
+                let mut row = BTreeMap::new();
+                row.insert("name".into(), modem.name.clone());
+                row.insert("model".into(), modem.model.clone());
+                row.insert("vid-pid".into(), modem.vid_pid());
+                row.insert("generation".into(), modem.generation.clone());
+                row.insert("driver".into(), modem.driver.clone());
+                row.insert(
+                    "netdev".into(),
+                    st.netdev.clone().unwrap_or_else(|| "-".into()),
+                );
+                row.insert(
+                    "link-up".into(),
+                    if st.link_up { "yes" } else { "no" }.into(),
+                );
+                if let Some(ip) = &st.ipv4_address {
+                    row.insert("ipv4-address".into(), ip.clone());
+                }
+                row.insert("registration".into(), st.registration.clone());
+                if let Some(op) = &st.operator {
+                    row.insert("operator".into(), op.clone());
+                }
+                if let Some(rat) = &st.access_tech {
+                    row.insert("access-tech".into(), rat.clone());
+                }
+                if let Some(rssi) = st.rssi_dbm {
+                    row.insert("rssi-dbm".into(), rssi.to_string());
+                }
+                if let Some(rsrp) = st.rsrp_dbm {
+                    row.insert("rsrp-dbm".into(), rsrp.to_string());
+                }
+                if let Some(sinr) = &st.sinr_db {
+                    row.insert("sinr-db".into(), sinr.clone());
+                }
+                if !st.raw_detail.is_empty() {
+                    row.insert("detail".into(), st.raw_detail.clone());
+                }
+                let mut lines = vec![
+                    format!("          name: {}", modem.name),
+                    format!("         model: {} ({})", modem.model, modem.vid_pid()),
+                    format!("    generation: {}", modem.generation),
+                    format!("        driver: {}", modem.driver),
+                    format!("        netdev: {}", st.netdev.as_deref().unwrap_or("-")),
+                    format!("       link-up: {}", if st.link_up { "yes" } else { "no" }),
+                    format!(
+                        "  ipv4-address: {}",
+                        st.ipv4_address.as_deref().unwrap_or("-")
+                    ),
+                    format!("  registration: {}", st.registration),
+                ];
+                if let Some(op) = &st.operator {
+                    lines.push(format!("      operator: {op}"));
+                }
+                if let Some(rat) = &st.access_tech {
+                    lines.push(format!("   access-tech: {rat}"));
+                }
+                if let Some(rssi) = st.rssi_dbm {
+                    lines.push(format!("          rssi: {rssi} dBm"));
+                }
+                if let Some(rsrp) = st.rsrp_dbm {
+                    lines.push(format!("          rsrp: {rsrp} dBm"));
+                }
+                if let Some(sinr) = &st.sinr_db {
+                    lines.push(format!("          sinr: {sinr} dB"));
+                }
+                if !st.raw_detail.is_empty() {
+                    lines.push(format!("        detail: {}", st.raw_detail));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows: vec![row],
+                })
+            }
+            ("interface/lte", "set" | "enable" | "disable") => {
+                let (merged_rows, modems) = self.merged_lte_rows();
+                let target = kv
+                    .get("numbers")
+                    .or_else(|| kv.get("name"))
+                    .or_else(|| positional.first())
+                    .map(String::as_str);
+                let lte_name = resolve_lte_target_name(&merged_rows, target);
+                let saved_list = self.backend.list_generic("interface/lte");
+                let existing = saved_list
+                    .into_iter()
+                    .find(|r| r.get("name").map(String::as_str) == Some(lte_name.as_str()));
+                let mut row = existing.clone().unwrap_or_default();
+                let existing_id = row.remove(".id");
+                row.insert("name".into(), lte_name.clone());
+
+                if let Some(apn_name) = kv.get("apn-profile") {
+                    let apn_name = apn_name.trim();
+                    let all_apns = self.list_lte_apn_rows();
+                    if !all_apns
+                        .iter()
+                        .any(|r| r.get("name").map(String::as_str) == Some(apn_name))
+                    {
+                        return Err(format!(
+                            "unknown LTE APN profile '{apn_name}' (add it with /interface lte apn add name={apn_name} apn=...)"
+                        ));
+                    }
+                    row.insert("apn-profile".into(), apn_name.into());
+                } else if !row.contains_key("apn-profile") {
+                    row.insert("apn-profile".into(), "default".into());
+                }
+
+                if let Some(auto_fcc) = parse_bool_flag_opt(kv.get("auto-fcc-unlock"))? {
+                    row.insert(
+                        "auto-fcc-unlock".into(),
+                        if auto_fcc { "yes" } else { "no" }.into(),
+                    );
+                } else if !row.contains_key("auto-fcc-unlock") {
+                    row.insert("auto-fcc-unlock".into(), "yes".into());
+                }
+
+                let disabled = match verb {
+                    "enable" => false,
+                    "disable" => true,
+                    _ => match parse_bool_flag_opt(kv.get("disabled"))? {
+                        Some(b) => b,
+                        None => row.get("disabled").map(String::as_str) == Some("yes"),
+                    },
+                };
+                row.insert(
+                    "disabled".into(),
+                    if disabled { "yes" } else { "no" }.into(),
+                );
+
+                if let Some(id) = existing_id {
+                    self.backend
+                        .set_generic("interface/lte", &id, row.clone())?;
+                } else {
+                    self.backend.add_generic("interface/lte", row.clone())?;
+                }
+
+                let mut action_note = String::new();
+                if self.backend.backend_name() != "mock"
+                    && let Some(modem) = select_wwan_modem(&modems, Some(&lte_name))
+                {
+                    if disabled {
+                        match openros_sys::wwan::disconnect_modem(modem) {
+                            Ok(msg) => action_note = format!(" ({msg})"),
+                            Err(err) => action_note = format!(" (disconnect warning: {err})"),
+                        }
+                    } else {
+                        let auto_fcc = row.get("auto-fcc-unlock").map(String::as_str) != Some("no");
+                        if auto_fcc && modem.fcc_unlock != openros_sys::wwan::FccUnlockMethod::None
+                        {
+                            let _ = openros_sys::wwan::fcc_unlock_modem(modem);
+                        }
+                        let apn_name = row
+                            .get("apn-profile")
+                            .map(String::as_str)
+                            .unwrap_or("default");
+                        let apn_cfg = self.resolve_lte_apn_config(apn_name);
+                        match openros_sys::wwan::connect_modem(modem, &apn_cfg) {
+                            Ok(msg) => action_note = format!(" ({msg})"),
+                            Err(err) => action_note = format!(" (connect warning: {err})"),
+                        }
+                    }
+                }
+                let state_s = if disabled { "disabled" } else { "enabled" };
+                Ok(CommandOutput {
+                    text: format!(
+                        "lte interface '{lte_name}' {state_s} (apn-profile={}){action_note}\n",
+                        row.get("apn-profile")
+                            .map(String::as_str)
+                            .unwrap_or("default")
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("interface/lte", "fcc-unlock") => {
+                let (_, modems) = self.merged_lte_rows();
+                let target = kv
+                    .get("numbers")
+                    .or_else(|| kv.get("name"))
+                    .or_else(|| positional.first())
+                    .map(String::as_str);
+                let modem = select_wwan_modem(&modems, target)
+                    .ok_or_else(|| "no 4G/5G LTE modem detected for FCC unlock".to_string())?;
+                let report = openros_sys::wwan::fcc_unlock_modem(modem)?;
+                let mut row = BTreeMap::new();
+                row.insert("name".into(), modem.name.clone());
+                row.insert("model".into(), report.modem_model.clone());
+                row.insert("control-port".into(), report.control_port.clone());
+                row.insert("method".into(), report.method.as_str().into());
+                row.insert(
+                    "unlocked".into(),
+                    if report.unlocked { "yes" } else { "no" }.into(),
+                );
+                row.insert("commands".into(), report.commands_run.join("; "));
+                row.insert("output".into(), report.output.clone());
+                Ok(CommandOutput {
+                    text: format!(
+                        "FCC unlock {} on {} ({}, method={}): {}\n",
+                        if report.unlocked {
+                            "succeeded"
+                        } else {
+                            "completed"
+                        },
+                        report.modem_model,
+                        report.control_port,
+                        report.method,
+                        if report.output.is_empty() {
+                            "ok"
+                        } else {
+                            report.output.as_str()
+                        }
+                    ),
+                    rows: vec![row],
+                })
+            }
+            ("interface/lte", "m2-power-on") => {
+                let existing = self
+                    .backend
+                    .list_generic("system/i2c/m2-power")
+                    .into_iter()
+                    .next();
+                let base_cfg = existing
+                    .as_ref()
+                    .and_then(|r| m2_power_config_from_row(r).ok().map(|(_, c)| c));
+                let cfg = parse_m2_power_config_from_kv(&kv, base_cfg.as_ref())?;
+                let report = openros_sys::i2c::apply_m2_power_on(&cfg)?;
+                let (mut text, power_row) = format_m2_power_report(&report, false);
+                let modems = openros_sys::wwan::discover_modems();
+                let mut rows = vec![power_row];
+                if modems.is_empty() {
+                    text.push_str(
+                        "discovered modems: none yet (verify BIOS LTE/M.2 settings or wait a few seconds and run /interface lte print)\n",
+                    );
+                } else {
+                    text.push_str(&format!("discovered {} modem(s):\n", modems.len()));
+                    for m in &modems {
+                        text.push_str(&format!(
+                            "  {} — {} ({}) driver={} netdev={}\n",
+                            m.name,
+                            m.model,
+                            m.vid_pid(),
+                            m.driver,
+                            m.netdev.as_deref().unwrap_or("-")
+                        ));
+                        let mut mr = BTreeMap::new();
+                        mr.insert("name".into(), m.name.clone());
+                        mr.insert("model".into(), m.model.clone());
+                        mr.insert("vid-pid".into(), m.vid_pid());
+                        mr.insert("driver".into(), m.driver.clone());
+                        mr.insert(
+                            "netdev".into(),
+                            m.netdev.clone().unwrap_or_else(|| "-".into()),
+                        );
+                        rows.push(mr);
+                    }
+                }
+                Ok(CommandOutput { text, rows })
+            }
+            ("interface/lte/apn", "print") => {
+                let mut rows = self.list_lte_apn_rows();
+                for r in &mut rows {
+                    r.retain(|k, _| !is_secret_param_key(k));
+                }
+                let mut lines = vec![
+                    " #  NAME             APN                      IP-TYPE  AUTH   PEER-DNS  DEF-ROUTE"
+                        .to_string(),
+                ];
+                for (i, r) in rows.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<16} {:<24} {:<8} {:<6} {:<9} {}",
+                        i,
+                        r.get("name").map(String::as_str).unwrap_or(""),
+                        r.get("apn").map(String::as_str).unwrap_or(""),
+                        r.get("ip-type").map(String::as_str).unwrap_or("ipv4"),
+                        r.get("authentication")
+                            .map(String::as_str)
+                            .unwrap_or("none"),
+                        r.get("use-peer-dns").map(String::as_str).unwrap_or("yes"),
+                        r.get("add-default-route")
+                            .map(String::as_str)
+                            .unwrap_or("yes"),
+                    ));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("interface/lte/apn", "add") => {
+                let name = kv
+                    .get("name")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or("usage: /interface lte apn add name=<profile> apn=<apn> [ip-type=ipv4|ipv6|ipv4v6] [authentication=none|pap|chap]")?;
+                let all_apns = self.list_lte_apn_rows();
+                if all_apns
+                    .iter()
+                    .any(|r| r.get("name").map(String::as_str) == Some(name))
+                {
+                    return Err(format!("LTE APN profile '{name}' already exists"));
+                }
+                let apn = kv
+                    .get("apn")
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("internet");
+                let ip_type =
+                    validate_lte_ip_type(kv.get("ip-type").map(String::as_str).unwrap_or("ipv4"))?;
+                let auth = validate_lte_auth(
+                    kv.get("authentication")
+                        .map(String::as_str)
+                        .unwrap_or("none"),
+                )?;
+                let use_peer_dns = parse_bool_flag_opt(kv.get("use-peer-dns"))?.unwrap_or(true);
+                let add_def_route =
+                    parse_bool_flag_opt(kv.get("add-default-route"))?.unwrap_or(true);
+                let mut row = BTreeMap::new();
+                row.insert("name".into(), name.into());
+                row.insert("apn".into(), apn.into());
+                row.insert("ip-type".into(), ip_type.into());
+                row.insert("authentication".into(), auth.into());
+                row.insert("user".into(), kv.get("user").cloned().unwrap_or_default());
+                row.insert(
+                    "password".into(),
+                    kv.get("password").cloned().unwrap_or_default(),
+                );
+                row.insert(
+                    "use-peer-dns".into(),
+                    if use_peer_dns { "yes" } else { "no" }.into(),
+                );
+                row.insert(
+                    "add-default-route".into(),
+                    if add_def_route { "yes" } else { "no" }.into(),
+                );
+                let id = self.backend.add_generic("interface/lte/apn", row.clone())?;
+                row.retain(|k, _| !is_secret_param_key(k));
+                row.insert(".id".into(), id);
+                Ok(CommandOutput {
+                    text: String::new(),
+                    rows: vec![row],
+                })
+            }
+            ("interface/lte/apn", "set") => {
+                let all_apns = self.list_lte_apn_rows();
+                let sel = kv
+                    .get("numbers")
+                    .or_else(|| positional.first())
+                    .or_else(|| kv.get("name"))
+                    .map(String::as_str)
+                    .ok_or("usage: /interface lte apn set <number|name> [apn=...] [ip-type=...] [authentication=...]")?;
+                let existing = resolve_apn_row(&all_apns, sel)
+                    .ok_or_else(|| format!("LTE APN profile '{sel}' not found"))?;
+                let target_name = existing
+                    .get("name")
+                    .cloned()
+                    .unwrap_or_else(|| "default".into());
+                let mut row = existing.clone();
+                let saved_id = self
+                    .backend
+                    .list_generic("interface/lte/apn")
+                    .into_iter()
+                    .find(|r| r.get("name").map(String::as_str) == Some(target_name.as_str()))
+                    .and_then(|r| r.get(".id").cloned());
+                row.remove(".id");
+
+                if let Some(apn) = kv.get("apn") {
+                    row.insert("apn".into(), apn.trim().into());
+                }
+                if let Some(ip_t) = kv.get("ip-type") {
+                    row.insert("ip-type".into(), validate_lte_ip_type(ip_t)?.into());
+                }
+                if let Some(auth) = kv.get("authentication") {
+                    row.insert("authentication".into(), validate_lte_auth(auth)?.into());
+                }
+                if let Some(u) = kv.get("user") {
+                    row.insert("user".into(), u.clone());
+                }
+                if let Some(p) = kv.get("password") {
+                    row.insert("password".into(), p.clone());
+                }
+                if let Some(dns) = parse_bool_flag_opt(kv.get("use-peer-dns"))? {
+                    row.insert("use-peer-dns".into(), if dns { "yes" } else { "no" }.into());
+                }
+                if let Some(rt) = parse_bool_flag_opt(kv.get("add-default-route"))? {
+                    row.insert(
+                        "add-default-route".into(),
+                        if rt { "yes" } else { "no" }.into(),
+                    );
+                }
+                if let Some(id) = saved_id {
+                    self.backend
+                        .set_generic("interface/lte/apn", &id, row.clone())?;
+                } else {
+                    self.backend.add_generic("interface/lte/apn", row.clone())?;
+                }
+                Ok(CommandOutput::empty())
+            }
+            ("interface/lte/apn", "remove") => {
+                let all_apns = self.list_lte_apn_rows();
+                let sel = kv
+                    .get("numbers")
+                    .or_else(|| positional.first())
+                    .or_else(|| kv.get("name"))
+                    .map(String::as_str)
+                    .ok_or("usage: /interface lte apn remove <number|name>")?;
+                let existing = resolve_apn_row(&all_apns, sel)
+                    .ok_or_else(|| format!("LTE APN profile '{sel}' not found"))?;
+                let target_name = existing.get("name").map(String::as_str).unwrap_or("");
+                if target_name == "default" {
+                    return Err("cannot remove built-in 'default' APN profile".into());
+                }
+                let saved_id = self
+                    .backend
+                    .list_generic("interface/lte/apn")
+                    .into_iter()
+                    .find(|r| r.get("name").map(String::as_str) == Some(target_name))
+                    .and_then(|r| r.get(".id").cloned())
+                    .ok_or_else(|| format!("LTE APN profile '{sel}' not found"))?;
+                self.backend
+                    .remove_generic("interface/lte/apn", &saved_id)?;
                 Ok(CommandOutput::empty())
             }
 
@@ -6357,7 +7504,7 @@ impl<B: SystemBackend> Engine<B> {
             }
             ("ip/firewall/address-list", "add") => {
                 let list = kv.get("list").ok_or("missing parameter 'list'")?.clone();
-                let address = kv
+                let raw_address = kv
                     .get("address")
                     .ok_or("missing parameter 'address'")?
                     .clone();
@@ -6367,11 +7514,41 @@ impl<B: SystemBackend> Engine<B> {
                     .transpose()?
                     .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
-                let id = self.backend.add_address_list(list, address, comment)?;
-                if disabled {
-                    self.backend.set_address_list_disabled(&id, true)?;
+                // RouterOS accepts DNS names in address-list entries and resolves them itself.
+                let addresses: Vec<String> = if is_ip_or_cidr_or_range(&raw_address) {
+                    vec![raw_address]
+                } else {
+                    use std::net::ToSocketAddrs;
+                    let resolved: Vec<String> = match (raw_address.as_str(), 0u16).to_socket_addrs()
+                    {
+                        Ok(it) => it
+                            .filter_map(|sa| match sa {
+                                std::net::SocketAddr::V4(v4) => Some(v4.ip().to_string()),
+                                _ => None,
+                            })
+                            .collect(),
+                        Err(_) => Vec::new(),
+                    };
+                    if resolved.is_empty() {
+                        return Err(format!(
+                            "cannot resolve address-list hostname '{raw_address}'"
+                        ));
+                    }
+                    resolved
+                };
+                let mut first_id = None;
+                for address in addresses {
+                    let id =
+                        self.backend
+                            .add_address_list(list.clone(), address, comment.clone())?;
+                    if disabled {
+                        self.backend.set_address_list_disabled(&id, true)?;
+                    }
+                    if first_id.is_none() {
+                        first_id = Some(id);
+                    }
                 }
-                Ok(ret_output(id))
+                Ok(ret_output(first_id.unwrap_or_default()))
             }
             ("ip/firewall/address-list", "set") | ("ip/firewall/address-list", "comment") => {
                 let targets = sel_targets()?;
@@ -7046,6 +8223,15 @@ impl<B: SystemBackend> Engine<B> {
                     if !r.comment.is_empty() {
                         row.insert("comment".into(), r.comment.clone());
                     }
+                    if !r.forward_to.is_empty() {
+                        row.insert("forward-to".into(), r.forward_to.clone());
+                    }
+                    if r.match_subdomain {
+                        row.insert("match-subdomain".into(), "yes".into());
+                    }
+                    if !r.regexp.is_empty() {
+                        row.insert("regexp".into(), r.regexp.clone());
+                    }
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -7054,11 +8240,31 @@ impl<B: SystemBackend> Engine<B> {
                 })
             }
             ("ip/dns/static", "add") => {
-                let name = kv.get("name").ok_or("missing parameter 'name'")?.clone();
-                let address = kv
-                    .get("address")
-                    .ok_or("missing parameter 'address'")?
-                    .clone();
+                let regexp = kv.get("regexp").cloned().unwrap_or_default();
+                let forward_to = kv.get("forward-to").cloned().unwrap_or_default();
+                let match_subdomain = kv
+                    .get("match-subdomain")
+                    .map(|v| Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'")))
+                    .transpose()?
+                    .unwrap_or_default();
+                let name = match kv.get("name") {
+                    Some(n) => n.clone(),
+                    // RouterOS allows regexp-only entries without a name.
+                    None if !regexp.is_empty() => String::new(),
+                    None => return Err("missing parameter 'name'".into()),
+                };
+                let address = match kv.get("address") {
+                    Some(a) => a.clone(),
+                    // FWD (forward zone) records have no address.
+                    None if kv
+                        .get("type")
+                        .map(|t| t.eq_ignore_ascii_case("FWD"))
+                        .unwrap_or(false) =>
+                    {
+                        String::new()
+                    }
+                    None => return Err("missing parameter 'address'".into()),
+                };
                 let rtype = kv
                     .get("type")
                     .cloned()
@@ -7069,7 +8275,15 @@ impl<B: SystemBackend> Engine<B> {
                     .transpose()?
                     .unwrap_or(false);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
-                let id = self.backend.add_dns_static(name, address, rtype, comment)?;
+                let id = self.backend.add_dns_static_ex(
+                    name,
+                    address,
+                    rtype,
+                    comment,
+                    forward_to,
+                    match_subdomain,
+                    regexp,
+                )?;
                 if disabled {
                     self.backend
                         .set_dns_static(&id, None, None, Some(true), None)?;
@@ -7147,7 +8361,10 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::message("Safe Mode rolled back.\n"))
             }
 
-            (_, "export") => Ok(CommandOutput::message(self.export_all())),
+            (_, "export") => {
+                let inc_sens = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                Ok(CommandOutput::message(self.export_all_for(inc_sens)))
+            }
 
             ("user", "print") => {
                 let raw_rows = self.backend.list_generic("user");
@@ -7172,6 +8389,7 @@ impl<B: SystemBackend> Engine<B> {
                     let mut sanitized = r.clone();
                     sanitized.remove("password");
                     sanitized.remove("winbox-verifier");
+                    sanitized.remove("ssh-hash");
                     rows.push(sanitized);
                 }
                 Ok(CommandOutput {
@@ -7201,20 +8419,30 @@ impl<B: SystemBackend> Engine<B> {
                 {
                     return Err(format!("user '{name}' already exists"));
                 }
+                let raw_pw = kv.get("password").cloned().unwrap_or_default();
+                let is_passwordless =
+                    raw_pw.is_empty() || openros_auth::is_locked_password(&raw_pw);
                 let mut fields = BTreeMap::new();
                 fields.insert("name".into(), name.clone());
                 fields.insert("group".into(), group);
+                // OR-14: A user created without a password (e.g. via `/import` of an `/export`)
+                // must have a locked password and start disabled so it can never log in blank.
                 fields.insert(
                     "password".into(),
-                    kv.get("password").cloned().unwrap_or_default(),
+                    if is_passwordless {
+                        openros_auth::LOCKED_PASSWORD_HASH.to_string()
+                    } else {
+                        raw_pw
+                    },
                 );
                 protect_user_credentials(&name, &mut fields);
                 fields.insert(
                     "disabled".into(),
-                    if kv
-                        .get("disabled")
-                        .and_then(|v| Value::parse_bool(v))
-                        .unwrap_or(false)
+                    if is_passwordless
+                        || kv
+                            .get("disabled")
+                            .and_then(|v| Value::parse_bool(v))
+                            .unwrap_or(false)
                     {
                         "yes"
                     } else {
@@ -7248,15 +8476,29 @@ impl<B: SystemBackend> Engine<B> {
                         .ok_or_else(|| format!("invalid boolean '{dis}'"))?;
                     updates.insert("disabled".into(), if b { "yes" } else { "no" }.into());
                 }
+                if updates.get("disabled").map(String::as_str) == Some("yes")
+                    || updates
+                        .get("group")
+                        .is_some_and(|g| !self.is_full_policy_group(g))
+                {
+                    self.ensure_active_full_admin_remains(&targets)?;
+                }
                 for t in targets {
                     let mut row_updates = updates.clone();
+                    let target_row = rows.iter().find(|r| {
+                        r.get(".id").map(String::as_str) == Some(t.as_str())
+                            || r.get("name").map(String::as_str) == Some(t.as_str())
+                    });
+                    if let (Some(new_group), Some(row)) = (row_updates.get("group"), target_row) {
+                        let target_name = row.get("name").map(String::as_str).unwrap_or("");
+                        let cur_group = row.get("group").map(String::as_str).unwrap_or("");
+                        if target_name == actor && new_group != cur_group {
+                            return Err("cannot change group of currently logged-in user".into());
+                        }
+                    }
                     if row_updates.contains_key("password") {
                         let uname = row_updates.get("name").cloned().unwrap_or_else(|| {
-                            rows.iter()
-                                .find(|r| {
-                                    r.get(".id").map(String::as_str) == Some(t.as_str())
-                                        || r.get("name").map(String::as_str) == Some(t.as_str())
-                                })
+                            target_row
                                 .and_then(|r| r.get("name").cloned())
                                 .unwrap_or_default()
                         });
@@ -9230,6 +10472,7 @@ impl<B: SystemBackend> Engine<B> {
 
             // ---- Generic RouterOS tables for all remaining menus in MENUS ----
             (path, "print") => {
+                let has_sensitive = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
                 let rows = self.backend.list_generic(path);
                 let mut lines = vec![format!("Flags: X - DISABLED (/{path})")];
                 for (i, r) in rows.iter().enumerate() {
@@ -9240,8 +10483,19 @@ impl<B: SystemBackend> Engine<B> {
                     };
                     let fields: Vec<String> = r
                         .iter()
-                        .filter(|(k, _)| k.as_str() != ".id" && k.as_str() != "disabled")
-                        .map(|(k, v)| format!("{k}={v}"))
+                        .filter(|(k, _)| {
+                            k.as_str() != ".id"
+                                && k.as_str() != "disabled"
+                                && k.as_str() != "winbox-verifier"
+                                && k.as_str() != "ssh-hash"
+                        })
+                        .map(|(k, v)| {
+                            if !has_sensitive && is_secret_param_key(k) {
+                                format!("{k}=***")
+                            } else {
+                                format!("{k}={v}")
+                            }
+                        })
                         .collect();
                     lines.push(format!(" {:<2} {} {}", i, flag, fields.join(" ")));
                 }
@@ -9251,7 +10505,17 @@ impl<B: SystemBackend> Engine<B> {
                 })
             }
             (path, "add") => {
-                let id = self.backend.add_generic(path, kv)?;
+                let mut fields = kv.clone();
+                if matches!(
+                    path,
+                    "system/scheduler"
+                        | "system/script"
+                        | "tool/traffic-monitor"
+                        | "tool/netwatch"
+                ) {
+                    fields.insert("owner".into(), actor.to_string());
+                }
+                let id = self.backend.add_generic(path, fields)?;
                 Ok(ret_output(id))
             }
             (path, "set") => {
@@ -9259,6 +10523,15 @@ impl<B: SystemBackend> Engine<B> {
                 let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
                 let mut updates = kv.clone();
                 updates.remove("numbers");
+                if matches!(
+                    path,
+                    "system/scheduler"
+                        | "system/script"
+                        | "tool/traffic-monitor"
+                        | "tool/netwatch"
+                ) {
+                    updates.insert("owner".into(), actor.to_string());
+                }
                 for t in targets {
                     self.backend.set_generic(path, &t, updates.clone())?;
                 }
@@ -9267,6 +10540,9 @@ impl<B: SystemBackend> Engine<B> {
             (path, "remove") => {
                 let rows = self.backend.list_generic(path);
                 let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                if path == "user" {
+                    self.ensure_active_full_admin_remains(&targets)?;
+                }
                 for t in targets {
                     self.backend.remove_generic(path, &t)?;
                 }
@@ -9277,6 +10553,12 @@ impl<B: SystemBackend> Engine<B> {
                 let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
                 let mut upd = BTreeMap::new();
                 upd.insert("disabled".into(), "no".into());
+                if matches!(
+                    path,
+                    "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                ) {
+                    upd.insert("owner".into(), actor.to_string());
+                }
                 for t in targets {
                     self.backend.set_generic(path, &t, upd.clone())?;
                 }
@@ -9285,6 +10567,9 @@ impl<B: SystemBackend> Engine<B> {
             (path, "disable") => {
                 let rows = self.backend.list_generic(path);
                 let targets = self.resolve_targets(&positional, &kv, &rows, true)?;
+                if path == "user" {
+                    self.ensure_active_full_admin_remains(&targets)?;
+                }
                 let mut upd = BTreeMap::new();
                 upd.insert("disabled".into(), "yes".into());
                 for t in targets {
@@ -9319,7 +10604,68 @@ impl<B: SystemBackend> Engine<B> {
         }
     }
 
+    /// Load or generate a per-device random 32-byte backup key stored with mode 0600 (OR-06).
+    fn device_backup_key(&self) -> Result<Vec<u8>, String> {
+        let key_path = if self.files_dir == std::path::Path::new("/rw/files") {
+            PathBuf::from("/rw/etc/openros/.device-backup.key")
+        } else {
+            self.files_dir.join(".device-backup.key")
+        };
+        if let Ok(existing) = std::fs::read(&key_path)
+            && existing.len() >= 32
+        {
+            return Ok(existing);
+        }
+        if let Some(parent) = key_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut key = [0u8; 32];
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            let mut urandom = std::fs::File::open("/dev/urandom")
+                .map_err(|e| format!("failed to open /dev/urandom for backup key: {e}"))?;
+            urandom
+                .read_exact(&mut key)
+                .map_err(|e| format!("failed to read random backup key: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            for (i, b) in key.iter_mut().enumerate() {
+                *b = ((now >> ((i % 16) * 8)) as u8) ^ (i as u8).wrapping_mul(37);
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&key_path)
+                .map_err(|e| format!("failed to create device backup key: {e}"))?;
+            f.write_all(&key)
+                .map_err(|e| format!("failed to write device backup key: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&key_path, &key)
+                .map_err(|e| format!("failed to write device backup key: {e}"))?;
+        }
+        Ok(key.to_vec())
+    }
+
     pub fn export_all(&self) -> String {
+        self.export_all_for(false)
+    }
+
+    pub fn export_all_for(&self, include_sensitive: bool) -> String {
         let mut out = String::from("# OpenROS-Rust configuration export\n");
         out.push_str(&format!(
             "/system identity\nset name={}\n",
@@ -9694,21 +11040,35 @@ impl<B: SystemBackend> Engine<B> {
                     if tbl == "user" && r.get("name").map(String::as_str) == Some("admin") {
                         continue;
                     }
-                    let parts: Vec<String> = r
+                    let mut parts: Vec<String> = r
                         .iter()
                         .filter(|(k, v)| {
                             !k.starts_with('.')
                                 && !v.is_empty()
                                 && !(tbl == "user"
-                                    && matches!(k.as_str(), "password" | "winbox-verifier"))
+                                    && matches!(
+                                        k.as_str(),
+                                        "password" | "winbox-verifier" | "ssh-hash" | "disabled"
+                                    ))
+                                && (include_sensitive || !is_secret_param_key(k))
                         })
                         .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                         .collect();
+                    if tbl == "user" {
+                        // OR-14: Passwords are never exported; mark exported users disabled
+                        // so importing them never creates active passwordless accounts.
+                        parts.push("disabled=yes".into());
+                    }
                     if !parts.is_empty() {
                         section.push_str(&format!("add {}\n", parts.join(" ")));
                     }
                 }
                 if !section.is_empty() {
+                    if tbl == "user" {
+                        out.push_str(
+                            "# Note: exported users omit passwords and are disabled until passwords are set\n",
+                        );
+                    }
                     out.push_str(&format!("{header}\n{section}"));
                 }
             }
@@ -9798,6 +11158,23 @@ impl ResolvedMenu {
     }
 }
 
+/// True when `value` is an IP literal, CIDR or IP range (RouterOS address-list syntax);
+/// anything else (e.g. `my-host.example.com`) is treated as a DNS name.
+fn is_ip_or_cidr_or_range(value: &str) -> bool {
+    let v = value.trim();
+    if v.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some((a, b)) = v.split_once('-') {
+        return a.trim().parse::<std::net::IpAddr>().is_ok()
+            && b.trim().parse::<std::net::IpAddr>().is_ok();
+    }
+    if let Some((addr, _)) = v.split_once('/') {
+        return addr.trim().parse::<std::net::IpAddr>().is_ok();
+    }
+    false
+}
+
 fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
     match menu_path {
         "ip/firewall/filter" | "ip/firewall/nat" | "ip/firewall/mangle" | "ip/firewall/raw" => &[
@@ -9831,6 +11208,9 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "new-mss",
             "place-before",
             "destination",
+            "time",
+            "address-list",
+            "address-list-timeout",
         ],
         "ip/dhcp-client" => &["add-default-route", "use-peer-dns"],
         "ip/dhcp-server" => &["pool", "dhcp-option", "dhcp-option-set"],
@@ -10179,7 +11559,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "dying-gasp",
             "add-dns-entries",
         ],
-        "user" => &["password", "winbox-verifier"],
+        "user" => &["password", "winbox-verifier", "ssh-hash"],
         "queue/simple" => &[
             "name",
             "target",
@@ -10350,6 +11730,33 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
         "ipv6/pool" => &["name", "prefix", "prefix-length"],
         "ipv6/dhcp-server" => &["name", "interface", "address-pool", "lease-time"],
         "ipv6/dhcp-client" => &["interface", "pool-name", "pool-prefix-length", "request"],
+        "ip/dns" => &[
+            "cache-max-ttl",
+            "cache-max-negative-ttl",
+            "max-concurrent-queries",
+            "max-concurrent-tcp-sessions",
+            "verify-doh-cert",
+            "query-server-timeout",
+            "query-total-timeout",
+            "use-doh-server",
+        ],
+        "ip/dns/static" => &[
+            "forward-to",
+            "match-subdomain",
+            "regexp",
+            "ttl",
+            "address-list",
+        ],
+        "ip/dns/forwarders" => &["dns-servers", "verify-doh-cert", "doh-servers"],
+        "ip/service" => &["available-from", "certificate", "tls-version", "vrf"],
+        "snmp" => &[
+            "trap-generators",
+            "trap-version",
+            "trap-community",
+            "trap-target",
+            "trap-interval",
+            "src-address",
+        ],
         _ => &[],
     }
 }
@@ -10424,9 +11831,340 @@ fn parse_civil_to_utc_epoch(date: &str, time: &str, offset_secs: i32) -> Option<
     Some(local_secs - i64::from(offset_secs))
 }
 
+fn parse_i2c_bus(kv: &BTreeMap<String, String>, pos: &[String]) -> Result<u32, String> {
+    let raw = kv
+        .get("bus")
+        .or_else(|| pos.first())
+        .ok_or_else(|| "missing required 'bus' parameter (e.g. bus=0)".to_string())?;
+    let trimmed = raw
+        .trim()
+        .strip_prefix("/dev/i2c-")
+        .or_else(|| raw.trim().strip_prefix("i2c-"))
+        .unwrap_or(raw.trim());
+    trimmed.parse::<u32>().map_err(|_| {
+        format!("invalid I2C/SMBus bus '{raw}' (expected non-negative integer, e.g. bus=0)")
+    })
+}
+
+fn parse_bool_flag_opt(raw: Option<&String>) -> Result<Option<bool>, String> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "yes" | "true" | "1" | "on" => Ok(Some(true)),
+        "no" | "false" | "0" | "off" => Ok(Some(false)),
+        other => Err(format!(
+            "invalid boolean value '{other}' (expected yes|no or true|false)"
+        )),
+    }
+}
+
+fn m2_power_config_to_row(
+    enabled: bool,
+    cfg: &openros_sys::i2c::M2PowerConfig,
+) -> BTreeMap<String, String> {
+    let mut r = BTreeMap::new();
+    r.insert("enabled".into(), if enabled { "yes" } else { "no" }.into());
+    r.insert("profile".into(), cfg.profile.as_str().into());
+    r.insert("bus".into(), cfg.bus.to_string());
+    r.insert("address".into(), format!("0x{:02x}", cfg.address));
+    r.insert("mask".into(), format!("0x{:02x}", cfg.bit_mask));
+    r.insert(
+        "active-low".into(),
+        if cfg.active_low { "yes" } else { "no" }.into(),
+    );
+    if let Some(cr) = cfg.config_reg {
+        r.insert("config-reg".into(), format!("0x{cr:02x}"));
+    }
+    if let Some(or) = cfg.output_reg {
+        r.insert("output-reg".into(), format!("0x{or:02x}"));
+    }
+    if let Some(val) = cfg.raw_value {
+        r.insert("value".into(), format!("0x{val:02x}"));
+    }
+    r.insert("reset-pulse-ms".into(), cfg.reset_pulse_ms.to_string());
+    r.insert("settle-ms".into(), cfg.settle_ms.to_string());
+    r.insert(
+        "pci-rescan".into(),
+        if cfg.pci_rescan { "yes" } else { "no" }.into(),
+    );
+    r
+}
+
+fn m2_power_config_from_row(
+    row: &BTreeMap<String, String>,
+) -> Result<(bool, openros_sys::i2c::M2PowerConfig), String> {
+    let enabled = parse_bool_flag_opt(row.get("enabled"))?.unwrap_or(false);
+    let cfg = parse_m2_power_config_from_kv(row, None)?;
+    Ok((enabled, cfg))
+}
+
+fn parse_m2_power_config_from_kv(
+    kv: &BTreeMap<String, String>,
+    base: Option<&openros_sys::i2c::M2PowerConfig>,
+) -> Result<openros_sys::i2c::M2PowerConfig, String> {
+    let mut cfg = base.cloned().unwrap_or_default();
+    if let Some(p) = kv.get("profile") {
+        cfg.profile = openros_sys::i2c::M2PowerProfile::parse(p)?;
+    }
+    if let Some(b_raw) = kv.get("bus") {
+        let trimmed = b_raw
+            .trim()
+            .strip_prefix("/dev/i2c-")
+            .or_else(|| b_raw.trim().strip_prefix("i2c-"))
+            .unwrap_or(b_raw.trim());
+        cfg.bus = trimmed.parse::<u32>().map_err(|_| {
+            format!("invalid I2C/SMBus bus '{b_raw}' (expected non-negative integer, e.g. bus=0)")
+        })?;
+    }
+    if let Some(addr_raw) = kv.get("address") {
+        let addr = openros_sys::i2c::validate_i2c_address(openros_sys::i2c::parse_u8_hex_or_dec(
+            addr_raw,
+        )?)?;
+        cfg.address = u16::from(addr);
+    }
+    if let Some(mask_raw) = kv.get("mask") {
+        cfg.bit_mask = openros_sys::i2c::parse_u8_hex_or_dec(mask_raw)?;
+    }
+    if let Some(al) = parse_bool_flag_opt(kv.get("active-low"))? {
+        cfg.active_low = al;
+    }
+    if let Some(cr) = kv.get("config-reg") {
+        cfg.config_reg = if cr.trim().is_empty() {
+            None
+        } else {
+            Some(openros_sys::i2c::parse_u8_hex_or_dec(cr)?)
+        };
+    }
+    if let Some(or) = kv.get("output-reg") {
+        cfg.output_reg = if or.trim().is_empty() {
+            None
+        } else {
+            Some(openros_sys::i2c::parse_u8_hex_or_dec(or)?)
+        };
+    }
+    if let Some(val) = kv.get("value") {
+        cfg.raw_value = if val.trim().is_empty() {
+            None
+        } else {
+            Some(openros_sys::i2c::parse_u8_hex_or_dec(val)?)
+        };
+    }
+    if let Some(rp) = kv.get("reset-pulse-ms") {
+        cfg.reset_pulse_ms = rp
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid reset-pulse-ms '{rp}'"))?;
+    }
+    if let Some(sm) = kv.get("settle-ms") {
+        cfg.settle_ms = sm
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid settle-ms '{sm}'"))?;
+    }
+    if let Some(pr) = parse_bool_flag_opt(kv.get("pci-rescan"))? {
+        cfg.pci_rescan = pr;
+    }
+    cfg.validate()?;
+    Ok(cfg)
+}
+
+/// Apply persisted I2C M.2 slot power-on configuration during `openrosd boot-init`
+/// before interface discovery/naming runs so M.2 4G/5G modems power up and enumerate first.
+pub fn apply_boot_m2_power_from_tables(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+) -> Option<Result<openros_sys::i2c::M2PowerReport, String>> {
+    let row = tables.get("system/i2c/m2-power")?.first()?;
+    match m2_power_config_from_row(row) {
+        Ok((false, _)) => None,
+        Ok((true, cfg)) => Some(openros_sys::i2c::apply_m2_power_on(&cfg)),
+        Err(e) => Some(Err(format!(
+            "invalid persisted system/i2c/m2-power config: {e}"
+        ))),
+    }
+}
+
+fn format_m2_power_status_row(row: &BTreeMap<String, String>) -> String {
+    let get = |k: &str, def: &'static str| row.get(k).map(String::as_str).unwrap_or(def);
+    let mut lines = vec![
+        format!("         enabled: {}", get("enabled", "no")),
+        format!("         profile: {}", get("profile", "pca9534")),
+        format!("             bus: i2c-{}", get("bus", "0")),
+        format!("         address: {}", get("address", "0x20")),
+        format!("            mask: {}", get("mask", "0x01")),
+        format!("      active-low: {}", get("active-low", "no")),
+    ];
+    if let Some(cr) = row.get("config-reg") {
+        lines.push(format!("      config-reg: {cr}"));
+    }
+    if let Some(or) = row.get("output-reg") {
+        lines.push(format!("      output-reg: {or}"));
+    }
+    if let Some(val) = row.get("value") {
+        lines.push(format!("           value: {val}"));
+    }
+    lines.push(format!("  reset-pulse-ms: {}", get("reset-pulse-ms", "0")));
+    lines.push(format!("       settle-ms: {}", get("settle-ms", "1500")));
+    lines.push(format!("      pci-rescan: {}", get("pci-rescan", "yes")));
+    format!("{}\n", lines.join("\n"))
+}
+
+fn format_m2_power_report(
+    report: &openros_sys::i2c::M2PowerReport,
+    persisted: bool,
+) -> (String, BTreeMap<String, String>) {
+    let state = if report.power_on { "on" } else { "off" };
+    let mut lines = vec![format!(
+        "M.2 I2C power-{state} applied on i2c-{}@0x{:02x} (profile={}, pci-rescan={}, persisted={}):",
+        report.bus,
+        report.address,
+        report.profile,
+        report.pci_rescan_status,
+        if persisted { "yes" } else { "no" }
+    )];
+    for step in &report.steps {
+        let reg_s = step
+            .register
+            .map(|r| format!(" reg=0x{r:02x}"))
+            .unwrap_or_default();
+        let before_after = match (step.before, step.after) {
+            (Some(b), Some(a)) => format!(" 0x{b:02x} -> 0x{a:02x}"),
+            (None, Some(a)) => format!(" -> 0x{a:02x}"),
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "  - {}{reg_s}{before_after} ({})",
+            step.action, step.detail
+        ));
+    }
+    let mut row = BTreeMap::new();
+    row.insert("bus".into(), report.bus.to_string());
+    row.insert("address".into(), format!("0x{:02x}", report.address));
+    row.insert("profile".into(), report.profile.as_str().into());
+    row.insert("power".into(), state.into());
+    row.insert("steps".into(), report.steps.len().to_string());
+    row.insert("pci-rescan".into(), report.pci_rescan_status.clone());
+    row.insert(
+        "persisted".into(),
+        if persisted { "yes" } else { "no" }.into(),
+    );
+    (format!("{}\n", lines.join("\n")), row)
+}
+
+fn default_lte_apn_row() -> BTreeMap<String, String> {
+    let def = openros_sys::wwan::LteApnConfig::default();
+    let mut r = BTreeMap::new();
+    r.insert(".id".into(), "*A0".into());
+    r.insert("name".into(), def.name);
+    r.insert("apn".into(), def.apn);
+    r.insert("ip-type".into(), def.ip_type);
+    r.insert("authentication".into(), def.auth);
+    r.insert("user".into(), def.user);
+    r.insert("password".into(), def.password);
+    r.insert(
+        "use-peer-dns".into(),
+        if def.use_peer_dns { "yes" } else { "no" }.into(),
+    );
+    r.insert(
+        "add-default-route".into(),
+        if def.add_default_route { "yes" } else { "no" }.into(),
+    );
+    r
+}
+
+fn lte_apn_config_from_row(row: &BTreeMap<String, String>) -> openros_sys::wwan::LteApnConfig {
+    let def = openros_sys::wwan::LteApnConfig::default();
+    openros_sys::wwan::LteApnConfig {
+        name: row.get("name").cloned().unwrap_or(def.name),
+        apn: row.get("apn").cloned().unwrap_or(def.apn),
+        ip_type: row.get("ip-type").cloned().unwrap_or(def.ip_type),
+        auth: row.get("authentication").cloned().unwrap_or(def.auth),
+        user: row.get("user").cloned().unwrap_or(def.user),
+        password: row.get("password").cloned().unwrap_or(def.password),
+        use_peer_dns: row.get("use-peer-dns").map(String::as_str) != Some("no"),
+        add_default_route: row.get("add-default-route").map(String::as_str) != Some("no"),
+    }
+}
+
+fn validate_lte_ip_type(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ipv4" => Ok("ipv4"),
+        "ipv6" => Ok("ipv6"),
+        "ipv4v6" => Ok("ipv4v6"),
+        other => Err(format!(
+            "invalid LTE ip-type '{other}' (expected ipv4|ipv6|ipv4v6)"
+        )),
+    }
+}
+
+fn validate_lte_auth(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok("none"),
+        "pap" => Ok("pap"),
+        "chap" => Ok("chap"),
+        other => Err(format!(
+            "invalid LTE authentication '{other}' (expected none|pap|chap)"
+        )),
+    }
+}
+
+fn select_wwan_modem<'a>(
+    modems: &'a [openros_sys::wwan::WwanModem],
+    selector: Option<&str>,
+) -> Option<&'a openros_sys::wwan::WwanModem> {
+    let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return modems.first();
+    };
+    if let Ok(idx) = sel.parse::<usize>() {
+        return modems.get(idx);
+    }
+    modems
+        .iter()
+        .find(|m| m.name == sel || m.netdev.as_deref() == Some(sel) || m.bus_id == sel)
+}
+
+fn resolve_lte_target_name(merged: &[BTreeMap<String, String>], selector: Option<&str>) -> String {
+    let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return merged
+            .first()
+            .and_then(|r| r.get("name"))
+            .cloned()
+            .unwrap_or_else(|| "lte1".into());
+    };
+    if let Ok(idx) = sel.parse::<usize>()
+        && let Some(r) = merged.get(idx)
+        && let Some(n) = r.get("name")
+    {
+        return n.clone();
+    }
+    if let Some(r) = merged.iter().find(|r| {
+        r.get(".id").map(String::as_str) == Some(sel)
+            || r.get("name").map(String::as_str) == Some(sel)
+    }) && let Some(n) = r.get("name")
+    {
+        return n.clone();
+    }
+    sel.to_string()
+}
+
+fn resolve_apn_row<'a>(
+    rows: &'a [BTreeMap<String, String>],
+    selector: &str,
+) -> Option<&'a BTreeMap<String, String>> {
+    let sel = selector.trim();
+    if let Ok(idx) = sel.parse::<usize>() {
+        return rows.get(idx);
+    }
+    rows.iter().find(|r| {
+        r.get("name").map(String::as_str) == Some(sel)
+            || r.get(".id").map(String::as_str) == Some(sel)
+    })
+}
+
 fn read_system_health_sensors() -> Vec<BTreeMap<String, String>> {
     let mut out = Vec::new();
     let mut idx = 1usize;
+    let (smbus_sensors, seen_hwmon) = openros_sys::i2c::read_smbus_health_sensors();
     if let Ok(rd) = std::fs::read_dir("/sys/class/thermal") {
         let mut entries: Vec<_> = rd.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
@@ -10457,10 +12195,14 @@ fn read_system_health_sensors() -> Vec<BTreeMap<String, String>> {
         let mut entries: Vec<_> = rd.flatten().collect();
         entries.sort_by_key(|e| e.file_name());
         for ent in entries {
+            let hw_dir_name = ent.file_name().to_string_lossy().to_string();
+            if seen_hwmon.contains(&hw_dir_name) {
+                continue;
+            }
             let chip = std::fs::read_to_string(ent.path().join("name"))
                 .ok()
                 .map(|s| s.trim().to_string())
-                .unwrap_or_else(|| ent.file_name().to_string_lossy().to_string());
+                .unwrap_or(hw_dir_name);
             if let Ok(files) = std::fs::read_dir(ent.path()) {
                 for f in files.flatten() {
                     let fnm = f.file_name().to_string_lossy().to_string();
@@ -10507,6 +12249,16 @@ fn read_system_health_sensors() -> Vec<BTreeMap<String, String>> {
                 }
             }
         }
+    }
+    for s in smbus_sensors {
+        let mut r = BTreeMap::new();
+        r.insert(".id".into(), format!("*H{idx:X}"));
+        r.insert("name".into(), s.name);
+        r.insert("value".into(), s.value);
+        r.insert("type".into(), s.unit);
+        r.insert("source".into(), s.source);
+        out.push(r);
+        idx += 1;
     }
     out
 }
@@ -13458,6 +15210,9 @@ pub fn is_secret_param_key(key: &str) -> bool {
             | "preshared-key"
             | "private-key"
             | "passphrase"
+            | "private-password"
+            | "community"
+            | "snmp-community"
             | "wpa-pre-shared-key"
             | "wpa2-pre-shared-key"
             | "authentication-password"
@@ -13473,32 +15228,51 @@ pub fn is_secret_param_key(key: &str) -> bool {
         || k.ends_with("-key")
 }
 
+fn redact_embedded_secrets(value: &str) -> String {
+    value
+        .split_whitespace()
+        .map(|part| {
+            let trimmed = part.trim_end_matches(';');
+            let trailing_semi = if part.len() > trimmed.len() { ";" } else { "" };
+            if let Some((k, _)) = trimmed.split_once('=')
+                && is_secret_param_key(k)
+            {
+                format!("{k}=***{trailing_semi}")
+            } else {
+                part.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Redact sensitive parameter values (passwords, PSKs, secrets, private keys) before recording
 /// an executed CLI line in `/log` so read-only users and remote syslog cannot recover secrets.
+/// Also masks embedded secrets inside quoted script parameters (`on-event=...`, `up-script=...`,
+/// `down-script=...`, `source=...`).
 fn redact_command_secrets(line: &str) -> String {
     let Ok(tokens) = tokenize(line) else {
         // Fallback line-level scan if quotes are malformed
-        return line
-            .split_whitespace()
-            .map(|tok| {
-                if let Some((k, _)) = tok.split_once('=')
-                    && is_secret_param_key(k)
-                {
-                    format!("{k}=***")
-                } else {
-                    tok.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
+        return redact_embedded_secrets(line);
     };
     tokens
         .into_iter()
         .map(|tok| {
-            if let Some((k, _)) = tok.split_once('=')
-                && is_secret_param_key(k)
-            {
-                format!("{k}=***")
+            if let Some((k, v)) = tok.split_once('=') {
+                if is_secret_param_key(k) {
+                    format!("{k}=***")
+                } else {
+                    let clean_v = if v.contains('=') {
+                        redact_embedded_secrets(v)
+                    } else {
+                        v.to_string()
+                    };
+                    if clean_v.contains(' ') {
+                        format!("\"{k}={clean_v}\"")
+                    } else {
+                        format!("{k}={clean_v}")
+                    }
+                }
             } else if tok.contains(' ') {
                 format!("\"{tok}\"")
             } else {
@@ -13603,10 +15377,27 @@ pub fn service_allows_peer(
 
 pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
     if let Some(raw_pw) = fields.get("password").cloned() {
+        let was_hashed = openros_auth::is_stored_password_hash(&raw_pw);
+        let was_locked = openros_auth::is_locked_password(&raw_pw);
         let (stored_hash, verifier_opt) = openros_auth::prepare_user_credentials(username, &raw_pw);
         fields.insert("password".into(), stored_hash);
         if let Some(verifier) = verifier_opt {
             fields.insert("winbox-verifier".into(), verifier);
+        } else if was_locked || raw_pw.is_empty() {
+            fields.remove("winbox-verifier");
+        }
+        if was_locked || raw_pw.is_empty() {
+            // `*` disables SSH password login while still allowing SSH public-key authentication.
+            fields.insert("ssh-hash".into(), "*".into());
+        } else if was_hashed {
+            if openros_auth::is_crypt_hash(&raw_pw) {
+                fields.insert("ssh-hash".into(), raw_pw);
+            }
+        } else {
+            fields.insert(
+                "ssh-hash".into(),
+                openros_auth::hash_linux_sha512_crypt(&raw_pw),
+            );
         }
     }
 }
@@ -14180,6 +15971,465 @@ mod tests {
     }
 
     #[test]
+    fn system_i2c_print_validation_rbac_and_health() {
+        let mut engine = Engine::new(MockBackend::new());
+
+        // 1. `/system i2c print` renders RouterOS table header and structured rows matching sysfs
+        let print_out = engine.execute("/system i2c print", "admin").unwrap();
+        assert!(print_out.text.contains("BUS"));
+        assert!(print_out.text.contains("DEVICE"));
+        assert!(print_out.text.contains("TYPE"));
+        assert!(print_out.text.contains("NAME"));
+        assert!(print_out.text.contains("DEVICES"));
+        for row in &print_out.rows {
+            assert!(row.contains_key(".id"));
+            assert!(row.contains_key("bus"));
+            assert!(row.contains_key("device"));
+            assert!(row.contains_key("type"));
+            assert!(row.contains_key("name"));
+            assert!(row.contains_key("dev-node"));
+            assert!(row.contains_key("devices"));
+        }
+
+        // 2. Invalid bus / address / parameter validation on scan, get, set, dump
+        let err_missing_bus = engine.execute("/system i2c scan", "admin").unwrap_err();
+        assert!(err_missing_bus.contains("bus"), "got: {err_missing_bus}");
+
+        let err_bad_bus = engine
+            .execute("/system i2c scan bus=notanumber", "admin")
+            .unwrap_err();
+        assert!(err_bad_bus.contains("invalid"), "got: {err_bad_bus}");
+
+        let err_missing_dev = engine
+            .execute("/system i2c scan bus=999999", "admin")
+            .unwrap_err();
+        assert!(
+            err_missing_dev.contains("does not exist") || err_missing_dev.contains("Linux"),
+            "got: {err_missing_dev}"
+        );
+
+        let err_low_addr = engine
+            .execute("/system i2c get bus=0 address=0x02 register=0x00", "admin")
+            .unwrap_err();
+        assert!(
+            err_low_addr.contains("out of valid 7-bit range"),
+            "got: {err_low_addr}"
+        );
+
+        let err_high_addr = engine
+            .execute("/system i2c dump bus=0 address=0x78", "admin")
+            .unwrap_err();
+        assert!(
+            err_high_addr.contains("out of valid 7-bit range"),
+            "got: {err_high_addr}"
+        );
+
+        let err_bad_mode = engine
+            .execute(
+                "/system i2c get bus=0 address=0x48 register=0x00 mode=invalid",
+                "admin",
+            )
+            .unwrap_err();
+        assert!(
+            err_bad_mode.contains("invalid SMBus mode"),
+            "got: {err_bad_mode}"
+        );
+
+        let err_set_missing_val = engine
+            .execute(
+                "/system i2c set bus=999999 address=0x48 register=0x01",
+                "admin",
+            )
+            .unwrap_err();
+        assert!(
+            err_set_missing_val.contains("usage:"),
+            "got: {err_set_missing_val}"
+        );
+
+        let err_dump_range = engine
+            .execute(
+                "/system i2c dump bus=999999 address=0x48 start=0x20 end=0x10",
+                "admin",
+            )
+            .unwrap_err();
+        assert!(
+            err_dump_range.contains("invalid dump range") || err_dump_range.contains("Linux"),
+            "got: {err_dump_range}"
+        );
+
+        // 3. RBAC enforcement: read-only user can run read-only verbs (`print`, `scan`, `get`, `dump`)
+        //    but is refused on `/system i2c set` (`Policy::Write` required).
+        engine
+            .execute("/user add name=noc group=read password=secret-noc", "admin")
+            .unwrap();
+        assert!(engine.execute("/system i2c print", "noc").is_ok());
+
+        let ro_dump_err = engine
+            .execute("/system i2c dump bus=999999 address=0x48", "noc")
+            .unwrap_err();
+        assert!(
+            !ro_dump_err.contains("not enough permissions"),
+            "read-only user should pass RBAC on dump, got: {ro_dump_err}"
+        );
+
+        let ro_scan_err = engine
+            .execute("/system i2c scan bus=999999", "noc")
+            .unwrap_err();
+        assert!(
+            !ro_scan_err.contains("not enough permissions"),
+            "read-only user should pass RBAC on scan, got: {ro_scan_err}"
+        );
+
+        let ro_get_err = engine
+            .execute(
+                "/system i2c get bus=999999 address=0x48 register=0x00",
+                "noc",
+            )
+            .unwrap_err();
+        assert!(
+            !ro_get_err.contains("not enough permissions"),
+            "read-only user should pass RBAC on get, got: {ro_get_err}"
+        );
+
+        let ro_set_err = engine
+            .execute(
+                "/system i2c set bus=0 address=0x48 register=0x01 value=0x00",
+                "noc",
+            )
+            .unwrap_err();
+        assert_eq!(ro_set_err, "not enough permissions");
+
+        // 4. `/system health print` includes thermal/hwmon/SMBus sensors with consistent schema
+        let health_out = engine.execute("/system health print", "noc").unwrap();
+        assert!(health_out.text.contains("NAME"));
+        assert!(health_out.text.contains("VALUE"));
+        assert!(health_out.text.contains("TYPE"));
+        for row in &health_out.rows {
+            assert!(row.contains_key(".id"));
+            assert!(row.contains_key("name"));
+            assert!(row.contains_key("value"));
+            assert!(row.contains_key("type"));
+            if let Some(src) = row.get("source") {
+                assert!(src.starts_with("i2c-"), "unexpected source: {src}");
+            }
+        }
+    }
+
+    #[test]
+    fn system_i2c_m2_power_persistence_validation_and_rbac() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=noc group=read password=secret-noc", "admin")
+            .unwrap();
+
+        // 1. Default status + discover are read-only (allowed for `noc`)
+        let st_empty = engine.execute("/system i2c m2-power", "noc").unwrap();
+        assert!(st_empty.text.contains("enabled: no"));
+        assert!(st_empty.rows.is_empty());
+
+        let st_explicit = engine
+            .execute("/system i2c m2-power action=status", "noc")
+            .unwrap();
+        assert!(st_explicit.text.contains("enabled: no"));
+
+        let disc = engine
+            .execute("/system i2c m2-power action=discover", "noc")
+            .unwrap();
+        assert!(disc.text.contains("FAMILY"));
+
+        // 2. Write actions (`save`, `on`, `off`, or `persist=yes`) are denied for read-only user
+        assert_eq!(
+            engine
+                .execute(
+                    "/system i2c m2-power action=save bus=0 address=0x20 profile=pca9534 mask=0x04",
+                    "noc"
+                )
+                .unwrap_err(),
+            "not enough permissions"
+        );
+        assert_eq!(
+            engine
+                .execute(
+                    "/system i2c m2-power action=on bus=0 address=0x20 profile=pca9534",
+                    "noc"
+                )
+                .unwrap_err(),
+            "not enough permissions"
+        );
+        assert_eq!(
+            engine
+                .execute("/system i2c m2-power action=off bus=0 address=0x20", "noc")
+                .unwrap_err(),
+            "not enough permissions"
+        );
+        assert_eq!(
+            engine
+                .execute("/system i2c m2-power action=status persist=yes", "noc")
+                .unwrap_err(),
+            "not enough permissions"
+        );
+
+        // 3. Validation rejects bad profile, out-of-range I2C address, zero mask, custom without output-reg
+        assert!(
+            engine
+                .execute(
+                    "/system i2c m2-power action=save profile=unknown bus=0 address=0x20",
+                    "admin"
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute(
+                    "/system i2c m2-power action=save profile=pca9534 bus=0 address=0x02",
+                    "admin"
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute(
+                    "/system i2c m2-power action=save profile=pca9534 bus=0 address=0x20 mask=0x00",
+                    "admin"
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute(
+                    "/system i2c m2-power action=save profile=custom bus=0 address=0x20",
+                    "admin"
+                )
+                .is_err()
+        );
+
+        // 4. Persist valid profile via `action=save`, verify `action=status`, and verify boot helper
+        let saved = engine
+            .execute(
+                "/system i2c m2-power action=save profile=tca9535 bus=999999 address=0x21 mask=0x04 active-low=yes reset-pulse-ms=50 settle-ms=200 pci-rescan=no enabled=yes",
+                "admin",
+            )
+            .unwrap();
+        assert!(saved.text.contains("tca9535"));
+        assert_eq!(saved.rows.len(), 1);
+        assert_eq!(
+            saved.rows[0].get("enabled").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            saved.rows[0].get("address").map(String::as_str),
+            Some("0x21")
+        );
+        assert_eq!(saved.rows[0].get("mask").map(String::as_str), Some("0x04"));
+        assert_eq!(
+            saved.rows[0].get("active-low").map(String::as_str),
+            Some("yes")
+        );
+
+        let st_saved = engine
+            .execute("/system i2c m2-power action=status", "noc")
+            .unwrap();
+        assert!(st_saved.text.contains("tca9535"));
+        assert!(st_saved.text.contains("0x21"));
+
+        // Boot helper picks up enabled profile (attempts bus 999999 -> returns Some(Err(...)))
+        let snap = engine.backend().snapshot();
+        let boot_res = apply_boot_m2_power_from_tables(&snap.generic_tables);
+        assert!(boot_res.is_some());
+        assert!(boot_res.unwrap().is_err());
+
+        // Disable persisted profile -> boot helper skips (returns None)
+        engine
+            .execute("/system i2c m2-power action=save enabled=no", "admin")
+            .unwrap();
+        let snap_disabled = engine.backend().snapshot();
+        assert!(apply_boot_m2_power_from_tables(&snap_disabled.generic_tables).is_none());
+    }
+
+    #[test]
+    fn interface_lte_and_apn_crud_defaults_and_rbac() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=noc group=read password=secret-noc", "admin")
+            .unwrap();
+
+        // 1. Built-in default APN profile is always visible on `/interface lte apn print`
+        let apn_print = engine.execute("/interface lte apn print", "noc").unwrap();
+        assert_eq!(apn_print.rows.len(), 1);
+        assert_eq!(
+            apn_print.rows[0].get("name").map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            apn_print.rows[0].get("apn").map(String::as_str),
+            Some("internet")
+        );
+        assert_eq!(
+            apn_print.rows[0].get("ip-type").map(String::as_str),
+            Some("ipv4")
+        );
+        assert_eq!(
+            apn_print.rows[0].get("use-peer-dns").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            apn_print.rows[0]
+                .get("add-default-route")
+                .map(String::as_str),
+            Some("yes")
+        );
+
+        // 2. Read-only user cannot mutate APN or LTE interfaces
+        assert_eq!(
+            engine
+                .execute("/interface lte apn add name=telkomsel apn=internet", "noc")
+                .unwrap_err(),
+            "not enough permissions"
+        );
+        assert_eq!(
+            engine
+                .execute("/interface lte set lte1 apn-profile=default", "noc")
+                .unwrap_err(),
+            "not enough permissions"
+        );
+        assert_eq!(
+            engine
+                .execute("/interface lte enable lte1", "noc")
+                .unwrap_err(),
+            "not enough permissions"
+        );
+        assert_eq!(
+            engine
+                .execute("/interface lte disable lte1", "noc")
+                .unwrap_err(),
+            "not enough permissions"
+        );
+        assert_eq!(
+            engine
+                .execute("/interface lte fcc-unlock lte1", "noc")
+                .unwrap_err(),
+            "not enough permissions"
+        );
+        assert_eq!(
+            engine
+                .execute("/interface lte m2-power-on bus=0 address=0x20", "noc")
+                .unwrap_err(),
+            "not enough permissions"
+        );
+
+        // 3. APN CRUD + validation
+        assert!(
+            engine
+                .execute(
+                    "/interface lte apn add name=bad ip-type=ipv9 apn=internet",
+                    "admin"
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute(
+                    "/interface lte apn add name=bad authentication=kerberos apn=internet",
+                    "admin"
+                )
+                .is_err()
+        );
+        engine
+            .execute(
+                "/interface lte apn add name=carrier5g apn=5g.carrier.net ip-type=ipv4v6 authentication=chap user=u1 password=p1",
+                "admin",
+            )
+            .unwrap();
+        // Duplicate APN rejected
+        assert!(
+            engine
+                .execute("/interface lte apn add name=carrier5g apn=other", "admin")
+                .is_err()
+        );
+        // Set existing APN
+        engine
+            .execute(
+                "/interface lte apn set carrier5g apn=5g-fast.carrier.net use-peer-dns=no",
+                "admin",
+            )
+            .unwrap();
+        let apn_after = engine.execute("/interface lte apn print", "noc").unwrap();
+        assert_eq!(apn_after.rows.len(), 2);
+        let c5g = apn_after
+            .rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("carrier5g"))
+            .unwrap();
+        assert_eq!(
+            c5g.get("apn").map(String::as_str),
+            Some("5g-fast.carrier.net")
+        );
+        assert_eq!(c5g.get("use-peer-dns").map(String::as_str), Some("no"));
+
+        // Built-in default APN cannot be removed
+        assert!(
+            engine
+                .execute("/interface lte apn remove default", "admin")
+                .is_err()
+        );
+
+        // 4. `/interface lte` print, set (validates apn-profile), disable, enable
+        let lte_empty = engine.execute("/interface lte print", "noc").unwrap();
+        assert!(lte_empty.text.contains("MODEL"));
+
+        assert!(
+            engine
+                .execute("/interface lte set lte1 apn-profile=nonexistent", "admin")
+                .is_err()
+        );
+        let lte_set = engine
+            .execute(
+                "/interface lte set name=lte1 apn-profile=carrier5g auto-fcc-unlock=yes",
+                "admin",
+            )
+            .unwrap();
+        assert!(lte_set.text.contains("carrier5g"));
+
+        let lte_dis = engine
+            .execute("/interface lte disable lte1", "admin")
+            .unwrap();
+        assert!(lte_dis.text.contains("disabled"));
+
+        let lte_en = engine
+            .execute("/interface lte enable lte1", "admin")
+            .unwrap();
+        assert!(lte_en.text.contains("enabled"));
+
+        let lte_list = engine.execute("/interface lte print", "noc").unwrap();
+        assert_eq!(lte_list.rows.len(), 1);
+        assert_eq!(
+            lte_list.rows[0].get("name").map(String::as_str),
+            Some("lte1")
+        );
+        assert_eq!(
+            lte_list.rows[0].get("apn-profile").map(String::as_str),
+            Some("carrier5g")
+        );
+        assert_eq!(
+            lte_list.rows[0].get("disabled").map(String::as_str),
+            Some("no")
+        );
+
+        // Remove custom APN succeeds
+        engine
+            .execute("/interface lte apn remove carrier5g", "admin")
+            .unwrap();
+        assert_eq!(
+            engine
+                .execute("/interface lte apn print", "noc")
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn system_license_print_reports_mit_license_and_software_id() {
         let mut engine = Engine::new(MockBackend::new());
         let out = engine.execute("/system license print", "admin").unwrap();
@@ -14386,6 +16636,328 @@ mod tests {
             edited.get("owner").map(String::as_str),
             Some("noc"),
             "owner must follow the last editor, not stay with the original creator"
+        );
+    }
+
+    #[test]
+    fn traffic_monitor_and_netwatch_stamp_real_owner_and_deny_write_escalation() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=uji-write group=write password=pw", "admin")
+            .unwrap();
+
+        // Even with spoofed owner=admin, add/set must stamp the real actor (`uji-write`).
+        engine
+            .execute(
+                "/tool traffic-monitor add name=t1 interface=ether1 threshold=1 trigger=above owner=admin on-event=\"/user add name=evil-tm group=full password=x\"",
+                "uji-write",
+            )
+            .unwrap();
+        let tm = engine
+            .backend()
+            .list_generic("tool/traffic-monitor")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("t1"))
+            .unwrap();
+        assert_eq!(tm.get("owner").map(String::as_str), Some("uji-write"));
+        assert!(
+            engine
+                .execute(tm.get("on-event").unwrap(), tm.get("owner").unwrap())
+                .is_err()
+        );
+        assert!(
+            engine
+                .backend()
+                .list_generic("user")
+                .iter()
+                .all(|u| u.get("name").map(String::as_str) != Some("evil-tm"))
+        );
+
+        engine
+            .execute(
+                "/tool netwatch add host=1.1.1.1 owner=admin up-script=\"/user add name=evil-nw group=full password=x\"",
+                "uji-write",
+            )
+            .unwrap();
+        let nw = engine
+            .backend()
+            .list_generic("tool/netwatch")
+            .into_iter()
+            .find(|r| r.get("host").map(String::as_str) == Some("1.1.1.1"))
+            .unwrap();
+        assert_eq!(nw.get("owner").map(String::as_str), Some("uji-write"));
+        assert!(
+            engine
+                .execute(nw.get("up-script").unwrap(), nw.get("owner").unwrap())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn redact_command_secrets_masks_embedded_on_event_passwords() {
+        let cmd = r#"/tool traffic-monitor add name=tes-full-1 interface=ether1 threshold=1 trigger=above on-event="/user add name=tes-lagi group=full password=SANDI_KUAT123""#;
+        let redacted = redact_command_secrets(cmd);
+        assert!(
+            !redacted.contains("SANDI_KUAT123"),
+            "embedded password leaked in redacted log line: {redacted}"
+        );
+        assert!(
+            redacted.contains("password=***"),
+            "expected password=*** in redacted log line: {redacted}"
+        );
+    }
+
+    #[test]
+    fn logged_in_user_cannot_change_own_group() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=Mixradius group=full password=pw", "admin")
+            .unwrap();
+        engine
+            .execute("/user add name=other group=write password=pw2", "Mixradius")
+            .unwrap();
+
+        assert!(
+            engine
+                .execute("/user set Mixradius group=read", "Mixradius")
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute("/user set Mixradius group=write", "Mixradius")
+                .is_err()
+        );
+        // Changing comment on self is allowed, changing another user's group is allowed
+        engine
+            .execute("/user set Mixradius comment=owner", "Mixradius")
+            .unwrap();
+        engine
+            .execute("/user set other group=read", "Mixradius")
+            .unwrap();
+    }
+
+    #[test]
+    fn firewall_queue_upload_mark_matches_qos_fwmark_cross_crate() {
+        use openros_sys::SystemBackend;
+        let mut backend = MockBackend::new();
+        let mut row = BTreeMap::new();
+        row.insert("name".into(), "Home".into());
+        row.insert("target".into(), "192.168.44.2/32".into());
+        row.insert("max-limit".into(), "10000000/10000000".into());
+        backend.add_generic("queue/simple", row).unwrap();
+        let nft = openros_firewall::render_nftables(&backend.snapshot()).unwrap();
+        let expected = format!(
+            "meta mark set 0x{:08x}",
+            openros_qos::simple_queue_upload_fwmark(0)
+        );
+        assert!(nft.contains(&expected), "missing {expected} in nft output");
+    }
+
+    #[test]
+    fn or01_cannot_remove_or_disable_last_active_full_admin() {
+        let mut engine = Engine::new(MockBackend::new());
+        assert!(
+            engine.execute("/user remove admin", "admin").is_err(),
+            "must not allow removing the last active full admin"
+        );
+        assert!(
+            engine.execute("/user disable admin", "admin").is_err(),
+            "must not allow disabling the last active full admin"
+        );
+        assert!(
+            engine
+                .execute("/user set admin disabled=yes", "admin")
+                .is_err(),
+            "must not allow disabling last active full admin via set"
+        );
+
+        // Adding a second active full admin allows disabling the first, but not both
+        engine
+            .execute("/user add name=ops group=full password=OpsSecret123!", "admin")
+            .unwrap();
+        engine.execute("/user disable admin", "ops").unwrap();
+        assert!(
+            engine.execute("/user remove ops", "ops").is_err(),
+            "must not allow removing the remaining active full admin"
+        );
+    }
+
+    #[test]
+    fn or14_export_import_user_without_password_is_disabled_and_locked() {
+        let mut src = Engine::new(MockBackend::new());
+        src.execute(
+            "/user add name=ops group=full password=Kuat-Sekali-99",
+            "admin",
+        )
+        .unwrap();
+        let exported = src.export_all();
+        assert!(
+            exported.contains("name=ops"),
+            "export should include user ops"
+        );
+        assert!(
+            !exported.contains("Kuat-Sekali-99"),
+            "export must not leak plaintext password"
+        );
+
+        // Import exported lines into a fresh engine
+        let mut dst = Engine::new(MockBackend::new());
+        let mut ctx = String::new();
+        for raw in exported.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('/') {
+                ctx = line.to_string();
+                continue;
+            }
+            if ctx == "/user" {
+                let cmd = format!("{ctx} {line}");
+                dst.execute(&cmd, "admin").unwrap();
+            }
+        }
+
+        let ops_row = dst
+            .backend()
+            .list_generic("user")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("ops"))
+            .expect("ops user imported");
+        assert_eq!(
+            ops_row.get("disabled").map(String::as_str),
+            Some("yes"),
+            "imported passwordless user must be disabled"
+        );
+        assert_eq!(
+            ops_row.get("password").map(String::as_str),
+            Some("!"),
+            "imported passwordless user must have locked password"
+        );
+
+        // Even if re-enabled without setting a password, blank login must fail
+        dst.execute("/user enable ops", "admin").unwrap();
+        let mut auth = openros_auth::AuthStore::with_admin_password("adminpw");
+        auth.sync_from_tables(
+            &dst.backend().list_generic("user/group"),
+            &dst.backend().list_generic("user"),
+        );
+        assert!(auth.authenticate("ops", "", openros_auth::Policy::RestApi).is_err());
+        assert!(auth.authenticate("ops", "", openros_auth::Policy::Local).is_err());
+    }
+
+    #[test]
+    fn or04_undo_user_changes_requires_policy_and_redacts_secrets() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=noc group=write password=NocPass!1", "admin")
+            .unwrap();
+        engine
+            .execute("/user add name=tempfull group=full password=SecretOld99!", "admin")
+            .unwrap();
+        engine.execute("/user remove tempfull", "admin").unwrap();
+
+        // Write user must NOT be able to undo a change that restores a deleted full user
+        assert!(
+            engine.execute("/undo", "noc").is_err(),
+            "OR-04: write user must not undo user-table changes"
+        );
+        // Full admin can undo, and description must not leak plaintext password
+        let undone_rm = engine.execute("/undo", "admin").unwrap();
+        assert!(undone_rm.text.contains("Undone:"));
+        let undone_add = engine.execute("/undo", "admin").unwrap();
+        assert!(
+            !undone_add.text.contains("SecretOld99!"),
+            "OR-04: undo description must redact passwords: {}",
+            undone_add.text
+        );
+    }
+
+    #[test]
+    fn or06_backup_requires_policy_sensitive_and_uses_per_device_random_key() {
+        let tmp = std::env::temp_dir().join(format!(
+            "openros-or06-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut engine = Engine::new(MockBackend::new());
+        engine.set_files_dir(tmp.clone());
+        engine
+            .execute("/user add name=noc group=write password=NocPass!1", "admin")
+            .unwrap();
+
+        // Write user lacks `sensitive` and `policy` -> denied
+        assert!(engine.execute("/system backup save name=t1", "noc").is_err());
+        // Admin succeeds
+        engine.execute("/system backup save name=t1", "admin").unwrap();
+        // Backup must NOT decrypt with the old hardcoded "openros-device-key"
+        let backup_path = tmp.join("t1.backup");
+        assert!(
+            openros_backup::verify_backup(&backup_path, b"openros-device-key").is_err(),
+            "OR-06: device backup must not use hardcoded openros-device-key"
+        );
+        // Admin verify & load succeed with per-device key; write user denied
+        engine.execute("/system backup verify name=t1.backup", "admin").unwrap();
+        assert!(engine.execute("/system backup load name=t1.backup", "noc").is_err());
+        engine.execute("/system backup load name=t1.backup", "admin").unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn or07_reset_configuration_requires_policy() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=noc group=write password=NocPass!1", "admin")
+            .unwrap();
+        assert!(
+            engine.execute("/system reset-configuration", "noc").is_err(),
+            "OR-07: write user must not run /system reset-configuration"
+        );
+        assert!(
+            engine.execute("/system reset-configuration", "admin").is_ok(),
+            "full admin can run /system reset-configuration"
+        );
+    }
+
+    #[test]
+    fn or13_sensitive_policy_redacts_secrets_in_print_and_export() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/user add name=viewer group=read password=ViewerPass!1", "admin")
+            .unwrap();
+        engine
+            .execute(
+                "/ppp secret add name=cust1 password=SuperPppSecret!99 service=pppoe",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/interface wireguard add name=wg0 listen-port=51820 private-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "admin",
+            )
+            .unwrap();
+
+        // Read user must not see PPP password in print text or rows
+        let out_read = engine.execute("/ppp secret print", "viewer").unwrap();
+        assert!(
+            !out_read.text.contains("SuperPppSecret!99"),
+            "OR-13: read user print text must redact secret: {}",
+            out_read.text
+        );
+        assert!(
+            out_read.rows.iter().all(|r| !r.contains_key("password")),
+            "OR-13: read user rows must strip password"
+        );
+
+        // Read user export must not contain WireGuard private-key
+        let exp_read = engine.execute("/export", "viewer").unwrap();
+        assert!(
+            !exp_read.text.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            "OR-13: read user /export must strip WireGuard private-key"
         );
     }
 }

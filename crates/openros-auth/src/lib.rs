@@ -23,6 +23,7 @@ const PBKDF2_ITERS: u32 = 100_000;
 pub enum Policy {
     Local,
     Ssh,
+    Ftp,
     Reboot,
     Read,
     Write,
@@ -41,6 +42,7 @@ impl Policy {
         BTreeSet::from([
             Self::Local,
             Self::Ssh,
+            Self::Ftp,
             Self::Reboot,
             Self::Read,
             Self::Write,
@@ -59,6 +61,7 @@ impl Policy {
         match raw.trim().to_ascii_lowercase().as_str() {
             "local" => Ok(Self::Local),
             "ssh" => Ok(Self::Ssh),
+            "ftp" => Ok(Self::Ftp),
             "reboot" => Ok(Self::Reboot),
             "read" => Ok(Self::Read),
             "write" => Ok(Self::Write),
@@ -163,6 +166,16 @@ pub fn hash_password(password: &str) -> String {
     hash_password_with_salt(password, &salt)
 }
 
+/// Sentinel stored in the `password` field when password login is locked (e.g. SSH-key-only
+/// cloud-init user or exported/imported user without a password).
+pub const LOCKED_PASSWORD_HASH: &str = "!";
+
+/// Returns true if `raw` is a locked-password sentinel (`"!"` or `"*"`) that must never be
+/// hashed or accepted for password authentication.
+pub fn is_locked_password(raw: &str) -> bool {
+    matches!(raw, "!" | "*")
+}
+
 /// Returns true if `raw` is already an irreversible stored password hash (`pbkdf2_sha256$...`
 /// or Linux `crypt(3)` such as `$6$...`).
 ///
@@ -199,13 +212,12 @@ fn is_pbkdf2_hash(raw: &str) -> bool {
 /// - If `raw_password` is plaintext (including empty), returns a salted PBKDF2 hash (or empty for
 ///   blank password compatibility) plus an irreversible EC-SRP5 verifier for WinBox 3/4 login.
 pub fn prepare_user_credentials(username: &str, raw_password: &str) -> (String, Option<String>) {
-    if is_stored_password_hash(raw_password) {
+    if is_locked_password(raw_password) {
+        (LOCKED_PASSWORD_HASH.to_string(), None)
+    } else if is_stored_password_hash(raw_password) {
         (raw_password.to_string(), None)
     } else if raw_password.is_empty() {
-        (
-            String::new(),
-            Some(winbox_srp::encode_winbox_verifier(username, "")),
-        )
+        (String::new(), None)
     } else {
         (
             hash_password(raw_password),
@@ -636,6 +648,13 @@ pub fn validate_username(user: &str) -> Result<(), String> {
     {
         return Err(format!("invalid username '{user}'"));
     }
+    // OR-33: Prevent creating user accounts with reserved internal actor names.
+    if matches!(
+        user.to_ascii_lowercase().as_str(),
+        "root" | "system" | "cli" | "boot" | "startup" | "cloud-init" | "scheduler"
+    ) {
+        return Err(format!("reserved username '{user}' is not allowed"));
+    }
     Ok(())
 }
 
@@ -785,7 +804,9 @@ impl AuthStore {
         if password.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
             return Err("password cannot contain NUL or newline".into());
         }
-        let password_hash = if is_stored_password_hash(password) {
+        let password_hash = if is_locked_password(password) {
+            LOCKED_PASSWORD_HASH.to_string()
+        } else if is_stored_password_hash(password) {
             password.to_string()
         } else {
             let salt = derive_salt(name);
@@ -884,7 +905,15 @@ impl AuthStore {
             .users
             .get(canonical)
             .ok_or_else(|| "invalid user name or password".to_string())?;
-        if user.disabled || !verify_password(password, &user.password_hash) {
+        if user.disabled || is_locked_password(&user.password_hash) {
+            return Err("invalid user name or password".into());
+        }
+        // OR-01: Never accept blank passwords over network protocols; allow blank password
+        // login only on the local console (`Policy::Local`) so an operator can set an initial password.
+        if password.is_empty() && required_policy != Policy::Local {
+            return Err("blank password login is not allowed over the network".into());
+        }
+        if !verify_password(password, &user.password_hash) {
             return Err("invalid user name or password".into());
         }
         if !self.has_policy(canonical, required_policy) {
@@ -1057,5 +1086,49 @@ mod tests {
             "an existing hash must be kept verbatim"
         );
         assert!(verifier.is_none(), "no verifier can be derived from a hash");
+    }
+
+    #[test]
+    fn or01_blank_password_rejected_over_network_allowed_on_local_console() {
+        let store = AuthStore::with_admin_password("");
+        for net_policy in [
+            Policy::RestApi,
+            Policy::Api,
+            Policy::Winbox,
+            Policy::Web,
+            Policy::Ssh,
+        ] {
+            assert!(
+                store.authenticate("admin", "", net_policy).is_err(),
+                "blank password must be rejected for network policy {net_policy:?}"
+            );
+        }
+        assert_eq!(
+            store.authenticate("admin", "", Policy::Local).unwrap(),
+            "admin",
+            "local console login with default blank admin password must still work"
+        );
+    }
+
+    #[test]
+    fn or15_locked_password_rejected_everywhere() {
+        let mut store = AuthStore::with_admin_password("adminpw");
+        store.add_user("ops", "full", "!", "ssh-only").unwrap();
+        assert!(store.authenticate("ops", "", Policy::Local).is_err());
+        assert!(store.authenticate("ops", "!", Policy::Local).is_err());
+        assert!(store.authenticate("ops", "", Policy::RestApi).is_err());
+        assert!(store.authenticate("ops", "!", Policy::RestApi).is_err());
+    }
+
+    #[test]
+    fn or33_reserved_internal_usernames_are_rejected() {
+        for name in ["root", "system", "cli", "boot", "startup", "cloud-init", "scheduler"] {
+            assert!(
+                validate_username(name).is_err(),
+                "reserved username '{name}' must be rejected"
+            );
+        }
+        assert!(validate_username("admin").is_ok());
+        assert!(validate_username("noc-ops").is_ok());
     }
 }

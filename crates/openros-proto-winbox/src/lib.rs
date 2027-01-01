@@ -59,11 +59,17 @@ impl WinboxCredentials {
         let mut store = Self {
             accounts: BTreeMap::new(),
         };
-        store.set_user("admin", password);
+        if !password.is_empty() && !openros_auth::is_locked_password(password) {
+            store.set_user("admin", password);
+        }
         store
     }
 
     pub fn set_user(&mut self, username: &str, password: &str) {
+        if password.is_empty() || openros_auth::is_locked_password(password) {
+            self.accounts.remove(username);
+            return;
+        }
         let mut salt = [0u8; 16];
         fill_random(&mut salt);
         let xg = make_validator(username, password, &salt);
@@ -96,13 +102,17 @@ impl WinboxCredentials {
             let Some(name) = u.get("name") else {
                 continue;
             };
+            let pass = u.get("password").map(String::as_str).unwrap_or("");
+            // OR-01 / OR-15: Never allow blank or locked passwords over WinBox.
+            if pass.is_empty() || openros_auth::is_locked_password(pass) {
+                continue;
+            }
             if let Some(verifier) = u.get("winbox-verifier")
                 && let Some((salt, xg)) = openros_auth::winbox_srp::decode_winbox_verifier(verifier)
             {
                 next.insert(name.clone(), (salt, xg));
                 continue;
             }
-            let pass = u.get("password").map(String::as_str).unwrap_or("");
             if openros_auth::is_stored_password_hash(pass) {
                 // One-way password hash without a WinBox verifier yet; do not treat the hash
                 // string itself as the user's password.
@@ -226,9 +236,21 @@ async fn read_encrypted_frame(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
 struct TerminalStream {
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     child: Arc<Mutex<Option<std::process::Child>>>,
+    cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl TerminalStream {
+    fn from_rx(
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self {
+            rx,
+            child: Arc::new(Mutex::new(None)),
+            cancel_flag: Some(cancel_flag),
+        }
+    }
+
     fn spawn(program: &str, args: &[String]) -> Result<Self, String> {
         use std::io::Read;
         use std::process::{Command, Stdio};
@@ -281,10 +303,14 @@ impl TerminalStream {
         Ok(Self {
             rx,
             child: child_arc,
+            cancel_flag: None,
         })
     }
 
     fn stop(&self) {
+        if let Some(ref flag) = self.cancel_flag {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Ok(mut g) = self.child.lock()
             && let Some(mut c) = g.take()
         {
@@ -312,6 +338,36 @@ struct TerminalChannel {
     history_idx: Option<usize>,
     esc_state: u8,
     active_stream: Option<TerminalStream>,
+    /// Long command output waiting for the next key (`-- [Q quit|D dump|up|down]`).
+    pager: Option<openros_cli::pager::Pager>,
+    /// Bytes of an escape sequence (arrow or page key) being collected while paging.
+    pager_seq: Vec<u8>,
+    rows: usize,
+    cols: usize,
+}
+
+/// Terminal size assumed until the WinBox client reports one.
+const TERMINAL_DEFAULT_ROWS: usize = 24;
+const TERMINAL_DEFAULT_COLS: usize = 80;
+
+/// Best-effort `(rows, cols)` from a MEPTY login/resize message. The field ids are not
+/// documented, so take the two small numeric fields (pixel sizes are larger than 400) and
+/// treat the larger one as the width. Set `OPENROS_DEBUG_TERMINAL=1` to log the raw fields.
+fn terminal_size_from_msg(msg: &M2Message) -> Option<(usize, usize)> {
+    if std::env::var_os("OPENROS_DEBUG_TERMINAL").is_some() {
+        eprintln!("winbox: terminal size message fields={:?}", msg.fields);
+    }
+    let vals: Vec<usize> = msg
+        .fields
+        .iter()
+        .filter(|(id, _)| (id & 0x00FF_0000) != 0x00FF_0000 && ![STD_ID, 0x02, 0x03].contains(id))
+        .filter_map(|(_, v)| match v {
+            crate::m2::M2Value::U32(n) if (5..=400).contains(n) => Some(*n as usize),
+            _ => None,
+        })
+        .collect();
+    let [a, b, ..] = vals[..] else { return None };
+    Some((a.min(b), a.max(b)))
 }
 
 #[derive(Clone, Copy)]
@@ -430,10 +486,10 @@ impl SessionState {
     }
 }
 
-async fn handle_client<B: SystemBackend>(
+async fn handle_client<B: SystemBackend + 'static>(
     mut stream: TcpStream,
     engine: Arc<Mutex<Engine<B>>>,
-    _auth: Arc<Mutex<AuthStore>>,
+    auth: Arc<Mutex<AuthStore>>,
     creds: Arc<Mutex<WinboxCredentials>>,
 ) -> io::Result<()> {
     let peer = stream
@@ -508,12 +564,12 @@ async fn handle_client<B: SystemBackend>(
                         .into_iter()
                         .find(|r| r.get("name").map(String::as_str) == Some(canonical))
                         .and_then(|r| r.get("password").cloned())
-                        .is_some_and(|pw| openros_auth::is_crypt_hash(&pw))
+                        .is_some_and(|pw| openros_auth::is_stored_password_hash(&pw))
                 })
                 .unwrap_or(false);
             let note = if is_crypt_only {
                 format!(
-                    "WinBox [{peer}] login failed for '{}': password is still a one-way Cloud-Init crypt hash; log in once via WebFig or run '/user set {} password=...' to unlock WinBox EC-SRP5",
+                    "WinBox [{peer}] login failed for '{}': password is stored as a one-way hash without a WinBox verifier; log in once via WebFig or run '/user set {} password=...' to unlock WinBox EC-SRP5",
                     srp.username, srp.username
                 )
             } else {
@@ -526,16 +582,37 @@ async fn handle_client<B: SystemBackend>(
             return Ok(());
         }
     };
+    // OR-33 & OR-34: Canonicalize `root` -> `admin` and enforce `Policy::Winbox` before completing login.
+    let canonical_user = if srp.username == "root" {
+        "admin".to_string()
+    } else {
+        srp.username.clone()
+    };
+    let has_winbox = {
+        let guard = auth.lock().expect("auth mutex poisoned");
+        guard.has_policy(&canonical_user, openros_auth::Policy::Winbox)
+    };
+    if !has_winbox {
+        let note = format!(
+            "WinBox [{peer}] login denied for '{canonical_user}': user disabled or lacks 'winbox' policy"
+        );
+        eprintln!("openros-winbox: {note}");
+        if let Ok(mut g) = engine.lock() {
+            g.record_log("winbox,warning", note);
+        }
+        return Ok(());
+    }
+
     send_handshake_packet(&mut stream, &server_cc).await?;
     {
-        let note = format!("WinBox [{peer}] user '{}' logged in", srp.username);
+        let note = format!("WinBox [{peer}] user '{canonical_user}' logged in");
         eprintln!("openros-winbox: {note}");
         if let Ok(mut g) = engine.lock() {
             g.record_log("winbox,info", note);
         }
     }
 
-    let mut session = SessionState::new(srp.username);
+    let mut session = SessionState::new(canonical_user);
     let mut last_poll = Instant::now();
     let mut last_sub_poll = Instant::now();
 
@@ -1185,7 +1262,7 @@ fn item_snapshot_for_path<B: SystemBackend>(
     Some(m)
 }
 
-fn list_objects_for_path<B: SystemBackend>(
+fn list_objects_for_path<B: SystemBackend + 'static>(
     session: &mut SessionState,
     path: &[u32],
     engine: &Arc<Mutex<Engine<B>>>,
@@ -1210,7 +1287,7 @@ fn list_objects_for_path<B: SystemBackend>(
     found_any.then_some(all_objs)
 }
 
-fn collect_subscription_events<B: SystemBackend>(
+fn collect_subscription_events<B: SystemBackend + 'static>(
     session: &mut SessionState,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> Vec<M2Message> {
@@ -1323,7 +1400,7 @@ fn collect_subscription_events<B: SystemBackend>(
     events
 }
 
-fn dispatch_message<B: SystemBackend>(
+fn dispatch_message<B: SystemBackend + 'static>(
     session: &mut SessionState,
     msg: &M2Message,
     engine: &Arc<Mutex<Engine<B>>>,
@@ -1362,7 +1439,22 @@ fn dispatch_message<B: SystemBackend>(
         return vec![base_reply(msg)];
     }
 
-    // [R-01] & [V-03] Enforce RBAC policies on all mutating WinBox GUI commands
+    // [R-01], [V-03], OR-31 & OR-34: Re-verify user exists, is enabled, and holds Winbox/Read
+    // (plus Write/Policy for mutations) on EVERY WinBox message so deleted/disabled users are
+    // immediately cut off.
+    {
+        let guard = engine.lock().expect("engine mutex poisoned");
+        let is_active = guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
+            && guard.actor_has_policy(&session.username, openros_auth::Policy::Winbox);
+        if !is_active {
+            return vec![error_reply(
+                msg,
+                ERR_FAILED,
+                "session revoked: user disabled or lacks winbox/read policy",
+            )];
+        }
+    }
+
     let is_read_only_winbox = matches!(
         cmd,
         STD_LIST
@@ -1418,7 +1510,7 @@ fn dispatch_message<B: SystemBackend>(
         ([29, 2], _) => vec![windows::handle_speed_test(session, msg, cmd)],
         ([29, 1], _) => vec![windows::handle_btest_server(msg, cmd, engine)],
         // Tools -> Traffic Monitor ([20, 49]), Traffic Generator ([119, 1]), Email ([40]), Packet Sniffer ([45, 1])
-        ([20, 49], _) => vec![windows::handle_traffic_monitor(msg, cmd, engine)],
+        ([20, 49], _) => vec![windows::handle_traffic_monitor(session, msg, cmd, engine)],
         ([119, 1], _) => vec![windows::handle_traffic_generator(session, msg, cmd, engine)],
         ([40], _) => vec![windows::handle_email(session, msg, cmd, engine)],
         ([45, 1], _) => vec![windows::handle_packet_sniffer_settings(msg, cmd, engine)],
@@ -1504,6 +1596,12 @@ fn dispatch_message<B: SystemBackend>(
             }
             vec![base_reply(msg)]
         }
+        ([24, 1], STD_LIST) => vec![list_reply(msg, Vec::new())],
+        // WinBox 4 auxiliary item/list probe ([65])
+        ([65], STD_ITEM_GET | STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE) => {
+            vec![base_reply(msg)]
+        }
+        ([65], STD_LIST) => vec![list_reply(msg, Vec::new())],
         // System Resources ([24, 2]): ITEM_GET = overview, LIST = CPU per-core table
         ([24, 2], STD_ITEM_GET) => vec![handle_resources(msg, engine)],
         ([24, 2], STD_LIST) => vec![windows::handle_resources_cpu(msg, engine)],
@@ -1617,6 +1715,7 @@ fn dispatch_message<B: SystemBackend>(
         ([44, 34], _) => vec![routing_mpls::handle_bgp_connections(msg, cmd, engine)],
         ([44, 33], _) => vec![routing_mpls::handle_bgp_sessions(msg, cmd, engine)],
         ([44, 44], _) => vec![routing_mpls::handle_bgp_vpn(msg, cmd, engine)],
+        ([44, 80], STD_LIST) => vec![routing_mpls::handle_routing_filter_chains(msg, engine)],
         ([44, 81], _) => vec![routing_mpls::handle_routing_filter_rules(msg, cmd, engine)],
         ([44, 20], _) => vec![windows::handle_routing_tables(session, msg, cmd, engine)],
         ([44, 18], _) => vec![windows::handle_routing_rules(session, msg, cmd, engine)],
@@ -1693,8 +1792,9 @@ fn dispatch_message<B: SystemBackend>(
         )],
         // ARP List ([20, 8])
         ([20, 8], _) => vec![handle_arp(session, msg, cmd, engine)],
-        // Interface Lists ([20, 90])
+        // Interface Lists ([20, 90]) and Interface List Members ([20, 91])
         ([20, 90], _) => vec![handle_interface_lists(session, msg, cmd, engine)],
+        ([20, 91], _) => vec![handle_interface_list_members(session, msg, cmd, engine)],
         // VRFs ([20, 101])
         ([20, 101], STD_LIST | STD_GET) => vec![handle_vrfs(msg, cmd, engine)],
         // DHCP Client ([43, 1]), Alerts ([43, 3]), Server ([23, 0]), Leases ([23, 1]),
@@ -2177,6 +2277,152 @@ fn handle_interface_lists<B: SystemBackend>(
                 if let Some(rec) = lists.iter().find(|l| stable_obj_id(&l.id) == *id) {
                     let _ = guard.execute(
                         &format!("/interface list remove {}", rec.id),
+                        &session.username,
+                    );
+                }
+            }
+            let mut rep = base_reply(msg);
+            if let Some(&first) = ids.first() {
+                rep.add_u32(STD_ID, first);
+            }
+            rep
+        }
+        _ => base_reply(msg),
+    }
+}
+
+fn handle_interface_list_members<B: SystemBackend>(
+    session: &SessionState,
+    msg: &M2Message,
+    cmd: u32,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> M2Message {
+    match cmd {
+        STD_LIST => {
+            let (lists, ifaces, members) = {
+                let guard = engine.lock().expect("engine mutex poisoned");
+                (
+                    guard.backend().list_interface_lists(),
+                    guard.backend().list_interfaces(),
+                    guard.backend().list_interface_list_members(),
+                )
+            };
+            let objs = members
+                .iter()
+                .map(|m| {
+                    let mut o = M2Message::new();
+                    let raw_id = stable_obj_id(&m.id);
+                    // RouterOS/WinBox treats *FFFFFFFF / 0 as invalid sentinel; derive a stable ID
+                    // from (list, interface) for migrated rows that still carry that sentinel.
+                    let row_id = if raw_id == 0 || raw_id == u32::MAX {
+                        stable_obj_id(&format!("ilm:{}:{}", m.list, m.interface))
+                    } else {
+                        raw_id
+                    };
+                    o.add_u32(STD_ID, row_id);
+                    // WinBox [20,91] schema: u1 = Interface, u2 = List (enum object IDs).
+                    // [20,0] Interface enum rows use 1-based index IDs (idx+1), not hashes.
+                    let iface_id = ifaces
+                        .iter()
+                        .position(|i| i.name == m.interface)
+                        .map(|i| (i + 1) as u32)
+                        .unwrap_or(0);
+                    let list_id = lists
+                        .iter()
+                        .find(|l| l.name == m.list)
+                        .map(|l| stable_obj_id(&l.id))
+                        .unwrap_or(0);
+                    o.add_u32(0x01, iface_id);
+                    o.add_u32(0x02, list_id);
+                    if !m.comment.is_empty() {
+                        o.add_string(STD_COMMENT, &m.comment);
+                    }
+                    o
+                })
+                .collect();
+            list_reply(msg, objs)
+        }
+        STD_ADD => {
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            let lists = guard.backend().list_interface_lists();
+            let ifaces = guard.backend().list_interfaces();
+            let list_name = msg
+                .get_u32(0x02)
+                .and_then(|id| {
+                    lists
+                        .iter()
+                        .find(|l| stable_obj_id(&l.id) == id)
+                        .map(|l| l.name.clone())
+                })
+                .or_else(|| msg.get_text(0x02))
+                .or_else(|| msg.get_text(STD_NAME))
+                .or_else(|| {
+                    msg.get_u32(0x02).and_then(|id| {
+                        if id == 0x00FF_0001 {
+                            Some("all".into())
+                        } else if id == 0x00FF_0002 {
+                            Some("none".into())
+                        } else {
+                            None
+                        }
+                    })
+                });
+            let iface_name = msg
+                .get_u32(0x01)
+                .and_then(|id| {
+                    // Interface enum [20,0] uses 1-based index IDs.
+                    if id >= 1 && (id as usize) <= ifaces.len() {
+                        Some(ifaces[(id - 1) as usize].name.clone())
+                    } else {
+                        ifaces
+                            .iter()
+                            .find(|i| stable_obj_id(&i.name) == id)
+                            .map(|i| i.name.clone())
+                    }
+                })
+                .or_else(|| msg.get_text(0x01));
+            let (Some(list_name), Some(iface_name)) = (list_name, iface_name) else {
+                return error_reply(
+                    msg,
+                    ERR_FAILED,
+                    "Missing interface list member list/interface",
+                );
+            };
+            let mut props = vec![
+                format!("list=\"{}\"", list_name.replace('"', "\\\"")),
+                format!("interface=\"{}\"", iface_name.replace('"', "\\\"")),
+            ];
+            if let Some(c) = msg.get_text(STD_COMMENT)
+                && !c.is_empty()
+            {
+                props.push(format!("comment=\"{}\"", c.replace('"', "\\\"")));
+            }
+            match guard.execute(
+                &format!("/interface list member add {}", props.join(" ")),
+                &session.username,
+            ) {
+                Ok(out) => {
+                    let id = out
+                        .rows
+                        .first()
+                        .and_then(|r| r.get("ret"))
+                        .map(|s| stable_obj_id(s))
+                        .unwrap_or(1);
+                    let mut rep = base_reply(msg);
+                    rep.add_u32(STD_ID, id);
+                    rep
+                }
+                Err(e) => error_reply(msg, ERR_FAILED, &e),
+            }
+        }
+        STD_REMOVE => {
+            let ids = msg.get_target_ids();
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            for id in &ids {
+                let members = guard.backend().list_interface_list_members();
+                if let Some(rec) = members.iter().find(|m| stable_obj_id(&m.id) == *id) {
+                    let _ = guard.execute(
+                        &format!("/interface list member remove {}", rec.id),
                         &session.username,
                     );
                 }
@@ -4334,6 +4580,24 @@ fn extract_addr_msg_v4(m: &M2Message) -> Option<(String, Option<u8>)> {
     None
 }
 
+/// WinBox route kind (`0x112`) for a route. WinBox derives the protocol letter of the flags
+/// column from it: 1 = none, 2 = connect (`C`), 3 = static (`S`), 4 = RIP (`r`),
+/// 6 = OSPF (`o`), 8 = BGP (`b`), 10 = DHCP (`d`).
+pub(crate) fn route_kind_code(protocol: &str, dynamic: bool) -> u32 {
+    match protocol {
+        "connect" => 2,
+        "static" => 3,
+        "rip" => 4,
+        "ospf" => 6,
+        "bgp" => 8,
+        "dhcp" => 10,
+        // Dynamic route of an origin WinBox has no letter for: plain dynamic.
+        _ if dynamic => 1,
+        // Routes configured through OpenROS carry no protocol label.
+        _ => 3,
+    }
+}
+
 fn handle_ip_routes<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -4345,7 +4609,7 @@ fn handle_ip_routes<B: SystemBackend>(
         o.add_u32(STD_ID, stable_obj_id(&r.id));
         o.add_u32(0x81, 2); // rtype = 2 (IPv4 route)
         o.add_u32(0x22, if r.disabled { 0 } else { 4 }); // active
-        o.add_u32(0x112, if r.dynamic { 2 } else { 3 }); // kind: 2=connected, 3=static
+        o.add_u32(0x112, route_kind_code(&r.protocol, r.dynamic));
         o.add_u32(0x29, 1); // AFI = ip
         o.add_u32(0x4F, 1); // Routing Table = main (id=1)
         o.add_u32(0x10C, 30); // scope
@@ -4545,6 +4809,32 @@ fn handle_ip_routes<B: SystemBackend>(
     }
 }
 
+fn encode_service_address_list(raw: &str) -> Vec<M2Message> {
+    // WinBox [68,1] Available From: multi M6 of network (u1 addr + u2 mask) /
+    // network6 (a3 addr + u4 prefix length).
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let (ip_s, pfx) = match part.split_once('/') {
+            Some((ip, p)) => match p.parse::<u8>() {
+                Ok(p) => (ip, Some(p)),
+                Err(_) => continue,
+            },
+            None => (part, None),
+        };
+        let mut m = M2Message::new();
+        if let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>() {
+            m.add_u32(0x01, ipv4_to_le_u32(ip));
+            m.add_u32(0x02, prefix_to_mask_le(pfx.unwrap_or(32).min(32)));
+            out.push(m);
+        } else if let Ok(ip) = ip_s.parse::<std::net::Ipv6Addr>() {
+            m.add_ip6(0x03, ip.octets());
+            m.add_u32(0x04, u32::from(pfx.unwrap_or(128).min(128)));
+            out.push(m);
+        }
+    }
+    out
+}
+
 fn handle_ip_services<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -4576,6 +4866,11 @@ fn handle_ip_services<B: SystemBackend>(
                 o.add_u32(0x02, port);
                 o.add_u32(0x08, 1); // VRF = main (id=1)
                 o.add_bool(STD_DISABLED, disabled);
+                let addr_msgs =
+                    encode_service_address_list(r.get("address").map(String::as_str).unwrap_or(""));
+                if !addr_msgs.is_empty() {
+                    o.add_msg_array(0x06, addr_msgs);
+                }
                 objs.push(o);
             }
             list_reply(msg, objs)
@@ -4607,6 +4902,12 @@ fn handle_ip_services<B: SystemBackend>(
                     rep.add_u32(0x02, port);
                     rep.add_u32(0x08, 1); // VRF = main
                     rep.add_bool(STD_DISABLED, disabled);
+                    let addr_msgs = encode_service_address_list(
+                        r.get("address").map(String::as_str).unwrap_or(""),
+                    );
+                    if !addr_msgs.is_empty() {
+                        rep.add_msg_array(0x06, addr_msgs);
+                    }
                     return rep;
                 }
             }
@@ -4635,6 +4936,26 @@ fn handle_ip_services<B: SystemBackend>(
             if let Some(disabled) = msg.get_bool(STD_DISABLED) {
                 parts.push(format!("disabled={}", if disabled { "yes" } else { "no" }));
             }
+            let cleared_m6 = msg
+                .get_u32_array(0x00FF_0014)
+                .map(|a| a.iter().any(|v| v & 0x00FF_FFFF == 0x06))
+                .unwrap_or(false);
+            if let Some(arr) = msg.get_msg_array(0x06) {
+                let mut cidrs = Vec::new();
+                for sub in arr {
+                    if let Some(ip_u32) = sub.get_u32(0x01) {
+                        let mask_u32 = sub.get_u32(0x02).unwrap_or(0xFFFF_FFFF);
+                        let pfx = u32::from(le_u32_to_ipv4(mask_u32)).leading_ones();
+                        cidrs.push(format!("{}/{}", le_u32_to_ipv4(ip_u32), pfx));
+                    } else if let Some(ip6) = sub.get_ip6(0x03) {
+                        let pfx = sub.get_u32(0x04).unwrap_or(128).min(128);
+                        cidrs.push(format!("{}/{}", std::net::Ipv6Addr::from(ip6), pfx));
+                    }
+                }
+                parts.push(format!("address={}", cidrs.join(",")));
+            } else if cleared_m6 {
+                parts.push("address=".to_string());
+            }
             if let Err(e) = guard.execute(&parts.join(" "), &session.username) {
                 return error_reply(msg, ERR_FAILED, &e);
             }
@@ -4645,7 +4966,7 @@ fn handle_ip_services<B: SystemBackend>(
     }
 }
 
-fn handle_terminal<B: SystemBackend>(
+fn handle_terminal<B: SystemBackend + 'static>(
     session: &mut SessionState,
     msg: &M2Message,
     cmd: u32,
@@ -4667,6 +4988,8 @@ fn handle_terminal<B: SystemBackend>(
             };
             let prompt_bytes = prompt.into_bytes();
             let offset = prompt_bytes.len() as u32;
+            let (rows, cols) = terminal_size_from_msg(msg)
+                .unwrap_or((TERMINAL_DEFAULT_ROWS, TERMINAL_DEFAULT_COLS));
             session.terminals.insert(
                 handle,
                 TerminalChannel {
@@ -4679,6 +5002,10 @@ fn handle_terminal<B: SystemBackend>(
                     history_idx: None,
                     esc_state: 0,
                     active_stream: None,
+                    pager: None,
+                    pager_seq: Vec::new(),
+                    rows,
+                    cols,
                 },
             );
             let mut rep = base_reply(msg);
@@ -4712,6 +5039,44 @@ fn handle_terminal<B: SystemBackend>(
             let mut out_bytes = Vec::new();
             let mut utf8_buf: Vec<u8> = Vec::new();
             for &b in input {
+                // Long output is waiting on a key: Space/Enter/arrows/D/Q drive the pager.
+                if let Some(pager) = chan.pager.as_mut() {
+                    use openros_cli::pager::{PagerKey, parse_key};
+                    let key = if chan.pager_seq.is_empty() {
+                        if b == 0x1B {
+                            chan.pager_seq.push(b);
+                            None
+                        } else {
+                            Some(parse_key(&[b]))
+                        }
+                    } else {
+                        chan.pager_seq.push(b);
+                        let seq = &chan.pager_seq;
+                        if seq.len() == 2 && seq[1] != b'[' && seq[1] != b'O' {
+                            Some(PagerKey::Quit) // Esc followed by another key
+                        } else if seq.len() >= 3 && (b == b'~' || b.is_ascii_alphabetic()) {
+                            Some(parse_key(seq))
+                        } else if seq.len() > 6 {
+                            Some(PagerKey::Ignore)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(key) = key {
+                        chan.pager_seq.clear();
+                        let step = pager.key(key);
+                        out_bytes.extend_from_slice(step.out.replace('\n', "\r\n").as_bytes());
+                        if step.done {
+                            chan.pager = None;
+                            let guard = engine.lock().expect("engine mutex poisoned");
+                            let prompt = guard.prompt_for_context(&session.username, &chan.ctx);
+                            out_bytes.extend_from_slice(
+                                openros_cli::format_colored_prompt(&prompt).as_bytes(),
+                            );
+                        }
+                    }
+                    continue;
+                }
                 // If a live-streaming command is currently running, only Ctrl+C interrupts it
                 if chan.active_stream.is_some() {
                     if b == 0x03 {
@@ -4850,9 +5215,130 @@ fn handle_terminal<B: SystemBackend>(
                             guard.backend().backend_name() == "mock"
                         };
                         if !is_mock
+                            && let Some(action) =
+                                openros_engine::packages::parse_update_stream_action(
+                                    trimmed, &chan.ctx,
+                                )
+                        {
+                            let (paths, mut st) = {
+                                let guard = engine.lock().expect("engine mutex poisoned");
+                                (guard.package_paths(), guard.package_update_state())
+                            };
+                            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                            let cancel_thr = Arc::clone(&cancel);
+                            let eng = Arc::clone(engine);
+                            let user = session.username.clone();
+                            std::thread::spawn(move || {
+                                let mut last_sent = String::new();
+                                let mut on_progress =
+                                    |s: &openros_engine::packages::PackageUpdateState| {
+                                        if s.status != last_sent {
+                                            last_sent = s.status.clone();
+                                            let _ = tx.send(
+                                                format!("  status: {}\r\n", s.status).into_bytes(),
+                                            );
+                                            let mut g = eng.lock().expect("engine mutex poisoned");
+                                            let _ = g.save_package_update_state(s);
+                                        }
+                                    };
+                                if action == "check" {
+                                    match openros_engine::packages::check_for_updates_with_progress(
+                                        &mut st,
+                                        &mut on_progress,
+                                    ) {
+                                        Ok(_) => {
+                                            let _ = tx.send(
+                                                format!(
+                                                    "  installed-version: {}\r\n     latest-version: {}\r\n",
+                                                    st.installed_version, st.latest_version
+                                                )
+                                                .into_bytes(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(
+                                                format!("\x1b[1;31merror:\x1b[0m {e}\r\n")
+                                                    .into_bytes(),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    let auto_install = action == "install";
+                                    let res =
+                                        openros_engine::packages::download_update_with_progress(
+                                            &paths,
+                                            &mut st,
+                                            Some(&cancel_thr),
+                                            &mut on_progress,
+                                        );
+                                    let mut g = eng.lock().expect("engine mutex poisoned");
+                                    let _ = g.save_package_update_state(&st);
+                                    match res {
+                                        Ok(p) if auto_install => {
+                                            let _ = tx.send(
+                                                format!("staged: {}\r\n", p.display()).into_bytes(),
+                                            );
+                                            match g.execute("/system package update install", &user)
+                                            {
+                                                Ok(out) => {
+                                                    let _ = tx.send(
+                                                        out.text.replace('\n', "\r\n").into_bytes(),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    let _ = tx.send(
+                                                        format!("\x1b[1;31merror:\x1b[0m {e}\r\n")
+                                                            .into_bytes(),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Ok(p) => {
+                                            let _ = tx.send(
+                                                format!("staged: {}\r\n", p.display()).into_bytes(),
+                                            );
+                                        }
+                                        Err(e) => {
+                                            let _ = tx.send(
+                                                format!("\x1b[1;31merror:\x1b[0m {e}\r\n")
+                                                    .into_bytes(),
+                                            );
+                                        }
+                                    }
+                                }
+                            });
+                            chan.active_stream = Some(TerminalStream::from_rx(rx, cancel));
+                            continue;
+                        }
+                        if !is_mock
                             && let Some((program, args)) =
                                 openros_cli::parse_streaming_command(trimmed, &chan.ctx)
                         {
+                            // OR-21: Enforce RBAC before spawning terminal streaming commands.
+                            let allowed_stream = {
+                                let guard = engine.lock().expect("engine mutex poisoned");
+                                let needs_write = matches!(program.as_str(), "iperf3" | "openros-pkg");
+                                guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
+                                    && (!needs_write
+                                        || guard.actor_has_policy(
+                                            &session.username,
+                                            openros_auth::Policy::Write,
+                                        ))
+                            };
+                            if !allowed_stream {
+                                out_bytes.extend_from_slice(
+                                    b"\x1b[1;31merror:\x1b[0m not enough permissions\r\n",
+                                );
+                                let prompt = {
+                                    let guard = engine.lock().expect("engine mutex poisoned");
+                                    guard.prompt_for_context(&session.username, &chan.ctx)
+                                };
+                                out_bytes.extend_from_slice(
+                                    openros_cli::format_colored_prompt(&prompt).as_bytes(),
+                                );
+                                continue;
+                            }
                             match TerminalStream::spawn(&program, &args) {
                                 Ok(stream) => {
                                     chan.active_stream = Some(stream);
@@ -4866,18 +5352,36 @@ fn handle_terminal<B: SystemBackend>(
                             }
                         }
                         let mut guard = engine.lock().expect("engine mutex poisoned");
+                        let mut paging_started = false;
                         if !trimmed.is_empty() {
+                            let (exec_line, paging) = openros_cli::split_without_paging(trimmed);
                             match openros_script::execute_cli_line(
                                 &mut chan.vm,
                                 &mut guard,
                                 &mut chan.ctx,
-                                trimmed,
+                                &exec_line,
                                 &session.username,
                             ) {
                                 Ok(out) => {
-                                    out_bytes.extend_from_slice(
-                                        out.text.replace('\n', "\r\n").as_bytes(),
-                                    );
+                                    let pager = if paging {
+                                        openros_cli::pager::Pager::new(
+                                            &out.text, chan.rows, chan.cols,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(pager) = pager {
+                                        let step = pager.begin();
+                                        out_bytes.extend_from_slice(
+                                            step.out.replace('\n', "\r\n").as_bytes(),
+                                        );
+                                        chan.pager = Some(pager);
+                                        paging_started = true;
+                                    } else {
+                                        out_bytes.extend_from_slice(
+                                            out.text.replace('\n', "\r\n").as_bytes(),
+                                        );
+                                    }
                                 }
                                 Err(err) => {
                                     out_bytes.extend_from_slice(
@@ -4886,10 +5390,12 @@ fn handle_terminal<B: SystemBackend>(
                                 }
                             }
                         }
-                        let prompt = guard.prompt_for_context(&session.username, &chan.ctx);
-                        out_bytes.extend_from_slice(
-                            openros_cli::format_colored_prompt(&prompt).as_bytes(),
-                        );
+                        if !paging_started {
+                            let prompt = guard.prompt_for_context(&session.username, &chan.ctx);
+                            out_bytes.extend_from_slice(
+                                openros_cli::format_colored_prompt(&prompt).as_bytes(),
+                            );
+                        }
                     }
                     0x08 | 0x7F => {
                         if chan.line_buf.pop().is_some() {
@@ -4978,7 +5484,16 @@ fn handle_terminal<B: SystemBackend>(
             }
             events
         }
-        MEPTY_RESIZE => Vec::new(),
+        MEPTY_RESIZE => {
+            if let Some(handle) = msg.get_u32(STD_ID)
+                && let Some(chan) = session.terminals.get_mut(&handle)
+                && let Some((rows, cols)) = terminal_size_from_msg(msg)
+            {
+                chan.rows = rows;
+                chan.cols = cols;
+            }
+            Vec::new()
+        }
         MEPTY_LOGOUT => {
             if let Some(handle) = msg.get_u32(STD_ID)
                 && let Some(chan) = session.terminals.remove(&handle)
@@ -5207,10 +5722,15 @@ fn handle_gui_transfer<B: SystemBackend>(
             if session.uploads.len() >= 16 {
                 return error_reply(msg, ERR_FAILED, "too many open uploads");
             }
-            let dir = {
+            let (dir, can_upload) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
-                guard.files_dir().to_path_buf()
+                let ok = guard.actor_has_policy(&session.username, openros_auth::Policy::Write)
+                    && guard.actor_has_policy(&session.username, openros_auth::Policy::Ftp);
+                (guard.files_dir().to_path_buf(), ok)
             };
+            if !can_upload {
+                return error_reply(msg, ERR_FAILED, "not enough permissions (requires ftp and write)");
+            }
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return error_reply(msg, ERR_FAILED, &format!("cannot create files dir: {e}"));
             }
@@ -5316,12 +5836,34 @@ fn handle_gui_transfer<B: SystemBackend>(
             let data = if let Some(d) = files.get(path) {
                 d.clone()
             } else if cmd == 3 {
-                // Allow reading local user files from engine's /rw/files directory
+                // OR-06 & OR-34: Require `Policy::Ftp` to download files from /rw/files, and
+                // additionally require `Policy::Sensitive` for backup/export/key files.
                 let safe_name = std::path::Path::new(path).file_name();
-                let dir = {
+                let is_sensitive_file = safe_name
+                    .and_then(|n| n.to_str())
+                    .map(|n| n.to_ascii_lowercase())
+                    .is_some_and(|n| {
+                        n.ends_with(".backup")
+                            || n.ends_with(".rsc")
+                            || n.ends_with(".key")
+                            || n.ends_with(".pem")
+                    });
+                let (dir, can_download) = {
                     let guard = engine.lock().expect("engine mutex poisoned");
-                    guard.files_dir().to_path_buf()
+                    let has_ftp =
+                        guard.actor_has_policy(&session.username, openros_auth::Policy::Ftp);
+                    let has_sens = !is_sensitive_file
+                        || guard
+                            .actor_has_policy(&session.username, openros_auth::Policy::Sensitive);
+                    (guard.files_dir().to_path_buf(), has_ftp && has_sens)
                 };
+                if !can_download {
+                    return error_reply(
+                        msg,
+                        ERR_FAILED,
+                        "not enough permissions (requires ftp/sensitive)",
+                    );
+                }
                 if let Some(fname) = safe_name
                     && let Ok(bytes) = std::fs::read(dir.join(fname))
                 {
@@ -5404,6 +5946,131 @@ fn handle_gui_transfer<B: SystemBackend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routing_filter_chain_dropdown_lists_rule_and_bgp_chains() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        {
+            let mut g = engine.lock().unwrap();
+            let mut rule = BTreeMap::new();
+            rule.insert("chain".to_string(), "RTBH-IN".to_string());
+            rule.insert("rule".to_string(), "set blackhole yes; accept;".to_string());
+            g.add_generic_entry("routing/filter/rule", rule).unwrap();
+            let mut conn = BTreeMap::new();
+            conn.insert("name".to_string(), "peer1".to_string());
+            conn.insert("input-filter".to_string(), "RTBH-IN".to_string());
+            conn.insert("output-filter".to_string(), "export-out".to_string());
+            g.add_generic_entry("routing/bgp/connection", conn).unwrap();
+        }
+        let mut session = SessionState::new("admin".into());
+        let mut req = M2Message::new();
+        req.add_u32_array(SYS_TO, vec![44, 80]);
+        req.add_u32(SYS_CMD, STD_LIST);
+        let rep = dispatch_message(&mut session, &req, &engine);
+        let mut names = Vec::new();
+        for (_, v) in &rep[0].fields {
+            if let crate::m2::M2Value::MsgArray(arr) = v {
+                names.extend(arr.iter().filter_map(|m| m.get_text(STD_NAME)));
+            }
+        }
+        names.sort();
+        assert_eq!(names, vec!["RTBH-IN".to_string(), "export-out".to_string()]);
+    }
+
+    fn terminal_text(events: &[M2Message]) -> String {
+        events
+            .iter()
+            .filter_map(|m| m.get_raw(0x02))
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn terminal_pager_pauses_long_output_and_follows_keys() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+        let mut login = M2Message::new();
+        login.add_u32_array(SYS_TO, vec![76]);
+        login.add_u32_array(SYS_FROM, vec![0, 1]);
+        login.add_u32(SYS_CMD, MEPTY_LOGIN);
+        let handle = dispatch_message(&mut session, &login, &engine)[0]
+            .get_u32(STD_ID)
+            .unwrap();
+        session.terminals.get_mut(&handle).unwrap().rows = 5;
+
+        let mut press = |bytes: &[u8]| -> String {
+            let mut m = M2Message::new();
+            m.add_u32_array(SYS_TO, vec![76]);
+            m.add_u32_array(SYS_FROM, vec![0, 1]);
+            m.add_u32(SYS_CMD, MEPTY_DATA);
+            m.add_u32(STD_ID, handle);
+            m.add_raw(0x02, bytes.to_vec());
+            terminal_text(&dispatch_message(&mut session, &m, &engine))
+        };
+
+        let paged = press(b"/system resource print\r");
+        // The output stops on the pager prompt, with no new CLI prompt after it.
+        assert!(
+            paged.ends_with(openros_cli::pager::PAGER_PROMPT),
+            "{paged:?}"
+        );
+        // Enter and Down scroll one line, and the pager keeps the terminal until it ends.
+        assert!(press(b"\r").contains(openros_cli::pager::PAGER_PROMPT));
+        assert!(press(b"\x1b[B").contains(openros_cli::pager::PAGER_PROMPT));
+        // Typing while paging is not added to the command line.
+        let ignored = press(b"x");
+        assert!(
+            ignored.contains(openros_cli::pager::PAGER_PROMPT),
+            "{ignored:?}"
+        );
+        let quit = press(b"q");
+        assert!(quit.contains("[admin@"), "prompt returns after Q: {quit:?}");
+        assert!(!quit.contains(openros_cli::pager::PAGER_PROMPT));
+
+        // D dumps the rest, and `without-paging` skips the pager.
+        press(b"/system resource print\r");
+        let dumped = press(b"d");
+        assert!(dumped.contains("[admin@") && !dumped.contains(openros_cli::pager::PAGER_PROMPT));
+        let plain = press(b"/system resource print without-paging\r");
+        assert!(
+            !plain.contains(openros_cli::pager::PAGER_PROMPT),
+            "{plain:?}"
+        );
+        assert!(plain.contains("[admin@"));
+    }
+
+    #[test]
+    fn terminal_size_is_read_from_small_numeric_fields_only() {
+        let mut m = M2Message::new();
+        m.add_u32_array(SYS_TO, vec![76]);
+        m.add_u32(STD_ID, 1);
+        m.add_u32(0x05, 120);
+        m.add_u32(0x06, 40);
+        assert_eq!(terminal_size_from_msg(&m), Some((40, 120)));
+        // Pixel sizes and a lone value are not a size.
+        let mut px = M2Message::new();
+        px.add_u32(0x05, 1024);
+        px.add_u32(0x06, 768);
+        assert_eq!(terminal_size_from_msg(&px), None);
+        let mut one = M2Message::new();
+        one.add_u32(0x05, 80);
+        assert_eq!(terminal_size_from_msg(&one), None);
+    }
+
+    #[test]
+    fn route_kind_matches_winbox_protocol_letters() {
+        assert_eq!(route_kind_code("bgp", true), 8);
+        assert_eq!(route_kind_code("connect", true), 2);
+        assert_eq!(route_kind_code("dhcp", true), 10);
+        assert_eq!(route_kind_code("ospf", true), 6);
+        assert_eq!(route_kind_code("rip", true), 4);
+        assert_eq!(route_kind_code("static", false), 3);
+        // Routes configured through OpenROS have no protocol label and stay static.
+        assert_eq!(route_kind_code("", false), 3);
+        // Unknown dynamic origins are plain dynamic, not "connected".
+        assert_eq!(route_kind_code("dynamic", true), 1);
+    }
+
     use crate::ecsrp5::{
         ec_add, ec_mul, ec_neg, gen_stream_keys, generator_g, lift_x, password_validator_priv,
         redp1, to_montgomery,
@@ -5416,8 +6083,10 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
         let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
-        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("")));
-        let creds = Arc::new(Mutex::new(WinboxCredentials::with_admin_password("")));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("testpass123")));
+        let creds = Arc::new(Mutex::new(WinboxCredentials::with_admin_password(
+            "testpass123",
+        )));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -5443,7 +6112,7 @@ mod tests {
         let salt = &s0_rep[33..49];
 
         // Client EC-SRP5 stage 1
-        let i_priv = password_validator_priv("admin", "", salt);
+        let i_priv = password_validator_priv("admin", "testpass123", salt);
         let i_int = BigUint::from_bytes_be(&i_priv);
         let (xg_cli, _) = to_montgomery(&ec_mul(&i_int, &generator_g()).unwrap());
         let w_b_pt = lift_x(&BigUint::from_bytes_be(x_w_b), x_w_b_par).unwrap();
@@ -5519,8 +6188,10 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
-            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("")));
-            let creds = Arc::new(Mutex::new(WinboxCredentials::with_admin_password("")));
+            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("testpass123")));
+            let creds = Arc::new(Mutex::new(WinboxCredentials::with_admin_password(
+                "testpass123",
+            )));
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let srv_task = tokio::spawn(serve_listener(listener, engine, auth, creds));
@@ -5533,7 +6204,11 @@ mod tests {
             s0_body.push(x_w_a_par);
             send_handshake_packet(&mut stream, &s0_body).await.unwrap();
             let s0_rep = read_handshake_packet(&mut stream).await.unwrap();
-            let i_int = BigUint::from_bytes_be(&password_validator_priv("admin", "", &s0_rep[33..49]));
+            let i_int = BigUint::from_bytes_be(&password_validator_priv(
+                "admin",
+                "testpass123",
+                &s0_rep[33..49],
+            ));
             let (xg_cli, _) = to_montgomery(&ec_mul(&i_int, &generator_g()).unwrap());
             let w_b_pt = lift_x(&BigUint::from_bytes_be(&s0_rep[..32]), s0_rep[32]).unwrap();
             let pub_b = ec_add(Some(&w_b_pt), Some(&ec_neg(&redp1(&xg_cli, 0)))).unwrap();
@@ -8597,5 +9272,211 @@ mod tests {
             None,
             "hash without winbox-verifier must not be treated as plaintext password"
         );
+    }
+
+    #[test]
+    fn winbox_traffic_monitor_stamps_and_updates_owner() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/user add name=noc group=write password=nocpw", "admin")
+                .unwrap();
+            g.execute(
+                "/tool traffic-monitor add name=tm-cli interface=ether1 threshold=1000 on-event=\":log info init\"",
+                "admin",
+            )
+            .unwrap();
+        }
+
+        // 1. STD_ADD via WinBox [20, 49] must stamp `owner` so daemon executes `on-event`
+        let mut admin_sess = SessionState::new("admin".into());
+        let mut add_msg = M2Message::new();
+        add_msg.add_u32_array(SYS_TO, vec![20, 49]);
+        add_msg.add_u32(SYS_CMD, STD_ADD);
+        add_msg.add_string(STD_NAME, "tm-winbox");
+        add_msg.add_string(0x09, ":log info from-winbox");
+        let add_rep = dispatch_message(&mut admin_sess, &add_msg, &engine)
+            .pop()
+            .unwrap();
+        assert!(add_rep.get_u32(SYS_ERRNO).is_none());
+
+        // 2. STD_SET via WinBox [20, 49] by `noc` (group=write) on an `admin`-owned rule must re-stamp `owner` to `noc`
+        let tm_cli_obj_id = {
+            let g = engine.lock().unwrap();
+            let rows = g.backend().list_generic("tool/traffic-monitor");
+            let r = rows
+                .iter()
+                .find(|r| r.get("name").map(String::as_str) == Some("tm-cli"))
+                .unwrap();
+            stable_obj_id(r.get(".id").unwrap())
+        };
+        let mut noc_sess = SessionState::new("noc".into());
+        let mut set_msg = M2Message::new();
+        set_msg.add_u32_array(SYS_TO, vec![20, 49]);
+        set_msg.add_u32(SYS_CMD, STD_SET);
+        set_msg.add_u32_array(STD_ID, vec![tm_cli_obj_id]);
+        set_msg.add_string(0x09, ":log info edited-by-noc");
+        let set_rep = dispatch_message(&mut noc_sess, &set_msg, &engine)
+            .pop()
+            .unwrap();
+        assert!(set_rep.get_u32(SYS_ERRNO).is_none());
+
+        let rows = engine
+            .lock()
+            .unwrap()
+            .backend()
+            .list_generic("tool/traffic-monitor");
+        let tm_winbox = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("tm-winbox"))
+            .unwrap();
+        let tm_cli = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("tm-cli"))
+            .unwrap();
+
+        assert_eq!(
+            tm_winbox.get("owner").map(String::as_str),
+            Some("admin"),
+            "WinBox STD_ADD must stamp owner"
+        );
+        assert_eq!(
+            tm_cli.get("owner").map(String::as_str),
+            Some("noc"),
+            "WinBox STD_SET must re-stamp owner to editing session user"
+        );
+
+        // 3. CLI `enable` by `noc` on a disabled `admin`-owned rule must also re-stamp `owner` to `noc`
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/tool traffic-monitor disable tm-winbox", "admin")
+                .unwrap();
+            g.execute("/tool traffic-monitor enable tm-winbox", "noc")
+                .unwrap();
+            let after = g
+                .backend()
+                .list_generic("tool/traffic-monitor")
+                .into_iter()
+                .find(|r| r.get("name").map(String::as_str) == Some("tm-winbox"))
+                .unwrap();
+            assert_eq!(
+                after.get("owner").map(String::as_str),
+                Some("noc"),
+                "CLI enable must re-stamp owner to enabling actor"
+            );
+        }
+    }
+
+    #[test]
+    fn service_address_list_encodes_v4_v6_and_bare_host() {
+        let msgs = encode_service_address_list("10.0.0.0/8,1.2.3.4,fd00::/64");
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(
+            msgs[0].get_u32(0x01),
+            Some(u32::from_le_bytes([10, 0, 0, 0]))
+        );
+        assert_eq!(
+            msgs[0].get_u32(0x02),
+            Some(u32::from_le_bytes([255, 0, 0, 0]))
+        );
+        assert_eq!(msgs[1].get_u32(0x02), Some(u32::MAX));
+        assert_eq!(
+            msgs[2].get_ip6(0x03).map(std::net::Ipv6Addr::from),
+            Some("fd00::".parse().unwrap())
+        );
+        assert_eq!(msgs[2].get_u32(0x04), Some(64));
+    }
+
+    #[test]
+    fn or01_winbox_rejects_blank_and_locked_password_accounts() {
+        let creds_default = WinboxCredentials::with_admin_password("");
+        assert!(
+            creds_default.lookup("admin").is_none(),
+            "blank admin password must not be accepted by WinBox"
+        );
+
+        let mut creds = WinboxCredentials::with_admin_password("initialpw");
+        assert!(creds.lookup("admin").is_some());
+
+        let mut blank_user = BTreeMap::new();
+        blank_user.insert("name".into(), "admin".into());
+        blank_user.insert("password".into(), String::new());
+        blank_user.insert("disabled".into(), "no".into());
+
+        let mut locked_user = BTreeMap::new();
+        locked_user.insert("name".into(), "ops".into());
+        locked_user.insert("password".into(), "!".into());
+        locked_user.insert("disabled".into(), "no".into());
+
+        let mut valid_user = BTreeMap::new();
+        valid_user.insert("name".into(), "noc".into());
+        valid_user.insert("password".into(), "StrongPass123!".into());
+        valid_user.insert("disabled".into(), "no".into());
+
+        creds.sync_from_users(&[blank_user, locked_user, valid_user]);
+        assert!(
+            creds.lookup("admin").is_none(),
+            "blank-password user must be excluded from WinBox credentials"
+        );
+        assert!(
+            creds.lookup("ops").is_none(),
+            "locked-password user must be excluded from WinBox credentials"
+        );
+        assert!(
+            creds.lookup("noc").is_some(),
+            "user with non-empty password must be present in WinBox credentials"
+        );
+    }
+
+    #[test]
+    fn or06_or31_or34_winbox_enforces_ftp_sensitive_and_revokes_disabled_sessions() {
+        let tmp = std::env::temp_dir().join(format!("openros-wb-rbac-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("secret.backup"), b"dummy-backup-bytes").unwrap();
+
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        {
+            let mut g = engine.lock().unwrap();
+            g.set_files_dir(tmp.clone());
+            g.execute("/user add name=viewer group=read password=ViewerPass!1", "admin")
+                .unwrap();
+        }
+
+        // 1. Read user (lacks ftp & sensitive) must be denied downloading .backup via WinBox [2, 2] cmd=3
+        let mut viewer_sess = SessionState::new("viewer".into());
+        let mut dl = M2Message::new();
+        dl.add_u32_array(SYS_TO, vec![2, 2]);
+        dl.add_u32(SYS_CMD, 3);
+        dl.add_string(0x01, "secret.backup");
+        let rep = dispatch_message(&mut viewer_sess, &dl, &engine);
+        assert!(
+            rep[0].get_u32(SYS_ERRNO).is_some(),
+            "OR-06/OR-34: read user must not download .backup via WinBox"
+        );
+
+        // 2. Full admin can download .backup
+        let mut admin_sess = SessionState::new("admin".into());
+        let rep_admin = dispatch_message(&mut admin_sess, &dl, &engine);
+        assert!(
+            rep_admin[0].get_u32(SYS_ERRNO).is_none(),
+            "admin should be allowed to download .backup"
+        );
+
+        // 3. Disabling viewer immediately revokes their active WinBox session (OR-31)
+        {
+            let mut g = engine.lock().unwrap();
+            g.execute("/user disable viewer", "admin").unwrap();
+        }
+        let mut list_req = M2Message::new();
+        list_req.add_u32_array(SYS_TO, vec![13, 4]);
+        list_req.add_u32(SYS_CMD, 7);
+        let rep_revoked = dispatch_message(&mut viewer_sess, &list_req, &engine);
+        assert!(
+            rep_revoked[0].get_u32(SYS_ERRNO).is_some(),
+            "OR-31: disabled user must be immediately cut off on existing WinBox session"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

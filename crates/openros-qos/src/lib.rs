@@ -12,6 +12,8 @@
 
 use std::collections::BTreeMap;
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
@@ -694,6 +696,16 @@ pub fn apply_tc_qos(
 }
 
 /// Read live Linux `tc -s class show` statistics summed across interfaces per HTB minor ID.
+///
+/// Simple-queue upload classes are overridden with the per-queue nft counter from the
+/// `mangle_prerouting` mark rules: tc classifies a packet into only one HTB class per
+/// interface, so traffic between two queue targets (e.g. peer-to-peer tunnel traffic whose
+/// destination matches an earlier queue's download filter) is counted as that queue's
+/// download and never reaches the upload class. The nft counter sees every marked upload
+/// packet, independent of tc classification.
+///
+/// Rates are derived by sampling the byte counters between calls (delta bytes / delta time);
+/// `tc -s class show` on iproute2 6.x does not print a measured rate line.
 pub fn read_tc_class_stats(ifaces: &[String]) -> BTreeMap<u16, TcClassStats> {
     let mut totals: BTreeMap<u16, TcClassStats> = BTreeMap::new();
     let Some(tc) = find_tc() else {
@@ -749,7 +761,187 @@ pub fn read_tc_class_stats(ifaces: &[String]) -> BTreeMap<u16, TcClassStats> {
             }
         }
     }
+    let (up, down) = read_nft_queue_counters();
+    for (cid, (bytes, pkts)) in up {
+        let e = totals.entry(cid).or_default();
+        e.bytes = bytes;
+        e.packets = pkts;
+    }
+    for (cid, (bytes, pkts)) in down {
+        let e = totals.entry(cid).or_default();
+        e.bytes = bytes;
+        e.packets = pkts;
+    }
+    apply_rate_samples(&mut totals);
     totals
+}
+
+type QueueCounters = (BTreeMap<u16, (u64, u64)>, BTreeMap<u16, (u64, u64)>);
+
+fn find_nft() -> Option<&'static str> {
+    ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "nft"]
+        .into_iter()
+        .find(|&p| p == "nft" || std::path::Path::new(p).exists())
+}
+
+/// Returns `(upload_counters, download_counters)`, each mapping HTB class minor ->
+/// `(bytes, packets)`.
+fn read_nft_queue_counters() -> QueueCounters {
+    let mut up: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
+    let mut down: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
+    let Some(nft) = find_nft() else {
+        return (up, down);
+    };
+    // Upload marks live in `mangle_prerouting`; download counters in the dedicated `sq_stats`
+    // forward chain (post-DNAT destination).
+    for chain in ["mangle_prerouting", "sq_stats"] {
+        let Ok(out) = Command::new(nft)
+            .args(["list", "chain", "inet", "openros", chain])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let (u, d) = parse_nft_queue_counters_text(&String::from_utf8_lossy(&out.stdout));
+        for (cid, (b, p)) in u {
+            let e = up.entry(cid).or_insert((0, 0));
+            e.0 = e.0.saturating_add(b);
+            e.1 = e.1.saturating_add(p);
+        }
+        for (cid, (b, p)) in d {
+            let e = down.entry(cid).or_insert((0, 0));
+            e.0 = e.0.saturating_add(b);
+            e.1 = e.1.saturating_add(p);
+        }
+    }
+    (up, down)
+}
+
+/// Parse `nft list chain inet openros mangle_prerouting` text for the simple-queue stats
+/// rules. Upload rules carry `meta mark set 0x7100xxxx ... comment "sq-up-<hex cid>"`,
+/// download rules carry `counter comment "sq-down-<hex cid>"`. Returns
+/// `(up, down)`, each `class minor -> (bytes, packets)`, summed across multiple targets of
+/// the same queue. Keying on the comment tag keeps user mangle rules out.
+fn parse_nft_queue_counters_text(text: &str) -> QueueCounters {
+    let mut up: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
+    let mut down: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
+    for line in text.lines() {
+        if !line.contains("counter") || !line.contains("comment") {
+            continue;
+        }
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let mut packets: Option<u64> = None;
+        let mut bytes: Option<u64> = None;
+        let mut tag: Option<String> = None;
+        for (i, t) in toks.iter().enumerate() {
+            match *t {
+                "packets" => packets = toks.get(i + 1).and_then(|s| s.parse::<u64>().ok()),
+                "bytes" => bytes = toks.get(i + 1).and_then(|s| s.parse::<u64>().ok()),
+                "comment" => {
+                    tag = toks.get(i + 1).map(|s| s.trim_matches('"').to_string());
+                }
+                _ => {}
+            }
+        }
+        let (Some(p), Some(b), Some(tag)) = (packets, bytes, tag) else {
+            continue;
+        };
+        let (target, hex) = if let Some(h) = tag.strip_prefix("sq-up-") {
+            (&mut up, h)
+        } else if let Some(h) = tag.strip_prefix("sq-down-") {
+            (&mut down, h)
+        } else {
+            continue;
+        };
+        let Some(cid) = u16::from_str_radix(hex, 16).ok() else {
+            continue;
+        };
+        let e = target.entry(cid).or_insert((0, 0));
+        e.0 = e.0.saturating_add(b);
+        e.1 = e.1.saturating_add(p);
+    }
+    (up, down)
+}
+
+/// Per-class sampling state: cumulative offsets across counter resets (queue/firewall edits
+/// re-render nft and rebuild tc, zeroing raw counters), last raw counters, last cumulative
+/// total, last computed rate and time.
+#[derive(Clone, Copy)]
+struct ClassSample {
+    offset_bytes: u64,
+    offset_packets: u64,
+    last_raw_bytes: u64,
+    last_raw_packets: u64,
+    last_total_bytes: u64,
+    last_rate: u64,
+    at: Instant,
+}
+
+static RATE_SAMPLES: OnceLock<Mutex<BTreeMap<u16, ClassSample>>> = OnceLock::new();
+
+/// Minimum interval between rate samples. Calls closer than this reuse the last computed rate
+/// (WinBox sends list/get back to back).
+const RATE_MIN_INTERVAL_SECS: f64 = 0.5;
+
+fn apply_rate_samples(totals: &mut BTreeMap<u16, TcClassStats>) {
+    let Some(lock) = RATE_SAMPLES
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .ok()
+    else {
+        return;
+    };
+    let mut samples = lock;
+    let now = Instant::now();
+    for (cid, st) in totals.iter_mut() {
+        let raw_b = st.bytes;
+        let raw_p = st.packets;
+        match samples.get(cid).copied() {
+            None => {
+                st.rate_bps = 0;
+                samples.insert(
+                    *cid,
+                    ClassSample {
+                        offset_bytes: 0,
+                        offset_packets: 0,
+                        last_raw_bytes: raw_b,
+                        last_raw_packets: raw_p,
+                        last_total_bytes: raw_b,
+                        last_rate: 0,
+                        at: now,
+                    },
+                );
+            }
+            Some(mut e) => {
+                if raw_b < e.last_raw_bytes {
+                    e.offset_bytes = e.offset_bytes.saturating_add(e.last_raw_bytes);
+                }
+                if raw_p < e.last_raw_packets {
+                    e.offset_packets = e.offset_packets.saturating_add(e.last_raw_packets);
+                }
+                let total_b = e.offset_bytes.saturating_add(raw_b);
+                let total_p = e.offset_packets.saturating_add(raw_p);
+                st.bytes = total_b;
+                st.packets = total_p;
+                let elapsed = now.duration_since(e.at).as_secs_f64();
+                if elapsed >= RATE_MIN_INTERVAL_SECS {
+                    let delta = total_b.saturating_sub(e.last_total_bytes);
+                    let rate = ((delta as f64) * 8.0 / elapsed) as u64;
+                    st.rate_bps = rate;
+                    e.last_rate = rate;
+                    e.at = now;
+                } else {
+                    st.rate_bps = e.last_rate;
+                }
+                e.last_raw_bytes = raw_b;
+                e.last_raw_packets = raw_p;
+                e.last_total_bytes = total_b;
+                samples.insert(*cid, e);
+            }
+        }
+    }
 }
 
 fn parse_tc_rate_token(tok: &str) -> u64 {
@@ -816,5 +1008,87 @@ mod tests {
         assert!(batch.contains("class replace dev ether1 parent 7100:1 classid 7100:11 htb rate 20000000bit ceil 20000000bit prio 4"));
         assert!(batch.contains("u32 match ip src 192.168.88.0/24 flowid 7100:11"));
         assert!(batch.contains("cake diffserv4 triple-isolate rtt 50ms"));
+    }
+
+    #[test]
+    fn parses_nft_queue_counters_by_comment() {
+        let text = r#"
+table inet openros {
+	chain mangle_prerouting {
+		type filter hook prerouting priority mangle; policy accept;
+		ip saddr 192.168.44.2/32 counter packets 10 bytes 1000 meta mark set 0x71000011 comment "sq-up-11"
+		ip daddr 192.168.44.2/32 counter packets 7 bytes 700 comment "sq-down-10"
+		ip saddr 192.168.44.4 counter packets 5 bytes 500 meta mark set 0x71000015 comment "sq-up-15"
+		ip saddr 192.168.44.5 counter packets 0 bytes 7 meta mark set 0x71000015 comment "sq-up-15"
+		ip daddr 192.168.44.5/32 counter packets 3 bytes 333 comment "sq-down-18"
+		ip saddr 10.0.0.0/8 counter packets 99 bytes 9999 meta mark set 0x71000011
+	}
+}
+"#;
+        let (up, down) = parse_nft_queue_counters_text(text);
+        assert_eq!(up.get(&0x11), Some(&(1000, 10)));
+        assert_eq!(up.get(&0x15), Some(&(507, 5)));
+        assert_eq!(down.get(&0x10), Some(&(700, 7)));
+        assert_eq!(down.get(&0x18), Some(&(333, 3)));
+    }
+
+    #[test]
+    fn rate_and_cumulative_bytes_survive_counter_reset() {
+        let cid = 0x7777u16;
+        {
+            let lock = RATE_SAMPLES.get_or_init(|| Mutex::new(BTreeMap::new()));
+            lock.lock().unwrap().remove(&cid);
+        }
+        let mut first = BTreeMap::new();
+        first.insert(
+            cid,
+            TcClassStats {
+                bytes: 1000,
+                packets: 1,
+                dropped: 0,
+                rate_bps: 0,
+            },
+        );
+        apply_rate_samples(&mut first);
+        assert_eq!(first[&cid].rate_bps, 0, "first sample has no baseline");
+        {
+            let lock = RATE_SAMPLES.get().unwrap();
+            let mut m = lock.lock().unwrap();
+            m.get_mut(&cid).unwrap().at = Instant::now() - std::time::Duration::from_secs(2);
+        }
+        let mut second = BTreeMap::new();
+        second.insert(
+            cid,
+            TcClassStats {
+                bytes: 3_000,
+                packets: 3,
+                dropped: 0,
+                rate_bps: 0,
+            },
+        );
+        apply_rate_samples(&mut second);
+        let r = second[&cid].rate_bps;
+        assert!((6_000..=12_000).contains(&r), "unexpected rate {r}");
+        assert_eq!(second[&cid].bytes, 3_000);
+        // Counters reset to a small value after a rule/qdisc rebuild: cumulative total must not
+        // drop, and the new raw bytes are added to the offset.
+        {
+            let lock = RATE_SAMPLES.get().unwrap();
+            let mut m = lock.lock().unwrap();
+            m.get_mut(&cid).unwrap().at = Instant::now() - std::time::Duration::from_secs(2);
+        }
+        let mut third = BTreeMap::new();
+        third.insert(
+            cid,
+            TcClassStats {
+                bytes: 100,
+                packets: 1,
+                dropped: 0,
+                rate_bps: 0,
+            },
+        );
+        apply_rate_samples(&mut third);
+        assert_eq!(third[&cid].bytes, 3_100);
+        assert_eq!(third[&cid].packets, 4);
     }
 }

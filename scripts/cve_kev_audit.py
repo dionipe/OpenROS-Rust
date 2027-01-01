@@ -234,8 +234,15 @@ def collect_bundled_system_packages() -> list[dict[str, Any]]:
         pass
 
     # Add Accel-PPP (compiled from source if cached)
-    accel_cache = Path(os.environ.get("OPENROS_RUST_CACHE", "/root/.cache/openros-rust")) / "accel-ppp-stage"
-    if accel_cache.exists():
+    accel_cache = (
+        Path(os.environ.get("OPENROS_RUST_CACHE", str(Path.home() / ".cache" / "openros-rust")))
+        / "accel-ppp-stage"
+    )
+    try:
+        has_accel = accel_cache.exists()
+    except OSError:
+        has_accel = False
+    if has_accel:
         comps.append(
             {
                 "type": "application",

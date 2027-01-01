@@ -371,7 +371,7 @@
           </svg>
           <span class="brand-wordmark">OpenROS<span>-Rust</span></span>
         </a>
-        <span class="doc-badge">Docs v0.8.5</span>
+        <span class="doc-badge">Docs v0.8.15</span>
       </div>
       <nav class="nav-links" aria-label="Navigasi utama">
         <a href="index.html">Beranda</a>
@@ -409,12 +409,12 @@
       <div class="sb-group">
         <div class="sb-group-title">Operasional &amp; Paket</div>
         <a class="sb-link" href="#monitoring">SNMP, Traffic Flow &amp; Tools</a>
-        <a class="sb-link" href="#security-cve-kev">Security — SBOM, CVE &amp; CISA KEV</a>
         <a class="sb-link" href="#upgrade">Upgrade Sistem &amp; Rollback</a>
         <a class="sb-link" href="#extra-packages">Paket Ekstra Modular (8 Paket)</a>
         <a class="sb-link" href="#container">Container OCI (crun)</a>
         <a class="sb-link" href="#user-manager">User Manager (FreeRADIUS)</a>
         <a class="sb-link" href="#proxy-lb">Proxy-LB (HAProxy)</a>
+        <a class="sb-link" href="#security-cve-kev">Security — SBOM, CVE &amp; CISA KEV</a>
       </div>
 
       <div class="sb-group">
@@ -923,7 +923,7 @@
         </ul>
         <div class="code-wrap">
           <div class="code-hdr"><span>SCP dari Host</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
-          <pre><code>scp openros-rust-0.8.5-x86_64.orospkg admin@&lt;IP-ROUTER&gt;:/files/</code></pre>
+          <pre><code>scp openros-rust-0.8.15-x86_64.orospkg admin@&lt;IP-ROUTER&gt;:/files/</code></pre>
         </div>
       </section>
 
@@ -1037,6 +1037,19 @@
         <p>
           Mulai <strong>v0.4.11</strong>, setiap image OpenROS-Rust menanamkan <strong>CycloneDX 1.5 SBOM</strong> (<code>/etc/openros/sbom.json</code>) yang memetakan seluruh <strong>Rust crates</strong> (<code>Cargo.lock</code>), <strong>daemon &amp; shared library sistem</strong> (<code>openssl</code>, <code>curl</code>, <code>glibc</code>, <code>dropbear</code>, <code>bird3</code>, <code>frr</code>, <code>accel-ppp</code>, <code>strongswan</code>, <code>nftables</code>, dll.), serta <strong>Linux 7.3 LTS Kernel</strong>.
         </p>
+        <h3>Security Hardening, Hardware/WWAN &amp; WinBox Fixes (v0.8.6–v0.8.15)</h3>
+        <ul>
+          <li><strong>SSH &amp; WinBox Auth Sync (v0.8.6)</strong>: Perbaikan regresi <code>pbkdf2_sha256</code> double-hash di <code>sync_ssh_passwd</code> via <code>ssh-hash</code> (<code>$6$</code> ter-redact), diagnostik gagal login WinBox, dan pembersihan spam log <code>[24, 1]</code> / <code>[65]</code>.</li>
+          <li><strong>Event-Script Hardening &amp; Log Masking (v0.8.7, v0.8.9)</strong>: <code>traffic-monitor</code> &amp; <code>netwatch</code> berjalan ketat sebagai <code>owner</code> asli; manajemen <code>/user</code> diblokir dari script event (termasuk <code>full</code>); password dalam string <code>on-event="..."</code> disamarkan di <code>/log</code>; user yang sedang login dilarang menurunkan <code>group</code> sendiri; host key Dropbear persisten (PR #27, oleh @idpanyoet).</li>
+          <li><strong>REST API <code>GET</code> Read-Only (v0.8.8)</strong>: Path mutasi atau <code>=</code> pada HTTP <code>GET</code> ditolak <code>405 Method Not Allowed</code>.</li>
+          <li><strong>Live Package Update Progress &amp; Cancel (v0.8.10)</strong>: Progres unduhan real-time &amp; tombol <code>Cancel</code> di WinBox, WebFig, REST, dan terminal.</li>
+          <li><strong>FTLC Native Helpers, I2C/SMBus, 4G/5G WWAN &amp; M90n-1 IoT (v0.8.11, PR #28, oleh @wenasong)</strong>: 4 helper ELF statis, kontrol daya M.2 pure-Rust (<code>/system i2c</code>), <code>/interface lte</code>, dan profil bare-metal Lenovo ThinkCentre M90n-1 Nano IoT.</li>
+          <li><strong>WinBox Traffic Monitor Owner &amp; Unique IPv4 IDs (v0.8.12, PR #29 &amp; #30)</strong>: Stempel <code>owner</code> di WinBox Traffic Monitor &amp; CLI <code>enable</code> (@bembenk18), serta <code>merge_ipv4_records()</code> agar IP <code>/32</code> P2P selalu tampil di WinBox (@arunnurhuda).</li>
+          <li><strong>BGP Dynamic Route Flags, Filter Dropdowns &amp; RTBH (v0.8.13, PR #31, oleh @arunnurhuda)</strong>: Route BGP tampil <code>DAb</code>, RTBH <code>set blackhole yes</code> &rarr; <code>dest = RTD_BLACKHOLE;</code>, filter BGP Session memakai nama chain asli, dan dropdown chain WinBox <code>[44, 80]</code>.</li>
+          <li><strong>RouterOS-Style Terminal Pager (v0.8.14, PR #32, oleh @arunnurhuda)</strong>: Pager interaktif <code>-- [Q quit|D dump|up|down]</code> di CLI/SSH, WinBox Terminal, dan WebFig Terminal (dengan <code>without-paging</code> dan bypass <code>X-OpenROS-Live: 1</code>).</li>
+          <li><strong>WinBox 4 Interface List Members, <code>/ip service</code> Available From &amp; Address-List CIDR (v0.8.15, PR #33–#35, oleh @rizkybs70)</strong>: Handler <code>[20, 91]</code> &amp; tab WebFig, encode/decode <code>M6</code> Available From di <code>/ip service</code>, dan tampilan CIDR <code>s8</code> firewall address-list.</li>
+        </ul>
+
         <h3>Adaptive Memory, Firewall Resilience, SFP DDM &amp; WebFig Fixes (v0.7.21–v0.8.5)</h3>
         <ul>
           <li><strong>Adaptive Memory &amp; OOM Protection (v0.8.5)</strong>: Tier <code>conntrack</code> khusus RAM 128 MB (<code>&le; 192 MiB &rarr; 16.384</code> entri, <code>hashsize</code> <code>[4.096 .. 1.048.576]</code>), <code>tmpfs</code> adaptif berbasis persen <code>MemTotal</code> (<code>/run</code>, <code>/tmp</code>, <code>/mnt/overlay</code>, fallback <code>/rw</code>), perluasan <code>zram</code> swap hingga <code>&lt; 512 MiB</code> RAM + <code>vm.swappiness=60</code>, proteksi <code>oom_score_adj</code> (<code>openrosd</code>/<code>dropbear</code> <code>-500</code>, <code>BIRD 3</code>/<code>FRR</code>/<code>charon</code> <code>-200</code>), serta peringatan dini <code>system,warning</code> ke <code>/log</code> bila <code>MemAvailable &lt; max(16 MiB, 10% RAM)</code>.</li>

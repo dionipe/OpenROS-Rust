@@ -181,6 +181,94 @@ pub fn render_dnsmasq_config(state: &StateSnapshot) -> String {
     lines.join("\n")
 }
 
+/// Classify a netlink route protocol number (`rtm_protocol`) as `(label, dynamic)`.
+///
+/// Routes that OpenROS installs itself use `boot` (and `static`); everything a daemon or the
+/// kernel installs (BIRD/BGP, DHCP, connected, OSPF, ...) is dynamic, like in RouterOS.
+/// BIRD (protocol 12) is only configured for BGP, so it is reported as `bgp`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn classify_route_protocol(proto: u8) -> (&'static str, bool) {
+    match proto {
+        0 | 3 | 4 => ("static", false), // unspec, boot, static
+        1 => ("redirect", true),
+        2 => ("connect", true), // kernel
+        9 => ("ra", true),
+        12 | 186 => ("bgp", true), // bird, bgp
+        16 => ("dhcp", true),
+        42 => ("babel", true),
+        187 => ("isis", true),
+        188 => ("ospf", true),
+        189 => ("rip", true),
+        192 => ("eigrp", true),
+        _ => ("dynamic", true),
+    }
+}
+
+/// Merge saved IPv4 address records with the addresses currently present in the kernel.
+///
+/// `kernel_addrs` holds `(interface, cidr, peer)` tuples. Saved records keep their order and
+/// are listed when present in the kernel or disabled; kernel-only addresses are appended as
+/// dynamic. Every returned record has a unique `id`: WinBox keys rows by id, so two records
+/// sharing one id would show up as a single row.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn merge_ipv4_records(
+    shadow_addrs: &[crate::IpAddressRecord],
+    kernel_addrs: Vec<(String, String, Option<String>)>,
+) -> Vec<crate::IpAddressRecord> {
+    use std::collections::BTreeSet;
+
+    let mut out: Vec<crate::IpAddressRecord> = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut used_ids: BTreeSet<String> = BTreeSet::new();
+    let mut dyn_idx = 1u64;
+
+    // Next free `*D<n>` id that is not used by any record listed so far.
+    let mut next_dyn_id = |used: &mut BTreeSet<String>| -> String {
+        loop {
+            let cand = format!("*D{dyn_idx:X}");
+            dyn_idx += 1;
+            if used.insert(cand.clone()) {
+                return cand;
+            }
+        }
+    };
+
+    // Keep saved/configured addresses in their stable order first
+    for s in shadow_addrs {
+        let present = kernel_addrs
+            .iter()
+            .any(|(iface, cidr, _)| iface == &s.interface && cidr == &s.address);
+        if present || s.disabled {
+            seen.insert((s.interface.clone(), s.address.clone()));
+            let mut rec = s.clone();
+            if rec.network.is_empty() {
+                rec.network = crate::compute_ipv4_network(&rec.address);
+            }
+            if rec.id.is_empty() || !used_ids.insert(rec.id.clone()) {
+                rec.id = next_dyn_id(&mut used_ids);
+            }
+            out.push(rec);
+        }
+    }
+
+    // Append any kernel addresses not in shadow (e.g. DHCP or pre-existing)
+    for (iface, cidr, peer) in kernel_addrs {
+        if seen.insert((iface.clone(), cidr.clone())) {
+            let net = peer.unwrap_or_else(|| crate::compute_ipv4_network(&cidr));
+            out.push(crate::IpAddressRecord {
+                id: next_dyn_id(&mut used_ids),
+                address: cidr,
+                network: net,
+                interface: iface,
+                dynamic: true,
+                disabled: false,
+                comment: String::new(),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "linux")]
 pub mod native {
     use std::collections::{BTreeMap, BTreeSet};
@@ -195,7 +283,7 @@ pub mod native {
         InfoData, InfoKind, InfoVrf, LinkAttribute, LinkFlag, LinkInfo,
     };
     use netlink_packet_route::neighbour::{NeighbourAttribute, NeighbourState};
-    use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteProtocol};
+    use netlink_packet_route::route::{RouteAddress, RouteAttribute};
     use rtnetlink::{Handle, IpVersion, new_connection};
     use tokio::runtime::Runtime;
 
@@ -205,7 +293,7 @@ pub mod native {
         DnsSettings, DnsStaticRecord, FirewallRuleRecord, InterfaceListMemberRecord,
         InterfaceListRecord, InterfaceRecord, IpAddressRecord, IpPoolRecord, Ipv6AddressRecord,
         Ipv6RouteRecord, MockBackend, ResourceSnapshot, RouteRecord, StateSnapshot, SystemBackend,
-        VlanRecord, VlanUpdate, VrfRecord, compute_ipv4_network, expand_vlan_ids,
+        VlanRecord, VlanUpdate, VrfRecord, expand_vlan_ids,
     };
 
     use super::{deterministic_port_names, parse_proc_meminfo, parse_proc_uptime};
@@ -728,9 +816,14 @@ pub mod native {
                         continue;
                     }
                     let dst = format!("{dst_ip}/{}", msg.header.destination_prefix_length);
-                    let dynamic = msg.header.protocol == RouteProtocol::Kernel
-                        || msg.header.protocol == RouteProtocol::Dhcp;
-                    if gateway.is_empty() && !oif_name.is_empty() {
+                    let (protocol, dynamic) =
+                        super::classify_route_protocol(u8::from(msg.header.protocol));
+                    // Blackhole routes (e.g. RTBH installed by BIRD) have no gateway or interface.
+                    let blackhole =
+                        msg.header.kind == netlink_packet_route::route::RouteType::BlackHole;
+                    if blackhole {
+                        gateway = "blackhole".to_string();
+                    } else if gateway.is_empty() && !oif_name.is_empty() {
                         gateway = oif_name.clone();
                     }
                     out.push(RouteRecord {
@@ -739,8 +832,9 @@ pub mod native {
                         gateway,
                         interface: oif_name,
                         distance: priority.min(255) as u8,
-                        blackhole: false,
+                        blackhole,
                         dynamic,
+                        protocol: protocol.to_string(),
                         disabled: false,
                         comment: String::new(),
                     });
@@ -1064,17 +1158,10 @@ pub mod native {
         }
 
         fn set_interface_disabled(&mut self, name: &str, disabled: bool) -> Result<(), String> {
-            let resolved = self.resolve_interface_name(name)?;
-            let index = self.find_ifindex(&resolved)?;
-            let handle = self.handle.clone();
-            self.run_nl(async move {
-                let req = handle.link().set(index);
-                let req = if disabled { req.down() } else { req.up() };
-                req.execute()
-                    .await
-                    .map_err(|e| format!("netlink link state failed: {e}"))
-            })?;
-            let _ = self.shadow.set_interface_disabled(&resolved, disabled);
+            self.set_link_state(name, disabled)?;
+            if !disabled {
+                self.replay_static_l3();
+            }
             Ok(())
         }
 
@@ -1128,6 +1215,9 @@ pub mod native {
                 res
             })?;
             let _ = self.shadow.rename_interface(&resolved, new_name);
+            if was_up {
+                self.replay_static_l3();
+            }
             Ok(())
         }
 
@@ -1591,6 +1681,9 @@ pub mod native {
             }
             self.shadow
                 .update_vlan_unchecked(&old.id, &resolved_update)?;
+            if needs_recreate && !new_disabled {
+                self.replay_static_l3();
+            }
             if old.interface != new_parent {
                 self.reconcile_bridge_vlans(&old.interface);
             }
@@ -1650,43 +1743,7 @@ pub mod native {
                 return shadow_addrs;
             };
 
-            let mut out = Vec::new();
-            let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut dyn_idx = 1u64;
-
-            // Keep saved/configured addresses in their stable order first
-            for s in &shadow_addrs {
-                let key = (s.interface.clone(), s.address.clone());
-                let present = kernel_addrs
-                    .iter()
-                    .any(|(iface, cidr, _)| iface == &s.interface && cidr == &s.address);
-                if present || s.disabled {
-                    seen.insert(key);
-                    let mut rec = s.clone();
-                    if rec.network.is_empty() {
-                        rec.network = compute_ipv4_network(&rec.address);
-                    }
-                    out.push(rec);
-                }
-            }
-
-            // Append any kernel addresses not in shadow (e.g. DHCP or pre-existing)
-            for (iface, cidr, peer) in kernel_addrs {
-                if seen.insert((iface.clone(), cidr.clone())) {
-                    let net = peer.unwrap_or_else(|| compute_ipv4_network(&cidr));
-                    out.push(IpAddressRecord {
-                        id: format!("*D{dyn_idx:X}"),
-                        address: cidr,
-                        network: net,
-                        interface: iface,
-                        dynamic: true,
-                        disabled: false,
-                        comment: String::new(),
-                    });
-                    dyn_idx += 1;
-                }
-            }
-            out
+            super::merge_ipv4_records(&shadow_addrs, kernel_addrs)
         }
 
         fn add_address(
@@ -2789,6 +2846,26 @@ pub mod native {
             self.shadow
                 .add_dns_static(name, address, record_type, comment)
         }
+        fn add_dns_static_ex(
+            &mut self,
+            name: String,
+            address: String,
+            record_type: String,
+            comment: String,
+            forward_to: String,
+            match_subdomain: bool,
+            regexp: String,
+        ) -> Result<String, String> {
+            self.shadow.add_dns_static_ex(
+                name,
+                address,
+                record_type,
+                comment,
+                forward_to,
+                match_subdomain,
+                regexp,
+            )
+        }
         fn remove_dns_static(&mut self, id_or_index: &str) -> Result<(), String> {
             self.shadow.remove_dns_static(id_or_index)
         }
@@ -2837,6 +2914,9 @@ pub mod native {
                 let _ = self.shadow.restore(snap);
                 return Err(e);
             }
+            if table.starts_with("interface/") {
+                self.replay_static_l3();
+            }
             Ok(())
         }
         fn remove_generic(&mut self, table: &str, id_or_index: &str) -> Result<(), String> {
@@ -2855,7 +2935,11 @@ pub mod native {
             snap
         }
 
-        fn restore(&mut self, snapshot: StateSnapshot) -> Result<(), String> {
+        fn restore(&mut self, mut snapshot: StateSnapshot) -> Result<(), String> {
+            // Dynamic (DHCP/PPP) addresses belong to the daemon that installed them. Re-adding
+            // them from a snapshot would turn an expired lease into a permanent address.
+            snapshot.addresses.retain(|a| !a.dynamic);
+
             // Reconcile hostname
             if !snapshot.identity.trim().is_empty()
                 && Path::new("/proc/sys/kernel/hostname").exists()
@@ -2933,7 +3017,7 @@ pub mod native {
                         &["link", "set", "dev", &br.name, "mtu", &mtu_s],
                     );
                 }
-                let _ = self.set_interface_disabled(&br.name, br.disabled);
+                let _ = self.set_link_state(&br.name, br.disabled);
             }
             for port in &snapshot.bridge_ports {
                 if !port.disabled
@@ -2978,7 +3062,7 @@ pub mod native {
                         &["link", "set", "dev", &vlan.name, "mtu", &mtu_s],
                     );
                 }
-                let _ = self.set_interface_disabled(&vlan.name, vlan.disabled);
+                let _ = self.set_link_state(&vlan.name, vlan.disabled);
             }
             let restored_bridges: Vec<String> =
                 snapshot.bridges.iter().map(|b| b.name.clone()).collect();
@@ -2990,11 +3074,11 @@ pub mod native {
                 .filter(|a| !a.disabled)
                 .map(|a| (a.interface.clone(), a.address.clone()))
                 .collect();
-            if let Ok(current_addrs) = self.kernel_ipv4_addresses() {
-                for (iface, cidr, _) in current_addrs {
-                    if !desired_addrs.contains(&(iface.clone(), cidr.clone())) {
-                        let _ = self.del_kernel_ip(&iface, &cidr);
-                    }
+            // Only remove addresses this backend configured: kernel-only ones are dynamic.
+            for a in self.shadow.list_addresses() {
+                if !a.disabled && !desired_addrs.contains(&(a.interface.clone(), a.address.clone()))
+                {
+                    let _ = self.del_kernel_ip(&a.interface, &a.address);
                 }
             }
             for a in &snapshot.addresses {
@@ -3101,7 +3185,7 @@ pub mod native {
                     }
                 }
                 for name in disabled_ifaces {
-                    let _ = self.set_interface_disabled(&name, true);
+                    let _ = self.set_link_state(&name, true);
                 }
 
                 // [E-08] Replay non-default interface MTUs, VRFs, IPv6 addresses, IPv6 routes,
@@ -3144,82 +3228,131 @@ pub mod native {
                         );
                     }
                 }
-                for a6 in &snap_after.ipv6_addresses {
-                    if !a6.disabled && !a6.address.is_empty() && !a6.interface.is_empty() {
-                        Self::run_cmd_best_effort(
-                            ip,
-                            &["-6", "addr", "replace", &a6.address, "dev", &a6.interface],
-                        );
-                    }
-                }
-                for r6 in &snap_after.ipv6_routes {
-                    if !r6.disabled && !r6.dst_address.is_empty() && !r6.gateway.is_empty() {
-                        let metric = r6.distance.max(1).to_string();
-                        let dst = if r6.dst_address == "::/0" {
-                            "default"
-                        } else {
-                            r6.dst_address.as_str()
-                        };
-                        if r6.gateway.parse::<std::net::Ipv6Addr>().is_ok() {
-                            Self::run_cmd_best_effort(
-                                ip,
-                                &[
-                                    "-6",
-                                    "route",
-                                    "replace",
-                                    dst,
-                                    "via",
-                                    &r6.gateway,
-                                    "metric",
-                                    &metric,
-                                ],
-                            );
-                        } else {
-                            Self::run_cmd_best_effort(
-                                ip,
-                                &[
-                                    "-6",
-                                    "route",
-                                    "replace",
-                                    dst,
-                                    "dev",
-                                    &r6.gateway,
-                                    "metric",
-                                    &metric,
-                                ],
-                            );
-                        }
-                    }
-                }
-                for arp in &snap_after.arp_entries {
-                    if !arp.disabled
-                        && !arp.dynamic
-                        && !arp.address.is_empty()
-                        && !arp.mac_address.is_empty()
-                        && !arp.interface.is_empty()
-                    {
-                        Self::run_cmd_best_effort(
-                            ip,
-                            &[
-                                "neigh",
-                                "replace",
-                                &arp.address,
-                                "lladdr",
-                                &arp.mac_address,
-                                "dev",
-                                &arp.interface,
-                                "nud",
-                                "permanent",
-                            ],
-                        );
-                    }
-                }
+                self.replay_static_l3();
             }
             res
         }
     }
 
     impl LinuxBackend {
+        fn set_link_state(&mut self, name: &str, disabled: bool) -> Result<(), String> {
+            let resolved = self.resolve_interface_name(name)?;
+            let index = self.find_ifindex(&resolved)?;
+            let handle = self.handle.clone();
+            self.run_nl(async move {
+                let req = handle.link().set(index);
+                let req = if disabled { req.down() } else { req.up() };
+                req.execute()
+                    .await
+                    .map_err(|e| format!("netlink link state failed: {e}"))
+            })?;
+            let _ = self.shadow.set_interface_disabled(&resolved, disabled);
+            Ok(())
+        }
+
+        /// Put configured addresses, static routes, and static ARP entries that are missing back
+        /// into the kernel. Linux drops most of them whenever a link goes down and does not bring
+        /// them back, and on boot they cannot be installed before tunnels such as WireGuard exist.
+        fn replay_static_l3(&self) {
+            let ip = Self::ip_bin();
+            let live_addrs: BTreeSet<(String, String)> = self
+                .kernel_ipv4_addresses()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(iface, cidr, _)| (iface, cidr))
+                .collect();
+            for a in self.shadow.list_addresses() {
+                if !a.disabled && !live_addrs.contains(&(a.interface.clone(), a.address.clone())) {
+                    let peer = (!a.network.is_empty()).then_some(a.network.as_str());
+                    let _ = self.add_kernel_ipv4(&a.interface, &a.address, peer);
+                }
+            }
+            let live: BTreeSet<(String, String)> = self
+                .kernel_ipv4_routes()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| (r.dst_address, r.gateway))
+                .collect();
+            for r in self.shadow.list_routes() {
+                if !r.disabled
+                    && !r.dynamic
+                    && !live.contains(&(r.dst_address.clone(), r.gateway.clone()))
+                {
+                    let _ = self.add_kernel_route_v4(&r.dst_address, &r.gateway, r.distance);
+                }
+            }
+            for a6 in self.shadow.list_ipv6_addresses() {
+                if !a6.disabled && !a6.address.is_empty() && !a6.interface.is_empty() {
+                    Self::run_cmd_best_effort(
+                        ip,
+                        &["-6", "addr", "replace", &a6.address, "dev", &a6.interface],
+                    );
+                }
+            }
+            for r6 in self.shadow.list_ipv6_routes() {
+                if !r6.disabled && !r6.dst_address.is_empty() && !r6.gateway.is_empty() {
+                    let metric = r6.distance.max(1).to_string();
+                    let dst = if r6.dst_address == "::/0" {
+                        "default"
+                    } else {
+                        r6.dst_address.as_str()
+                    };
+                    if r6.gateway.parse::<std::net::Ipv6Addr>().is_ok() {
+                        Self::run_cmd_best_effort(
+                            ip,
+                            &[
+                                "-6",
+                                "route",
+                                "replace",
+                                dst,
+                                "via",
+                                &r6.gateway,
+                                "metric",
+                                &metric,
+                            ],
+                        );
+                    } else {
+                        Self::run_cmd_best_effort(
+                            ip,
+                            &[
+                                "-6",
+                                "route",
+                                "replace",
+                                dst,
+                                "dev",
+                                &r6.gateway,
+                                "metric",
+                                &metric,
+                            ],
+                        );
+                    }
+                }
+            }
+            for arp in self.shadow.list_arp() {
+                if !arp.disabled
+                    && !arp.dynamic
+                    && !arp.address.is_empty()
+                    && !arp.mac_address.is_empty()
+                    && !arp.interface.is_empty()
+                {
+                    Self::run_cmd_best_effort(
+                        ip,
+                        &[
+                            "neigh",
+                            "replace",
+                            &arp.address,
+                            "lladdr",
+                            &arp.mac_address,
+                            "dev",
+                            &arp.interface,
+                            "nud",
+                            "permanent",
+                        ],
+                    );
+                }
+            }
+        }
+
         fn parse_bridge_vlan_show(raw: &str, dev: &str) -> BTreeMap<u16, (bool, bool)> {
             let mut map = BTreeMap::new();
             for line in raw.lines() {
@@ -4345,6 +4478,82 @@ exit 0
 mod tests {
     use super::*;
     use crate::{MockBackend, SystemBackend};
+
+    fn addr_rec(id: &str, address: &str, dynamic: bool) -> crate::IpAddressRecord {
+        crate::IpAddressRecord {
+            id: id.into(),
+            address: address.into(),
+            network: String::new(),
+            interface: "ether1".into(),
+            dynamic,
+            disabled: false,
+            comment: String::new(),
+        }
+    }
+
+    #[test]
+    fn merged_ipv4_records_have_unique_ids() {
+        // A saved record that kept a `*D1` id (persisted dynamic address) and a new
+        // kernel-only address must not both end up as `*D1`.
+        let shadow = vec![
+            addr_rec("*D1", "198.51.100.10/32", true),
+            addr_rec("*D1", "203.0.113.0/24", false),
+        ];
+        let kernel = vec![
+            ("ether1".to_string(), "198.51.100.10/32".to_string(), None),
+            ("ether1".to_string(), "203.0.113.0/24".to_string(), None),
+            ("ether1".to_string(), "192.0.2.1/32".to_string(), None),
+        ];
+        let merged = merge_ipv4_records(&shadow, kernel);
+        assert_eq!(merged.len(), 3);
+        let ids: std::collections::BTreeSet<_> = merged.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids.len(), 3, "ids must be unique: {merged:?}");
+        assert_eq!(merged[0].id, "*D1", "first saved id is preserved");
+    }
+
+    #[test]
+    fn route_protocols_are_classified_like_routeros() {
+        // Routes installed by OpenROS (boot/static) are static; daemon/kernel routes are dynamic.
+        assert_eq!(classify_route_protocol(3), ("static", false));
+        assert_eq!(classify_route_protocol(4), ("static", false));
+        assert_eq!(classify_route_protocol(2), ("connect", true));
+        assert_eq!(classify_route_protocol(16), ("dhcp", true));
+        // BIRD (12) only runs BGP in OpenROS, and 186 is the registered BGP protocol number.
+        assert_eq!(classify_route_protocol(12), ("bgp", true));
+        assert_eq!(classify_route_protocol(186), ("bgp", true));
+        assert_eq!(classify_route_protocol(188), ("ospf", true));
+        assert_eq!(classify_route_protocol(200), ("dynamic", true));
+    }
+
+    #[test]
+    fn merged_ipv4_records_keep_p2p_32_with_peer() {
+        let shadow = vec![];
+        let kernel = vec![(
+            "ether1".to_string(),
+            "198.51.100.10/32".to_string(),
+            Some("198.51.100.1".to_string()),
+        )];
+        let merged = merge_ipv4_records(&shadow, kernel);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].network, "198.51.100.1");
+        assert!(merged[0].dynamic);
+    }
+
+    #[test]
+    fn merged_ipv4_records_fill_empty_ids_and_skip_absent_enabled() {
+        let mut gone = addr_rec("*5", "10.0.0.1/24", false);
+        gone.network = String::new();
+        let shadow = vec![addr_rec("", "10.1.0.1/24", false), gone];
+        let kernel = vec![("ether1".to_string(), "10.1.0.1/24".to_string(), None)];
+        let merged = merge_ipv4_records(&shadow, kernel);
+        assert_eq!(
+            merged.len(),
+            1,
+            "enabled record missing from kernel is hidden"
+        );
+        assert!(!merged[0].id.is_empty());
+        assert_eq!(merged[0].network, "10.1.0.0");
+    }
 
     #[test]
     fn parses_proc_meminfo_and_uptime() {

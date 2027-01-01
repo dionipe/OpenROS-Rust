@@ -104,6 +104,33 @@ fn main() -> ExitCode {
         "boot-init" => {
             #[cfg(target_os = "linux")]
             {
+                // Power on M.2 4G/5G WWAN slot via persisted pure-Rust I2C/SMBus profile
+                // BEFORE boot_init() port naming and interface replay so modems enumerate first.
+                let boot_store = if let Some(ref path) = config_path {
+                    ConfigStore::new(path)
+                } else {
+                    ConfigStore::from_env()
+                };
+                if let Ok(Some(snap)) = boot_store.load()
+                    && let Some(res) =
+                        openros_engine::apply_boot_m2_power_from_tables(&snap.generic_tables)
+                {
+                    match res {
+                        Ok(report) => {
+                            eprintln!(
+                                "openros: M.2 I2C power-on applied (bus={} addr=0x{:02x} profile={} steps={} pci-rescan={})",
+                                report.bus,
+                                report.address,
+                                report.profile,
+                                report.steps.len(),
+                                report.pci_rescan_status
+                            );
+                        }
+                        Err(e) => {
+                            eprintln!("warning: boot-init M.2 I2C power-on failed: {e}");
+                        }
+                    }
+                }
                 match openros_sys::linux::native::boot_init() {
                     Ok(renamed) => {
                         for (old, new) in renamed {
@@ -216,22 +243,37 @@ fn main() -> ExitCode {
             #[cfg(unix)]
             {
                 let sock = daemon::ipc_socket_path();
-                if config_path.is_none()
-                    && sock.exists()
-                    && let Ok(mut ipc_session) = daemon::IpcCliSession::connect(&sock, &actor)
-                {
-                    return match ipc_session.execute_line(&cmd) {
-                        Ok(text) => {
-                            if !text.is_empty() {
-                                print!("{text}");
-                            }
-                            ExitCode::SUCCESS
+                let over_ssh = std::env::var_os("SSH_CONNECTION").is_some()
+                    || std::env::var_os("SSH_CLIENT").is_some();
+                if over_ssh && (config_path.is_some() || !sock.exists()) {
+                    eprintln!("error: daemon IPC socket not available");
+                    return ExitCode::FAILURE;
+                }
+                if config_path.is_none() && sock.exists() {
+                    match daemon::IpcCliSession::connect(&sock, &actor) {
+                        Ok(mut ipc_session) => {
+                            return match ipc_session.execute_line(&cmd) {
+                                Ok(text) => {
+                                    if !text.is_empty() {
+                                        print!("{text}");
+                                    }
+                                    ExitCode::SUCCESS
+                                }
+                                Err(err) => {
+                                    eprintln!("error: {err}");
+                                    ExitCode::FAILURE
+                                }
+                            };
                         }
-                        Err(err) => {
+                        Err(err) if over_ssh => {
+                            // Never fall back to an in-process admin engine for SSH
+                            // sessions: daemon outage, ACL denial, or IPC errors must
+                            // fail closed instead of bypassing /ip service and RBAC.
                             eprintln!("error: {err}");
-                            ExitCode::FAILURE
+                            return ExitCode::FAILURE;
                         }
-                    };
+                        Err(_) => {}
+                    }
                 }
             }
             let mut engine = match make_engine(config_path) {
@@ -811,7 +853,7 @@ fn prompt_console_login(config_path: Option<&str>) -> Option<String> {
                         &eng.backend().list_generic("user/group"),
                         &eng.backend().list_generic("user"),
                     );
-                    store.authenticate(username, password, openros_auth::Policy::Read)
+                    store.authenticate(username, password, openros_auth::Policy::Local)
                 })
             }
         };

@@ -1166,7 +1166,13 @@ fn upsert_cloud_user(
             let mut admin_row = BTreeMap::new();
             admin_row.insert("name".into(), "admin".into());
             admin_row.insert("group".into(), "full".into());
-            admin_row.insert("password".into(), password.unwrap_or("").to_string());
+            admin_row.insert(
+                "password".into(),
+                password
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(openros_auth::LOCKED_PASSWORD_HASH)
+                    .to_string(),
+            );
             admin_row.insert("disabled".into(), "no".into());
             admin_row.insert("comment".into(), "cloud-init synced".into());
             let _ = engine.add_generic_entry("user", admin_row);
@@ -1202,10 +1208,15 @@ fn upsert_cloud_user(
             return Some(format!("cloud-init: updated user '{name}'"));
         }
     } else {
+        // OR-15: Cloud-init users without a password (e.g. SSH-key-only) must have a locked
+        // password (`!`) so they cannot log in with an empty password over REST/WinBox/API.
+        let pw_val = password
+            .filter(|s| !s.is_empty())
+            .unwrap_or(openros_auth::LOCKED_PASSWORD_HASH);
         let mut row = BTreeMap::new();
         row.insert("name".into(), name.to_string());
         row.insert("group".into(), "full".into());
-        row.insert("password".into(), password.unwrap_or("").to_string());
+        row.insert("password".into(), pw_val.to_string());
         row.insert("disabled".into(), "no".into());
         row.insert("comment".into(), "cloud-init".into());
         if engine.add_generic_entry("user", row).is_ok() {
@@ -1441,6 +1452,13 @@ pub fn apply_cloud_init_and_default_dhcp(
     }
 
     // 2. Default IP DHCP Client ON on first boot (when no static IPv4 address & no DHCP client exist)
+    let wan_iface = live_ifaces
+        .iter()
+        .find(|(n, _)| n == "ether1")
+        .or_else(|| live_ifaces.iter().find(|(n, _)| n.starts_with("ether")))
+        .or_else(|| live_ifaces.iter().find(|(n, _)| n != "lo"))
+        .map(|(n, _)| n.clone());
+
     let has_non_lo_addr = engine
         .backend()
         .list_addresses()
@@ -1448,19 +1466,42 @@ pub fn apply_cloud_init_and_default_dhcp(
         .any(|a| a.interface != "lo" && !a.disabled);
     let has_dhcp_client = !engine.backend().list_dhcp_clients().is_empty();
     if !has_non_lo_addr && !has_dhcp_client {
-        let default_iface = live_ifaces
-            .iter()
-            .find(|(n, _)| n == "ether1")
-            .or_else(|| live_ifaces.iter().find(|(n, _)| n.starts_with("ether")))
-            .or_else(|| live_ifaces.iter().find(|(n, _)| n != "lo"))
-            .map(|(n, _)| n.clone());
-        if let Some(iface) = default_iface {
+        if let Some(iface) = wan_iface.as_ref() {
             let cmd = format!(
                 "/ip dhcp-client add interface={iface} add-default-route=yes use-peer-dns=yes comment=default-dhcp"
             );
-            if engine.execute(&cmd, "boot-init").is_ok() {
+            if engine.execute(&cmd, "boot").is_ok() {
                 actions.push(format!("boot-init: default DHCP client enabled on {iface}"));
             }
+        }
+    }
+
+    // 3. OR-01: Default WAN-blocking input firewall on fresh installations (when no filter rules exist yet)
+    if engine.backend().list_firewall_rules("filter").is_empty() {
+        let mut installed = 0usize;
+        let base_rules = [
+            "/ip firewall filter add chain=input connection-state=established,related,untracked action=accept comment=\"defconf: accept established,related,untracked\"",
+            "/ip firewall filter add chain=input connection-state=invalid action=drop comment=\"defconf: drop invalid\"",
+            "/ip firewall filter add chain=input protocol=icmp action=accept comment=\"defconf: accept ICMP\"",
+            "/ip firewall filter add chain=input in-interface=lo action=accept comment=\"defconf: accept loopback\"",
+        ];
+        for rule in base_rules {
+            if engine.execute(rule, "boot").is_ok() {
+                installed += 1;
+            }
+        }
+        if let Some(iface) = wan_iface.as_ref() {
+            let drop_wan = format!(
+                "/ip firewall filter add chain=input in-interface={iface} action=drop comment=\"defconf: drop all not coming from LAN\""
+            );
+            if engine.execute(&drop_wan, "boot").is_ok() {
+                installed += 1;
+            }
+        }
+        if installed > 0 {
+            actions.push(format!(
+                "default-firewall: installed {installed} defconf input protection rule(s)"
+            ));
         }
     }
 
@@ -1613,5 +1654,51 @@ users:
         let expected_key = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDVHHRPtGskZ4Ipid4qH3JaXIko6CCSE7l3ntx7ddXT1ujNEKrGSNaLhRS9qlMRc9JVVB8PkW398Vu5xNv2nJFB1q9/fmZFADR3g2vd0774oDhfwZ6Y6/QrfvTP1WTB4xaoL+U13TpItcRqPr8b+OKtmkgkEVA6PY3OpFnk04JhpYSrbaIh3wvIe5TxPghB2C0VClMaNbGFglowP5tnl1R38d68ZcS6UKsp0oH8s7ghmRUoq7eIzFGr6eL4wpUueopoFLkj1I74jv+PxPJVVty1men4Q0SMStMosFSmZVu1TaAa9rmFVdLiDo+PlO0vBsr5odZiQh8BJZJtMG5aeUZl dionipe@dionipe-me";
         assert_eq!(cfg.users[0].ssh_authorized_keys, vec![expected_key]);
         assert_eq!(cfg.ssh_authorized_keys, vec![expected_key]);
+    }
+
+    #[test]
+    fn or15_cloud_init_ssh_key_only_user_has_locked_password() {
+        let mut engine: Engine<Box<dyn SystemBackend>> =
+            Engine::new(Box::new(openros_sys::MockBackend::new()));
+        let msg = upsert_cloud_user(&mut engine, "ops", None);
+        assert!(msg.is_some());
+
+        let ops_row = engine
+            .backend()
+            .list_generic("user")
+            .into_iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("ops"))
+            .expect("ops user created");
+        assert_eq!(
+            ops_row.get("password").map(String::as_str),
+            Some("!"),
+            "cloud-init user without password must have locked password '!'"
+        );
+
+        let mut auth = openros_auth::AuthStore::with_admin_password("adminpw");
+        auth.sync_from_tables(
+            &engine.backend().list_generic("user/group"),
+            &engine.backend().list_generic("user"),
+        );
+        assert!(auth.authenticate("ops", "", openros_auth::Policy::RestApi).is_err());
+        assert!(auth.authenticate("ops", "", openros_auth::Policy::Local).is_err());
+    }
+
+    #[test]
+    fn or01_default_wan_firewall_installed_on_first_boot() {
+        let mut engine: Engine<Box<dyn SystemBackend>> =
+            Engine::new(Box::new(openros_sys::MockBackend::new()));
+        let actions = apply_cloud_init_and_default_dhcp(&mut engine).unwrap();
+        assert!(
+            actions.iter().any(|a| a.contains("default-firewall")),
+            "first boot must install default WAN-blocking input firewall: {actions:?}"
+        );
+        let rules = engine.backend().list_firewall_rules("filter");
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.chain == "input" && r.action == "drop" && r.comment.contains("defconf")),
+            "default input drop rule for WAN must exist: {rules:?}"
+        );
     }
 }
