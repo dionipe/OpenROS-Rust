@@ -14078,12 +14078,113 @@ fn pid_file_alive(path: &str) -> bool {
     pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
+// pppd splits its option and secrets files into words and accepts privileged options from
+// them, so every configured value must stay exactly one word.
+
+/// Quote a value for a pppd option or secrets file.
+fn ppp_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Whether pppd reads `value` as one literal word without quoting.
+fn is_ppp_word(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('#')
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
+}
+
+/// A numeric pppd option (an `s` suffix is allowed); anything else gives `default`.
+fn ppp_number(row: &BTreeMap<String, String>, key: &str, default: u32) -> u32 {
+    row.get(key)
+        .and_then(|v| v.trim().trim_end_matches('s').parse().ok())
+        .unwrap_or(default)
+}
+
+fn ppp_secret_line(client: &str, server: &str, secret: &str, address: &str) -> String {
+    format!(
+        "{} {server} {} {address}\n",
+        ppp_quote(client),
+        ppp_quote(secret)
+    )
+}
+
+/// Whether a PPPoE client's name and interface can be written to its peer file.
+fn pppoe_client_is_writable(client: &BTreeMap<String, String>) -> bool {
+    is_ppp_word(
+        client
+            .get("name")
+            .map(String::as_str)
+            .unwrap_or("pppoe-out1"),
+    ) && is_ppp_word(
+        client
+            .get("interface")
+            .map(String::as_str)
+            .unwrap_or("ether1"),
+    )
+}
+
+/// Whether a PPPoE server's settings can be handed to rp-pppoe, which builds a shell command
+/// from them: the interface unquoted and the service name between single quotes.
+fn pppoe_server_is_writable(server: &BTreeMap<String, String>) -> bool {
+    let interface = server
+        .get("interface")
+        .map(String::as_str)
+        .unwrap_or("ether1");
+    let service = server
+        .get("service-name")
+        .map(String::as_str)
+        .unwrap_or("service1");
+    validate_safe_object_name("interface", interface).is_ok()
+        && !service.chars().any(|c| c == '\'' || c.is_control())
+}
+
+/// The part of a PPPoE client's peer file that carries configured values.
+fn pppoe_peer_header(client: &BTreeMap<String, String>) -> String {
+    let get = |key: &str, default: &'static str| {
+        client
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or(default)
+            .to_string()
+    };
+    // [F-37] Set explicit kernel `ifname {name}` so firewall/NAT/route rules targeting
+    // the configured PPPoE client name (e.g. `pppoe-out1`) match the interface directly.
+    let mut out = format!(
+        "plugin rp-pppoe.so {}\nifname {}\nuser {}\nnoauth\npersist\nmaxfail 0\nmtu 1492\nmru 1492\n",
+        get("interface", "ether1"),
+        get("name", "pppoe-out1"),
+        ppp_quote(&get("user", "")),
+    );
+    // [F-39] Forward configured PPPoE service-name into rp-pppoe PADI tag
+    let service_name = get("service-name", "");
+    if !service_name.is_empty() {
+        out.push_str(&format!("rp_pppoe_service {}\n", ppp_quote(&service_name)));
+    }
+    out
+}
+
 pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
     let tables = &snap.generic_tables;
-    let clients = tables
+    let mut clients = tables
         .get("interface/pppoe-client")
         .cloned()
         .unwrap_or_default();
+    // A client left out here is treated like a removed one below.
+    clients.retain(|c| {
+        let writable = pppoe_client_is_writable(c);
+        if !writable {
+            eprintln!(
+                "warning: pppoe-client '{}' skipped: name or interface is not a single word",
+                c.get("name")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .escape_debug()
+            );
+        }
+        writable
+    });
     let secrets = tables.get("ppp/secret").cloned().unwrap_or_default();
 
     let _ = std::fs::create_dir_all("/etc/ppp/peers");
@@ -14095,27 +14196,14 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
     let mut pppoe_changed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for c in &clients {
         let name = c.get("name").map(String::as_str).unwrap_or("pppoe-out1");
-        let iface = c.get("interface").map(String::as_str).unwrap_or("ether1");
         let user = c.get("user").map(String::as_str).unwrap_or("");
         let pass = c.get("password").map(String::as_str).unwrap_or("");
         let def_rt = c.get("add-default-route").map(String::as_str) != Some("no");
         let peer_dns = c.get("use-peer-dns").map(String::as_str) != Some("no");
-        let service_name = c
-            .get("service-name")
-            .map(|s| s.replace(['"', '\n', '\r'], ""))
-            .unwrap_or_default();
         if !user.is_empty() {
-            chap.push_str(&format!("\"{user}\" * \"{pass}\" *\n"));
+            chap.push_str(&ppp_secret_line(user, "*", pass, "*"));
         }
-        // [F-37] Set explicit kernel `ifname {name}` so firewall/NAT/route rules targeting
-        // the configured PPPoE client name (e.g. `pppoe-out1`) match the interface directly.
-        let mut peer_cfg = format!(
-            "plugin rp-pppoe.so {iface}\nifname {name}\nuser \"{user}\"\nnoauth\npersist\nmaxfail 0\nmtu 1492\nmru 1492\n"
-        );
-        // [F-39] Forward configured PPPoE service-name into rp-pppoe PADI tag
-        if !service_name.is_empty() {
-            peer_cfg.push_str(&format!("rp_pppoe_service \"{service_name}\"\n"));
-        }
+        let mut peer_cfg = pppoe_peer_header(c);
         if def_rt {
             peer_cfg.push_str("defaultroute\n");
         }
@@ -14171,7 +14259,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             } else {
                 "*"
             };
-            chap.push_str(&format!("\"{u}\" {server_col} \"{p}\" {ip_col}\n"));
+            chap.push_str(&ppp_secret_line(u, server_col, p, ip_col));
         }
     }
     let _ = std::fs::write("/run/openros-chap-secrets", &chap);
@@ -14266,8 +14354,8 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
                 }
             }
         }
-        let mtu = pptp.get("max-mtu").map(String::as_str).unwrap_or("1450");
-        let mru = pptp.get("max-mru").map(String::as_str).unwrap_or("1450");
+        let mtu = ppp_number(pptp, "max-mtu", 1450);
+        let mru = ppp_number(pptp, "max-mru", 1450);
         let auth_methods = pptp
             .get("authentication")
             .map(String::as_str)
@@ -14383,12 +14471,9 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
                 }
             }
         }
-        let mtu = l2tp.get("max-mtu").map(String::as_str).unwrap_or("1450");
-        let mru = l2tp.get("max-mru").map(String::as_str).unwrap_or("1450");
-        let keepalive = l2tp
-            .get("keepalive-timeout")
-            .map(String::as_str)
-            .unwrap_or("30");
+        let mtu = ppp_number(l2tp, "max-mtu", 1450);
+        let mru = ppp_number(l2tp, "max-mru", 1450);
+        let keepalive = ppp_number(l2tp, "keepalive-timeout", 30);
         let auth_methods = l2tp
             .get("authentication")
             .map(String::as_str)
@@ -14521,6 +14606,12 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             if srv.get("disabled").map(String::as_str) == Some("yes") {
                 continue;
             }
+            if !pppoe_server_is_writable(srv) {
+                eprintln!(
+                    "warning: pppoe-server {idx} skipped: interface or service-name cannot be passed on safely"
+                );
+                continue;
+            }
             let iface = srv.get("interface").map(String::as_str).unwrap_or("ether1");
             let svc = srv
                 .get("service-name")
@@ -14532,8 +14623,8 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
                 .unwrap_or("default");
             let (local_ip, remote_ranges, _pool, dns, _enc) =
                 resolve_ppp_profile_network(snap, def_prof);
-            let mtu = srv.get("max-mtu").map(String::as_str).unwrap_or("1480");
-            let mru = srv.get("max-mru").map(String::as_str).unwrap_or("1480");
+            let mtu = ppp_number(srv, "max-mtu", 1480);
+            let mru = ppp_number(srv, "max-mru", 1480);
             let opt_path = format!("/run/openros-pppoesrv-{idx}.options");
             let mut opts = format!(
                 "name openros-pppoe\nrequire-chap\nrequire-mschap-v2\nmtu {mtu}\nmru {mru}\nlcp-echo-interval 10\nlcp-echo-failure 3\nipparam pppoe\n"
@@ -16136,6 +16227,112 @@ pub fn system_software_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ppp_row(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Split a line the way pppd reads words: blanks separate, quotes group, `\` escapes.
+    fn pppd_words(line: &str) -> Vec<String> {
+        let (mut words, mut word, mut quoted, mut open) = (Vec::new(), String::new(), false, false);
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    word.extend(chars.next());
+                    open = true;
+                }
+                '"' => {
+                    quoted = !quoted;
+                    open = true;
+                }
+                c if c.is_whitespace() && !quoted => {
+                    if open {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    open = false;
+                }
+                c => {
+                    word.push(c);
+                    open = true;
+                }
+            }
+        }
+        if open {
+            words.push(word);
+        }
+        words
+    }
+
+    #[test]
+    fn ppp_values_stay_single_words() {
+        for value in [
+            "plain",
+            "with space",
+            "say \"hi\"",
+            "back\\slash\\",
+            "#hash # inside",
+            "a\" * -- x \"",
+        ] {
+            assert_eq!(
+                pppd_words(&ppp_secret_line(value, "*", value, "*")),
+                [value, "*", value, "*"],
+                "{value:?}"
+            );
+            let header = pppoe_peer_header(&ppp_row(&[("user", value), ("service-name", value)]));
+            for key in ["user ", "rp_pppoe_service "] {
+                let line = header.lines().find(|l| l.starts_with(key)).unwrap();
+                assert_eq!(pppd_words(line), [key.trim_end(), value], "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pppoe_server_values_cannot_leave_their_quoting() {
+        assert!(pppoe_server_is_writable(&ppp_row(&[
+            ("interface", "ether1.100"),
+            ("service-name", "My ISP \"fast\" $5; #1"),
+        ])));
+        for (key, bad) in [
+            ("service-name", "a'b"),
+            ("service-name", "a\nb"),
+            ("interface", "eth0;x"),
+            ("interface", "eth0 x"),
+            ("interface", "$(x)"),
+        ] {
+            assert!(
+                !pppoe_server_is_writable(&ppp_row(&[(key, bad)])),
+                "{key}={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ppp_unquoted_values_cannot_add_options() {
+        assert!(pppoe_client_is_writable(&ppp_row(&[
+            ("name", "pppoe-out1"),
+            ("interface", "ether1.100"),
+        ])));
+        for bad in ["ether1 debug", "ether1\tdebug", "#x", "a\"b", "a\\", ""] {
+            for key in ["name", "interface"] {
+                assert!(
+                    !pppoe_client_is_writable(&ppp_row(&[(key, bad)])),
+                    "{key}={bad:?}"
+                );
+            }
+        }
+        let row = ppp_row(&[
+            ("max-mtu", "1400"),
+            ("max-mru", "1400 debug"),
+            ("keepalive-timeout", "20s"),
+        ]);
+        assert_eq!(ppp_number(&row, "max-mtu", 1450), 1400);
+        assert_eq!(ppp_number(&row, "max-mru", 1450), 1450);
+        assert_eq!(ppp_number(&row, "keepalive-timeout", 30), 20);
+    }
     use openros_sys::MockBackend;
     use openros_sys::ethtool_sfp::SfpDiagnostics;
 
