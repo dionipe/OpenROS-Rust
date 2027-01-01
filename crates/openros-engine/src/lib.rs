@@ -5294,7 +5294,20 @@ impl<B: SystemBackend> Engine<B> {
                     Some(p) => p.as_bytes().to_vec(),
                     None => self.device_backup_key()?,
                 };
-                let snap = openros_backup::load_backup(&path, &secret)?;
+                let snap = openros_backup::load_backup(&path, &secret).map_err(|e| {
+                    let legacy = openros_backup::LEGACY_DEVICE_SECRET;
+                    if !kv.contains_key("password")
+                        && openros_backup::verify_backup(&path, legacy).is_ok()
+                    {
+                        format!(
+                            "this backup was made by an older release that used a fixed password; \
+                             load it with password={}, then save a new backup and remove the old one",
+                            String::from_utf8_lossy(legacy)
+                        )
+                    } else {
+                        e
+                    }
+                })?;
                 self.backend.restore(snap)?;
                 // [H-11] Clear undo/redo history after full backup load so /undo cannot wipe restored state
                 self.history.clear();
@@ -16816,6 +16829,23 @@ mod tests {
             words.push(word);
         }
         words
+    }
+
+    #[test]
+    fn loading_an_old_fixed_password_backup_says_which_password_to_use() {
+        let dir = std::env::temp_dir().join(format!("openros-old-backup-{}", std::process::id()));
+        let mut engine = Engine::new(MockBackend::new());
+        engine.set_files_dir(dir.clone());
+        let save = "/system backup save name=old password=openros-device-key";
+        engine.execute(save, "admin").unwrap();
+
+        let err = engine
+            .execute("/system backup load name=old", "admin")
+            .unwrap_err();
+        assert!(err.contains("password=openros-device-key"), "{err}");
+        let load = "/system backup load name=old password=openros-device-key";
+        engine.execute(load, "admin").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

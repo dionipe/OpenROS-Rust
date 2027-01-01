@@ -5988,6 +5988,19 @@ fn handle_gui_transfer<B: SystemBackend>(
                 if let Some(fname) = safe_name
                     && let Ok(bytes) = std::fs::read(dir.join(fname))
                 {
+                    // A backup is still a backup under another name.
+                    if openros_backup::is_backup_data(&bytes)
+                        && !engine
+                            .lock()
+                            .expect("engine mutex poisoned")
+                            .actor_has_policy(&session.username, openros_auth::Policy::Sensitive)
+                    {
+                        return error_reply(
+                            msg,
+                            ERR_FAILED,
+                            "not enough permissions (requires sensitive)",
+                        );
+                    }
                     bytes
                 } else {
                     return error_reply(msg, ERR_NO_ITEM, "cannot open source file");
