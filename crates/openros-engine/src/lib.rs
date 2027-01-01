@@ -13947,6 +13947,14 @@ fn render_swanctl_from_tables_and_pools(
             })
             .unwrap_or_else(|| "aes256gcm16-prfsha256-modp2048".into());
 
+        // Older configurations can hold an unset selector as empty text.
+        let selector = |pol: &BTreeMap<String, String>, key: &str| {
+            pol.get(key)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "0.0.0.0/0".into())
+        };
+
         let children: Vec<openros_vpn::IpsecChild> = if active_pols.is_empty() {
             Vec::new()
         } else {
@@ -13959,14 +13967,8 @@ fn render_swanctl_from_tables_and_pools(
                     } else {
                         format!("{name}-p{}", idx + 1)
                     },
-                    local_ts: pol
-                        .get("src-address")
-                        .cloned()
-                        .unwrap_or_else(|| "0.0.0.0/0".into()),
-                    remote_ts: pol
-                        .get("dst-address")
-                        .cloned()
-                        .unwrap_or_else(|| "0.0.0.0/0".into()),
+                    local_ts: selector(pol, "src-address"),
+                    remote_ts: selector(pol, "dst-address"),
                     esp_proposal: resolve_esp_prop(pol),
                 })
                 .collect()
@@ -19390,5 +19392,29 @@ mod tests {
         let problems = vpn_render_problems(&snap);
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("ovpn server 'o1' skipped"));
+    }
+
+    #[test]
+    fn empty_ipsec_selectors_count_as_unset() {
+        let mut engine = Engine::new(MockBackend::new());
+        for cmd in [
+            "/ip ipsec peer add name=lama address=203.0.113.10",
+            "/ip ipsec identity add peer=lama secret=rahasia-uji-123",
+            "/ip ipsec policy add peer=lama src-address=10.1.0.0/24 dst-address=10.2.0.0/24",
+        ] {
+            engine.execute(cmd, "admin").unwrap();
+        }
+        let mut snap = engine.backend().snapshot();
+        for policy in snap.generic_tables.get_mut("ip/ipsec/policy").unwrap() {
+            policy.insert("src-address".into(), String::new());
+            policy.insert("dst-address".into(), String::new());
+        }
+        let (usable, skipped) = renderable_ipsec_tables(&snap.generic_tables, &snap.pools);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (conf, _) = render_swanctl_from_tables_and_pools(&usable, &snap.pools).unwrap();
+        assert!(
+            conf.contains("lama") && conf.contains("0.0.0.0/0"),
+            "{conf}"
+        );
     }
 }
