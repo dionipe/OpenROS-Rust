@@ -62,3 +62,4 @@ unsafe_code = "forbid"
 [profile.dev.package]
 sha2 = { opt-level = 3 }
 num-bigint = { opt-level = 3 }
+openros-auth = { opt-level = 3 }

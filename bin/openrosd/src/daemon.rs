@@ -2819,6 +2819,15 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
     #[cfg(not(unix))]
     let peer_uid: Option<u32> = Some(0);
 
+    serve_ipc_client(stream, shared, peer_uid).await;
+}
+
+/// One IPC session of a caller whose uid the kernel reported as `peer_uid`.
+async fn serve_ipc_client(
+    stream: tokio::net::UnixStream,
+    shared: Arc<SharedRuntime>,
+    peer_uid: Option<u32>,
+) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
     let mut line_buf = String::new();
@@ -3339,6 +3348,86 @@ impl CliSession for IpcCliSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A router with one account, `nobody`, which is uid 65534 in `/etc/passwd`.
+    #[cfg(unix)]
+    fn router_with_nobody_in(group: &str) -> Arc<SharedRuntime> {
+        let backend: Box<dyn SystemBackend> = Box::new(openros_sys::MockBackend::new());
+        let mut engine = Engine::new(backend);
+        for line in [
+            format!("/user add name=nobody group={group} password=Nobody-pass-1"),
+            "/ppp secret add name=dialup password=Ppp-secret-77".to_string(),
+        ] {
+            engine.execute(&line, "admin").unwrap();
+        }
+        let mut auth = AuthStore::default();
+        auth.sync_from_tables(
+            &engine.backend().list_generic("user/group"),
+            &engine.backend().list_generic("user"),
+        );
+        Arc::new(SharedRuntime {
+            engine: Arc::new(Mutex::new(engine)),
+            auth: Arc::new(Mutex::new(auth)),
+            winbox_creds: Arc::new(Mutex::new(WinboxCredentials::with_admin_password(""))),
+            dns_resolver: Arc::default(),
+            dhcp_state: Arc::default(),
+            dhcpv6_state: Arc::new(Mutex::new(Dhcpv6ServerState::with_default_duid())),
+            snmp_state: Arc::default(),
+            traffic_flow_config: Arc::default(),
+            capsman_state: Arc::default(),
+            romon_state: Arc::default(),
+            ntp_server_enabled: Arc::default(),
+        })
+    }
+
+    /// Send one command claiming to be `admin`, as a process with uid `uid` could.
+    #[cfg(unix)]
+    async fn ask_as_admin(shared: Arc<SharedRuntime>, uid: u32, line: &str) -> IpcResponse {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(serve_ipc_client(server, shared, Some(uid)));
+        let (read_half, mut write_half) = client.into_split();
+        let request = IpcRequest {
+            op: "exec".into(),
+            actor: "admin".into(),
+            line: line.into(),
+            peer_ip: String::new(),
+        };
+        let mut encoded = serde_json::to_string(&request).unwrap();
+        encoded.push('\n');
+        write_half.write_all(encoded.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        TokioBufReader::new(read_half)
+            .read_line(&mut answer)
+            .await
+            .unwrap();
+        serde_json::from_str(&answer).unwrap()
+    }
+
+    // Only commands that read: a change would make the daemon rewrite system files.
+    #[cfg(unix)]
+    #[test]
+    fn ipc_callers_act_as_their_uid_whatever_actor_they_claim() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for (group, sees_secret) in [("read", false), ("write", false), ("full", true)] {
+                let shared = router_with_nobody_in(group);
+                let reply = ask_as_admin(shared, 65534, "/ppp secret print detail").await;
+                assert!(reply.ok, "{group}: {}", reply.error);
+                assert!(
+                    reply.prompt.starts_with("[nobody@"),
+                    "{group}: {}",
+                    reply.prompt
+                );
+                assert_eq!(reply.text.contains("Ppp-secret-77"), sees_secret, "{group}");
+            }
+            let shared = router_with_nobody_in("full");
+            let reply = ask_as_admin(shared, 3_999_999_999, "/user print").await;
+            assert!(
+                !reply.ok && reply.text.is_empty(),
+                "unknown uid: {}",
+                reply.text
+            );
+        });
+    }
 
     #[test]
     fn ssh_uids_are_stable_and_never_reused() {

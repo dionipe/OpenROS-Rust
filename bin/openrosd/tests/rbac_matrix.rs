@@ -1,5 +1,6 @@
-//! Rights matrix: what `read`, `write` and `full` accounts can do through the CLI, REST,
-//! ROSAPI and WinBox. To cover another action, add one entry to `cases()`.
+//! Rights matrix: what `read`, `write` and `full` accounts can do through the CLI, REST
+//! (resources and `/rest/exec`), ROSAPI and WinBox. To cover another action, add one entry
+//! to `cases()`. The IPC socket's identity check is tested in `daemon.rs`.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,12 @@ enum Effect {
     Creates(&'static str),
     /// The action reads; the answer must contain this text.
     Shows(&'static str),
+    /// The router says it does it; WinBox only answers without an error.
+    Says(&'static str),
+    /// The action takes this item out of this list.
+    Removes(&'static str, &'static str),
+    /// The action puts this item back into this list.
+    Restores(&'static str, &'static str),
 }
 
 struct Case {
@@ -45,11 +52,13 @@ struct Case {
     /// Interfaces that do not offer the result to anyone.
     not_on: &'static [&'static str],
     effect: Effect,
+    /// Commands `admin` runs first. Such a case gets a new router for every attempt.
+    prep: &'static [&'static str],
+    /// Also what `/rest/exec` is asked to run.
     cli: &'static str,
-    /// Method, path, JSON body.
-    rest: (&'static str, &'static str, &'static str),
-    api: &'static [&'static str],
-    /// `None` when WinBox has no such action.
+    /// Method, path, JSON body. `None` when there is no such action.
+    rest: Option<(&'static str, &'static str, &'static str)>,
+    api: Option<&'static [&'static str]>,
     winbox: Option<fn(&str) -> M2Message>,
 }
 
@@ -60,9 +69,10 @@ fn cases() -> Vec<Case> {
             allowed: ALL,
             not_on: &[],
             effect: Effect::Shows(SEED),
+            prep: &[],
             cli: "/ip dns static print",
-            rest: ("GET", "/rest/ip/dns/static", ""),
-            api: &["/ip/dns/static/print"],
+            rest: Some(("GET", "/rest/ip/dns/static", "")),
+            api: Some(&["/ip/dns/static/print"]),
             winbox: Some(|_| m2(&[14, 3], STD_LIST)),
         },
         Case {
@@ -70,13 +80,14 @@ fn cases() -> Vec<Case> {
             allowed: WRITERS,
             not_on: &[],
             effect: Effect::Creates("/ip dns static print"),
+            prep: &[],
             cli: "/ip dns static add name={tag} address=10.0.0.9",
-            rest: (
+            rest: Some((
                 "PUT",
                 "/rest/ip/dns/static",
                 r#"{"name":"{tag}","address":"10.0.0.9"}"#,
-            ),
-            api: &["/ip/dns/static/add", "=name={tag}", "=address=10.0.0.9"],
+            )),
+            api: Some(&["/ip/dns/static/add", "=name={tag}", "=address=10.0.0.9"]),
             winbox: Some(|tag| {
                 let mut msg = m2(&[14, 3], STD_ADD);
                 msg.add_string(0x01, tag);
@@ -89,18 +100,19 @@ fn cases() -> Vec<Case> {
             allowed: ADMINS,
             not_on: &[],
             effect: Effect::Creates("/user print"),
+            prep: &[],
             cli: "/user add name={tag} group=full password=Xx-pass-123",
-            rest: (
+            rest: Some((
                 "PUT",
                 "/rest/user",
                 r#"{"name":"{tag}","group":"full","password":"Xx-pass-123"}"#,
-            ),
-            api: &[
+            )),
+            api: Some(&[
                 "/user/add",
                 "=name={tag}",
                 "=group=full",
                 "=password=Xx-pass-123",
-            ],
+            ]),
             winbox: Some(|tag| {
                 let mut msg = m2(&[13, 1], STD_ADD);
                 msg.add_string(0x01, tag);
@@ -113,13 +125,14 @@ fn cases() -> Vec<Case> {
             allowed: ADMINS,
             not_on: &[],
             effect: Effect::Creates("/user group print"),
+            prep: &[],
             cli: "/user group add name={tag} policy=read",
-            rest: (
+            rest: Some((
                 "PUT",
                 "/rest/user/group",
                 r#"{"name":"{tag}","policy":"read"}"#,
-            ),
-            api: &["/user/group/add", "=name={tag}", "=policy=read"],
+            )),
+            api: Some(&["/user/group/add", "=name={tag}", "=policy=read"]),
             winbox: None,
         },
         Case {
@@ -128,10 +141,59 @@ fn cases() -> Vec<Case> {
             // REST and ROSAPI leave passwords out of the list for every group.
             not_on: &["rest", "api"],
             effect: Effect::Shows(SECRET),
+            prep: &[],
             cli: "/ppp secret print detail",
-            rest: ("GET", "/rest/ppp/secret", ""),
-            api: &["/ppp/secret/print"],
+            rest: Some(("GET", "/rest/ppp/secret", "")),
+            api: Some(&["/ppp/secret/print"]),
             winbox: Some(|_| m2(&[27, 101], STD_LIST)),
+        },
+        Case {
+            name: "reboot",
+            allowed: WRITERS,
+            // REST has no command for this; the request must still get nowhere.
+            not_on: &["rest"],
+            effect: Effect::Says("Rebooting"),
+            prep: &[],
+            cli: "/system reboot",
+            rest: Some(("POST", "/rest/system/reboot", "")),
+            api: Some(&["/system/reboot"]),
+            winbox: Some(|_| m2(&[24], 5)),
+        },
+        Case {
+            name: "reset the configuration",
+            allowed: ADMINS,
+            not_on: &["rest"],
+            effect: Effect::Removes("/ip dns static print", SEED),
+            prep: &[],
+            cli: "/system reset-configuration",
+            rest: Some(("POST", "/rest/system/reset-configuration", "")),
+            api: Some(&["/system/reset-configuration"]),
+            winbox: None,
+        },
+        Case {
+            name: "undo an ordinary change",
+            allowed: WRITERS,
+            not_on: &[],
+            effect: Effect::Removes("/ip dns static print", "undo.lan"),
+            prep: &["/ip dns static add name=undo.lan address=10.0.0.7"],
+            cli: "/undo",
+            rest: None,
+            api: None,
+            winbox: Some(|_| m2(&[17], 0x80001)),
+        },
+        Case {
+            name: "undo the removal of an account",
+            allowed: ADMINS,
+            not_on: &[],
+            effect: Effect::Restores("/user print", "victim"),
+            prep: &[
+                "/user add name=victim group=full password=Vi-pass-123",
+                "/user remove victim",
+            ],
+            cli: "/undo",
+            rest: None,
+            api: None,
+            winbox: Some(|_| m2(&[17], 0x80001)),
         },
     ]
 }
@@ -150,11 +212,11 @@ fn m2(to: &[u32], cmd: u32) -> M2Message {
 struct Router {
     engine: Arc<Mutex<Engine<MockBackend>>>,
     auth: Arc<Mutex<AuthStore>>,
-    creds: Arc<Mutex<WinboxCredentials>>,
+    winbox_port: u16,
 }
 
 impl Router {
-    fn new() -> Self {
+    async fn new() -> Self {
         let mut engine = Engine::new(MockBackend::new());
         for (group, user) in USERS {
             let line = format!("/user add name={user} group={group} password={PASSWORD}");
@@ -181,10 +243,20 @@ impl Router {
         for (_, user) in USERS {
             creds.set_user(user, PASSWORD);
         }
+        let engine = Arc::new(Mutex::new(engine));
+        let auth = Arc::new(Mutex::new(auth));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let winbox_port = listener.local_addr().unwrap().port();
+        tokio::spawn(openros_proto_winbox::serve_listener(
+            listener,
+            engine.clone(),
+            auth.clone(),
+            Arc::new(Mutex::new(creds)),
+        ));
         Router {
-            engine: Arc::new(Mutex::new(engine)),
-            auth: Arc::new(Mutex::new(auth)),
-            creds: Arc::new(Mutex::new(creds)),
+            engine,
+            auth,
+            winbox_port,
         }
     }
 
@@ -325,68 +397,101 @@ async fn winbox(port: u16, user: &str, request: M2Message) -> M2Message {
     M2Message::parse(&plain).unwrap()
 }
 
-#[test]
-fn each_group_can_do_only_what_its_policies_allow() {
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(run_matrix());
-}
-
-async fn run_matrix() {
-    let router = Router::new();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    tokio::spawn(openros_proto_winbox::serve_listener(
-        listener,
-        router.engine.clone(),
-        router.auth.clone(),
-        router.creds.clone(),
-    ));
-
+/// Run every case through one interface and describe what came out wrong.
+async fn run_interface(interface: &str) -> Vec<String> {
+    let shared = Router::new().await;
     let mut wrong = Vec::new();
     for (c, case) in cases().iter().enumerate() {
         for (group, user) in USERS {
-            for interface in ["cli", "rest", "api", "winbox"] {
-                let expected = case.allowed.contains(&group) && !case.not_on.contains(&interface);
-                let tag = format!("m{c}-{interface}-{group}");
-                let fill = |text: &str| text.replace("{tag}", &tag);
-                let answer = match interface {
-                    "cli" => router.cli(user, &fill(case.cli)),
-                    "rest" => {
-                        let (method, path, body) = case.rest;
-                        router.rest(user, method, path, &fill(body))
-                    }
-                    "api" => {
-                        let words: Vec<String> = case.api.iter().map(|w| fill(w)).collect();
-                        router.api(user, &words).await
-                    }
-                    _ => {
-                        let Some(build) = case.winbox else { continue };
-                        let reply = winbox(port, user, build(&tag)).await;
-                        match reply.get_u32(SYS_ERRNO) {
-                            Some(_) => String::new(),
-                            None => String::from_utf8_lossy(&reply.encode()).into_owned(),
-                        }
-                    }
-                };
-                let passed = match case.effect {
-                    Effect::Creates(list) => router.admin_sees(list, &tag),
-                    Effect::Shows(text) => answer.contains(text),
-                };
-                if passed != expected {
-                    let said: String = answer.chars().take(160).collect();
-                    wrong.push(format!(
-                        "{} / {interface} / {group}: {}; reply {said:?}",
-                        case.name,
-                        if expected {
-                            "should work but did not"
-                        } else {
-                            "got through"
-                        }
-                    ));
+            // `/rest/exec` is a POST, so it takes the `write` policy whatever the command.
+            let expected = case.allowed.contains(&group)
+                && !case.not_on.contains(&interface)
+                && !(interface == "exec" && group == "read");
+            let tag = format!("m{c}-{interface}-{group}");
+            let fill = |text: &str| text.replace("{tag}", &tag);
+            let fresh;
+            let router = if case.prep.is_empty() && !matches!(case.effect, Effect::Removes(..)) {
+                &shared
+            } else {
+                fresh = Router::new().await;
+                for command in case.prep {
+                    fresh
+                        .engine
+                        .lock()
+                        .unwrap()
+                        .execute(command, "admin")
+                        .unwrap();
                 }
+                &fresh
+            };
+            let answer = match interface {
+                "cli" => router.cli(user, &fill(case.cli)),
+                "exec" => {
+                    let command = fill(case.cli).replace('"', "\\\"");
+                    let body = format!("{{\"command\":\"{command}\"}}");
+                    router.rest(user, "POST", "/rest/exec", &body)
+                }
+                "rest" => {
+                    let Some((method, path, body)) = case.rest else {
+                        continue;
+                    };
+                    router.rest(user, method, path, &fill(body))
+                }
+                "api" => {
+                    let Some(api) = case.api else { continue };
+                    let words: Vec<String> = api.iter().map(|w| fill(w)).collect();
+                    router.api(user, &words).await
+                }
+                _ => {
+                    let Some(build) = case.winbox else { continue };
+                    let reply = winbox(router.winbox_port, user, build(&tag)).await;
+                    match reply.get_u32(SYS_ERRNO) {
+                        Some(_) => String::new(),
+                        None => String::from_utf8_lossy(&reply.encode()).into_owned(),
+                    }
+                }
+            };
+            let passed = match case.effect {
+                Effect::Creates(list) => router.admin_sees(list, &tag),
+                Effect::Shows(text) => answer.contains(text),
+                Effect::Says(_) if interface == "winbox" => !answer.is_empty(),
+                Effect::Says(_) if interface == "api" => !answer.contains("!trap"),
+                Effect::Says(text) => answer.contains(text),
+                Effect::Removes(list, item) => !router.admin_sees(list, item),
+                Effect::Restores(list, item) => router.admin_sees(list, item),
+            };
+            if passed != expected {
+                let said: String = answer.chars().take(160).collect();
+                wrong.push(format!(
+                    "{} / {interface} / {group}: {}; reply {said:?}",
+                    case.name,
+                    if expected {
+                        "should work but did not"
+                    } else {
+                        "got through"
+                    }
+                ));
             }
         }
     }
+    wrong
+}
+
+#[test]
+fn each_group_can_do_only_what_its_policies_allow() {
+    // One thread per interface, each with its own router, to keep the run short.
+    let wrong: Vec<String> = std::thread::scope(|scope| {
+        ["cli", "exec", "rest", "api", "winbox"]
+            .map(|interface| {
+                scope.spawn(move || {
+                    tokio::runtime::Runtime::new()
+                        .unwrap()
+                        .block_on(run_interface(interface))
+                })
+            })
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    });
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
