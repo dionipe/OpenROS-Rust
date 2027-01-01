@@ -681,16 +681,18 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match openros_script::import_rsc_transactional(&mut engine, &source, "admin", dry_run) {
-                Ok(n) => {
+            match openros_script::import_rsc_reporting(&mut engine, &source, "admin", dry_run) {
+                Ok(report) => {
                     println!(
-                        "{} {n} configuration statements from {path}",
+                        "{} {} configuration statements from {path}",
                         if dry_run {
                             "Validated (dry-run)"
                         } else {
                             "Imported"
-                        }
+                        },
+                        report.statements
                     );
+                    print!("{}", report.password_note());
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
