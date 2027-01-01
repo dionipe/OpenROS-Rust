@@ -131,6 +131,12 @@ fn main() -> ExitCode {
                         }
                     }
                 }
+                // Before the container package's boot hook starts stored bundles.
+                for note in openros_engine::container::harden_stale_bundles(
+                    openros_engine::container::CONTAINERS_DIR.as_ref(),
+                ) {
+                    eprintln!("openros: {note}");
+                }
                 match openros_sys::linux::native::boot_init() {
                     Ok(renamed) => {
                         for (old, new) in renamed {

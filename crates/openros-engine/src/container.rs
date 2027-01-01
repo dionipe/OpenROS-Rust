@@ -282,6 +282,94 @@ pub fn validate_mount_src(src: &str, base_dir: &Path) -> Result<PathBuf, String>
     Ok(resolved)
 }
 
+/// Apply the current limits to bundles written by older releases.
+///
+/// The container package's boot hook starts bundles from their stored
+/// `config.json`, so without this an upgraded router keeps running them as root
+/// with their old mounts. A config that cannot be read or has the wrong shape
+/// loses its autostart flag; a missing uid counts as root.
+pub fn harden_stale_bundles(containers: &Path) -> Vec<String> {
+    // Take the limits from the generator, so that they cannot drift apart.
+    let unnamed = ContainerSpec {
+        name: String::new(),
+        remote_image: String::new(),
+        file: String::new(),
+        root_dir: PathBuf::new(),
+        entrypoint: String::new(),
+        cmd: String::new(),
+        hostname: String::new(),
+        start_on_boot: false,
+        envs: Vec::new(),
+        mounts: Vec::new(),
+        registry_user: String::new(),
+        registry_pass: String::new(),
+    };
+    let current: JsonValue =
+        serde_json::from_str(&build_oci_config_json(&unnamed, &[], &[], &[], "/"))
+            .unwrap_or_default();
+    let mut notes = Vec::new();
+    for dir in fs::read_dir(containers).into_iter().flatten().flatten() {
+        let dir = dir.path();
+        let config_path = dir.join("config.json");
+        if !config_path.is_file() {
+            continue;
+        }
+        let disable = |reason: String| {
+            let _ = fs::remove_file(dir.join("autostart"));
+            format!(
+                "container bundle {} not autostarted: {reason}",
+                dir.display()
+            )
+        };
+        let parsed = fs::read(&config_path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<JsonValue>(&raw).ok());
+        let Some(mut config) = parsed else {
+            notes.push(disable("unreadable config.json".into()));
+            continue;
+        };
+        // Writing into anything but an object would panic and stop the boot replay.
+        let object_or_absent = |value: &JsonValue| value.is_null() || value.is_object();
+        if !config["process"].is_object()
+            || !object_or_absent(&config["process"]["user"])
+            || !object_or_absent(&config["linux"])
+            || !(config["mounts"].is_null() || config["mounts"].is_array())
+        {
+            notes.push(disable("malformed config.json".into()));
+            continue;
+        }
+        if config["process"]["user"]["uid"].as_u64().unwrap_or(0) != 0 {
+            continue;
+        }
+        for key in ["user", "capabilities", "noNewPrivileges"] {
+            config["process"][key] = current["process"][key].clone();
+        }
+        for key in ["resources", "maskedPaths", "readonlyPaths"] {
+            config["linux"][key] = current["linux"][key].clone();
+        }
+        if let Some(mounts) = config["mounts"].as_array_mut() {
+            mounts.retain(|mount| {
+                let source = mount["source"].as_str().unwrap_or("");
+                let allowed = mount["type"] != "bind"
+                    || source == "/etc/resolv.conf"
+                    || (Path::new(source).is_absolute()
+                        && validate_mount_src(source, containers).is_ok());
+                if !allowed {
+                    notes.push(format!(
+                        "container bundle {}: mount of '{source}' removed",
+                        dir.display()
+                    ));
+                }
+                allowed
+            });
+        }
+        if let Err(e) = fs::write(&config_path, config.to_string()) {
+            notes.push(disable(e.to_string()));
+        }
+    }
+    notes
+}
+
 /// Render a valid OCI 1.0.2 `config.json` tailored for OpenROS-Rust `crun`.
 pub fn build_oci_config_json(
     spec: &ContainerSpec,
@@ -1184,6 +1272,66 @@ mod tests {
             "https://evil.example/token",
             "ghcr.io"
         ));
+    }
+
+    #[test]
+    fn bundles_from_older_releases_are_limited_before_autostart() {
+        let base = std::env::temp_dir().join(format!("openros-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bundle = base.join("app");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::create_dir_all(base.join("mounts/data")).unwrap();
+        let inside = base.join("mounts/data").display().to_string();
+        let old = json!({
+            "process": {"user": {"uid": 0, "gid": 0}, "noNewPrivileges": false},
+            "mounts": [
+                {"type": "proc", "source": "proc", "destination": "/proc"},
+                {"type": "bind", "source": "/etc/resolv.conf", "destination": "/etc/resolv.conf"},
+                {"type": "bind", "source": inside, "destination": "/data"},
+                {"type": "bind", "source": "/", "destination": "/host"},
+            ],
+        });
+        fs::write(bundle.join("config.json"), old.to_string()).unwrap();
+
+        let notes = harden_stale_bundles(&base);
+
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        let new: JsonValue =
+            serde_json::from_str(&fs::read_to_string(bundle.join("config.json")).unwrap()).unwrap();
+        assert_eq!(new["process"]["user"]["uid"], 1000);
+        assert_eq!(new["process"]["noNewPrivileges"], true);
+        assert_eq!(new["linux"]["resources"]["pids"]["limit"], 256);
+        assert!(
+            new["linux"]["maskedPaths"]
+                .as_array()
+                .is_some_and(|p| !p.is_empty())
+        );
+        assert_eq!(new["mounts"].as_array().unwrap().len(), 3);
+        assert!(harden_stale_bundles(&base).is_empty());
+
+        // A config without a uid runs as root, so it is limited as well.
+        fs::write(bundle.join("config.json"), r#"{"process":{}}"#).unwrap();
+        assert!(harden_stale_bundles(&base).is_empty());
+        let limited = fs::read_to_string(bundle.join("config.json")).unwrap();
+        let limited: JsonValue = serde_json::from_str(&limited).unwrap();
+        assert_eq!(limited["process"]["user"]["uid"], 1000);
+
+        // Broken or oddly shaped configs lose autostart instead of stopping the boot.
+        for broken in [
+            &b"\xff\xfe"[..],
+            b"[]",
+            br#"{"process":"sh"}"#,
+            br#"{"process":{"user":0}}"#,
+            br#"{"process":{"user":{"uid":0}},"linux":[]}"#,
+            br#"{"process":{"user":{"uid":0}},"mounts":{}}"#,
+        ] {
+            fs::write(bundle.join("config.json"), broken).unwrap();
+            fs::write(bundle.join("autostart"), "").unwrap();
+            let notes = harden_stale_bundles(&base);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(!bundle.join("autostart").exists());
+        }
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
