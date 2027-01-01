@@ -518,6 +518,13 @@ fn child_segments(path_parts: &[String]) -> Vec<String> {
     out.into_iter().collect()
 }
 
+/// Verbs to offer on `path`: core `MENUS` first, then schema-only menus OpenROS implements.
+fn menu_verbs(path: &str) -> Option<&'static [&'static str]> {
+    openros_model::find_menu(path)
+        .map(|m| m.verbs)
+        .or_else(|| openros_model::schema::schema_menu_verbs(path))
+}
+
 /// Suggest menu- and verb-specific `key=` parameter names.
 fn parameters_for(menu: &MenuSpec, verb: &str) -> Vec<&'static str> {
     let mut keys: Vec<&'static str> = match (menu.path, verb) {
@@ -1314,9 +1321,9 @@ pub fn complete_line_with_context(
             }
             // If no submenus match and parent is a valid menu, also suggest verbs (separated by space if user typed trailing slash)
             if cands.is_empty()
-                && let Some(menu) = openros_model::find_menu(&path_parts.join("/"))
+                && let Some(verbs) = menu_verbs(&path_parts.join("/"))
             {
-                for &v in menu.verbs {
+                for &v in verbs {
                     if v.starts_with(seg_prefix) {
                         cands.push(v.to_string());
                     }
@@ -1399,8 +1406,8 @@ pub fn complete_line_with_context(
                 let cur_path = path_parts.join("/");
                 let kids = child_segments(&path_parts);
                 let kid_refs: Vec<&str> = kids.iter().map(String::as_str).collect();
-                if let Some(menu) = openros_model::find_menu(&cur_path)
-                    && let Ok(v) = resolve_prefix(tok, menu.verbs)
+                if let Some(verbs) = menu_verbs(&cur_path)
+                    && let Ok(v) = resolve_prefix(tok, verbs)
                     && !kid_refs.contains(&tok)
                 {
                     verb = Some(v);
@@ -1447,8 +1454,8 @@ pub fn complete_line_with_context(
             cands.push(kid);
         }
     }
-    if let Some(menu) = resolved_menu {
-        for &v in menu.verbs {
+    if let Some(verbs) = menu_verbs(&resolved_path) {
+        for &v in verbs {
             if v.starts_with(prefix) && !cands.iter().any(|c| c == v) {
                 cands.push(v.to_string());
             }
@@ -2091,6 +2098,36 @@ mod tests {
         assert!(rendered.contains("[admin@edge1] > "));
         assert!(rendered.contains("name: edge1"));
         assert!(rendered.contains("error: bad command name 'badcmd'"));
+    }
+
+    #[test]
+    fn bgp_session_menu_completes_the_verbs_that_work() {
+        let all: Vec<String> = ["clear", "find", "print", "refresh", "resend"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        // Absolute path, then a space: every implemented verb.
+        let (start, verbs) = complete_line("/routing/bgp/session ");
+        assert_eq!(start, 21);
+        assert_eq!(verbs, all);
+        // A prefix narrows the list.
+        let (_, verbs) = complete_line("/routing/bgp/session re");
+        assert_eq!(verbs, vec!["refresh".to_string(), "resend".to_string()]);
+        // Inside the menu, as after `/routing/bgp/session` on its own.
+        let ctx: Vec<String> = ["routing", "bgp", "session"].map(String::from).into();
+        let (_, verbs) = complete_line_with_context("", &ctx, &[]);
+        assert!(
+            verbs
+                .iter()
+                .all(|v| all.contains(v) || v == ".." || v == "/")
+        );
+        assert!(verbs.contains(&"print".to_string()));
+        // RouterOS verbs that have no BIRD 3 equivalent are not offered.
+        let (_, verbs) = complete_line("/routing/bgp/session s");
+        assert!(verbs.is_empty(), "{verbs:?}");
+        // Core menus are unaffected.
+        let (_, verbs) = complete_line("/ip/address a");
+        assert_eq!(verbs, vec!["add".to_string()]);
     }
 
     #[test]

@@ -1372,11 +1372,12 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
 
     // Hybrid Routing (BIRD 3 BGP + FRR MPLS/OSPF) live telemetry & control endpoints for WebFig
     if menu_path == "routing/bird/status" && req.method == "GET" {
-        let (live, tables) = {
+        let (live, tables, tz_offset) = {
             let guard = engine.lock().expect("engine mutex poisoned");
             (
                 guard.files_dir() == std::path::Path::new("/rw/files"),
                 guard.backend().snapshot().generic_tables,
+                guard.system_tz_offset_secs(),
             )
         };
         let cfg = openros_routing::routing_config_from_tables(&tables);
@@ -1401,6 +1402,7 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
             openros_routing::BirdStatus::default()
         };
         openros_routing::humanize_session_filters(&mut st.sessions, &cfg);
+        openros_routing::localize_session_times(&mut st.sessions, tz_offset);
         return HttpResponse::json(
             200,
             "OK",

@@ -1547,38 +1547,8 @@ impl<B: SystemBackend> Engine<B> {
             path
         };
         // [E-17] Serve live BGP sessions (BIRD 3) and OSPF neighbors (FRR) on CLI/REST schema menus
-        if path == "routing/bgp/session" && verb == "print" {
-            let live = self.backend.backend_name() != "mock";
-            let sessions = if live {
-                openros_routing::live_bird_bgp_sessions()
-            } else {
-                Vec::new()
-            };
-            let mut lines = vec![
-                " #  PROTOCOL          REMOTE-ADDRESS   REMOTE-AS  STATE         UPTIME"
-                    .to_string(),
-            ];
-            let mut rows = Vec::new();
-            for (i, s) in sessions.iter().enumerate() {
-                lines.push(format!(
-                    " {:<2} {:<17} {:<16} {:<10} {:<13} {}",
-                    i, s.protocol, s.neighbor_address, s.neighbor_as, s.bgp_state, s.since
-                ));
-                let mut r = BTreeMap::new();
-                r.insert(".id".into(), format!("*{i}"));
-                r.insert("name".into(), s.protocol.clone());
-                r.insert("remote.address".into(), s.neighbor_address.clone());
-                r.insert("remote.as".into(), s.neighbor_as.to_string());
-                r.insert("local.as".into(), s.local_as.to_string());
-                r.insert("state".into(), s.bgp_state.clone());
-                r.insert("uptime".into(), s.since.clone());
-                r.insert("prefix-count".into(), s.imported_routes.to_string());
-                rows.push(r);
-            }
-            return Ok(CommandOutput {
-                text: format!("{}\n", lines.join("\n")),
-                rows,
-            });
+        if path == "routing/bgp/session" {
+            return self.bgp_session_command(verb, &positional, &kv);
         }
         if path == "routing/ospf/neighbor" && verb == "print" {
             let live = self.backend.backend_name() != "mock";
@@ -10787,6 +10757,144 @@ impl<B: SystemBackend> Engine<B> {
         in_dir
     }
 
+    /// Offset of the system clock's time zone from UTC, in seconds.
+    pub fn system_tz_offset_secs(&self) -> i32 {
+        self.backend
+            .list_generic("system/clock")
+            .into_iter()
+            .next()
+            .map(|saved| {
+                let tz = saved
+                    .get("time-zone-name")
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str)
+                    .unwrap_or("UTC");
+                if tz.eq_ignore_ascii_case("manual") {
+                    saved
+                        .get("gmt-offset")
+                        .and_then(|s| openros_sys::parse_utc_offset(s))
+                        .unwrap_or(0)
+                } else {
+                    openros_sys::timezone_offset_secs(tz).unwrap_or(0)
+                }
+            })
+            .unwrap_or(0)
+    }
+
+    /// `/routing/bgp/session`: `print`, `find`, and the BIRD actions `clear`, `refresh`, `resend`.
+    fn bgp_session_command(
+        &mut self,
+        verb: &str,
+        positional: &[String],
+        kv: &BTreeMap<String, String>,
+    ) -> Result<CommandOutput, String> {
+        let live = self.backend.backend_name() != "mock";
+        let mut sessions = if live {
+            openros_routing::live_bird_bgp_sessions()
+        } else {
+            Vec::new()
+        };
+        openros_routing::localize_session_times(&mut sessions, self.system_tz_offset_secs());
+        let row_of = |i: usize, s: &openros_routing::BirdBgpSession| {
+            let mut r = BTreeMap::new();
+            r.insert(".id".to_string(), format!("*{i}"));
+            r.insert("name".into(), s.protocol.clone());
+            r.insert("remote.address".into(), s.neighbor_address.clone());
+            r.insert("remote.as".into(), s.neighbor_as.to_string());
+            r.insert("local.as".into(), s.local_as.to_string());
+            r.insert("state".into(), s.bgp_state.clone());
+            r.insert("since".into(), s.since.clone());
+            r.insert("uptime".into(), s.uptime.clone());
+            r.insert("prefix-count".into(), s.imported_routes.to_string());
+            r
+        };
+        match verb {
+            "print" => {
+                let mut lines = vec![
+                    " #  PROTOCOL          REMOTE-ADDRESS   REMOTE-AS  STATE         UPTIME"
+                        .to_string(),
+                ];
+                let mut rows = Vec::new();
+                for (i, s) in sessions.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<17} {:<16} {:<10} {:<13} {}",
+                        i, s.protocol, s.neighbor_address, s.neighbor_as, s.bgp_state, s.uptime
+                    ));
+                    rows.push(row_of(i, s));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            "find" => {
+                let rows: Vec<_> = sessions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| row_of(i, s))
+                    .filter(|r| {
+                        kv.iter()
+                            .all(|(k, v)| r.get(k).is_some_and(|have| have == v))
+                    })
+                    .collect();
+                let ids: Vec<&str> = rows.iter().map(|r| r[".id"].as_str()).collect();
+                Ok(CommandOutput {
+                    text: format!("{}\n", ids.join(",")),
+                    rows,
+                })
+            }
+            "clear" | "refresh" | "resend" => {
+                let action = match verb {
+                    "clear" => "restart",
+                    "refresh" => "reload-in",
+                    _ => "reload-out",
+                };
+                let mut wanted: Vec<&str> = kv
+                    .get("numbers")
+                    .into_iter()
+                    .flat_map(|n| n.split(','))
+                    .collect();
+                wanted.extend(positional.iter().flat_map(|p| p.split(',')));
+                let wanted: Vec<&str> = wanted
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let mut targets: Vec<usize> = Vec::new();
+                if wanted.is_empty() {
+                    targets.extend(0..sessions.len());
+                }
+                for w in wanted {
+                    let by_number = w
+                        .strip_prefix('*')
+                        .unwrap_or(w)
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|i| *i < sessions.len());
+                    let idx = by_number.or_else(|| {
+                        sessions
+                            .iter()
+                            .position(|s| s.protocol == w || s.description == w)
+                    });
+                    let idx = idx.ok_or_else(|| format!("no such item ({w})"))?;
+                    if !targets.contains(&idx) {
+                        targets.push(idx);
+                    }
+                }
+                for i in targets {
+                    openros_routing::bird_action(action, Some(&sessions[i].protocol))?;
+                }
+                Ok(CommandOutput {
+                    text: String::new(),
+                    rows: Vec::new(),
+                })
+            }
+            other => Err(format!(
+                "unsupported command '{other}' on /routing/bgp/session"
+            )),
+        }
+    }
+
     fn render_help(&self) -> String {
         let mut out = String::new();
         if !self.context.is_empty() {
@@ -10798,6 +10906,8 @@ impl<B: SystemBackend> Engine<B> {
                 if !menu.columns.is_empty() {
                     out.push_str(&format!("  Properties:  {}\n", menu.columns.join(", ")));
                 }
+            } else if let Some(verbs) = openros_model::schema::schema_menu_verbs(&cur) {
+                out.push_str(&format!("  Commands:    {}\n", verbs.join(", ")));
             }
             let prefix = format!("{cur}/");
             let mut sub: Vec<&str> = Vec::new();
@@ -15107,6 +15217,45 @@ mod tests {
     use super::*;
     use openros_sys::MockBackend;
     use openros_sys::ethtool_sfp::SfpDiagnostics;
+
+    #[test]
+    fn bgp_session_commands_resolve_and_fail_cleanly_without_bird() {
+        let mut engine = Engine::new(MockBackend::new());
+        // `print` works, with the UPTIME header, and `find` returns no ids.
+        let out = engine
+            .execute("/routing/bgp/session print", "admin")
+            .unwrap();
+        assert!(out.text.contains("UPTIME"), "{}", out.text);
+        assert!(out.rows.is_empty());
+        let found = engine
+            .execute("/routing/bgp/session find state=established", "admin")
+            .unwrap();
+        assert_eq!(found.text.trim(), "");
+        // Actions on all sessions are a no-op when there is none; a named one does not exist.
+        for verb in ["clear", "refresh", "resend"] {
+            let all = engine
+                .execute(&format!("/routing/bgp/session {verb}"), "admin")
+                .unwrap();
+            assert!(all.text.is_empty(), "{verb}: {}", all.text);
+            let err = engine
+                .execute(&format!("/routing/bgp/session {verb} bgp1"), "admin")
+                .unwrap_err();
+            assert!(err.contains("no such item (bgp1)"), "{verb}: {err}");
+        }
+        // Verbs RouterOS lists but BIRD 3 cannot do are refused, not silently ignored.
+        assert!(
+            engine
+                .execute("/routing/bgp/session stop", "admin")
+                .is_err()
+        );
+        // The `?` help names the commands that work.
+        engine.execute("/routing/bgp/session", "admin").unwrap();
+        let help = engine.execute("?", "admin").unwrap().text;
+        assert!(
+            help.contains("print, find, clear, refresh, resend"),
+            "{help}"
+        );
+    }
 
     #[test]
     fn abbreviated_commands_and_safe_mode_rollback() {
