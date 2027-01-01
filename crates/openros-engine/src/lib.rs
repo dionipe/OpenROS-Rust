@@ -11987,6 +11987,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "to-addresses",
             "to-ports",
             "reject-with",
+            "log",
             "log-prefix",
             "new-mss",
             "place-before",
@@ -12457,6 +12458,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "new-routing-mark",
             "to-addresses",
             "to-ports",
+            "log",
             "log-prefix",
         ],
         "ipv6/firewall/address-list" => &["list", "address", "timeout"],
@@ -19210,5 +19212,35 @@ mod tests {
         ok_fields.insert("name".into(), "normaluser2".into());
         ok_fields.insert("password".into(), "NormalPass123".into());
         assert!(engine.add_generic_entry("ppp/secret", ok_fields).is_ok());
+    }
+
+    #[test]
+    fn firewall_log_yes_is_accepted_on_add_and_set() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/ip firewall filter add chain=input action=drop log=yes log-prefix=ssh-drop",
+                "admin",
+            )
+            .unwrap();
+        let rules = engine.backend().list_firewall_rules("filter");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].params.get("log").map(String::as_str), Some("yes"));
+
+        engine
+            .execute("/ip firewall filter set 0 log=no", "admin")
+            .unwrap();
+        let rules = engine.backend().list_firewall_rules("filter");
+        assert_eq!(rules[0].params.get("log").map(String::as_str), Some("no"));
+
+        assert!(
+            engine
+                .execute(
+                    "/ip firewall filter add chain=input action=drop log=banana",
+                    "admin"
+                )
+                .is_err()
+        );
+        assert_eq!(engine.backend().list_firewall_rules("filter").len(), 1);
     }
 }

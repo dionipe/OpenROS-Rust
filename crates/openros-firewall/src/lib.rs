@@ -292,6 +292,9 @@ pub fn validate_firewall_params(params: &BTreeMap<String, String>) -> Result<(),
         if !ALLOWED.contains(&k.as_str()) {
             return Err(format!("unsupported or unknown firewall parameter '{k}'"));
         }
+        if k == "log" && !matches!(v.trim(), "yes" | "no" | "true" | "false") {
+            return Err(format!("invalid log value '{v}': expected yes or no"));
+        }
     }
     Ok(())
 }
