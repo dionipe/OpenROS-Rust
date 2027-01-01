@@ -2089,7 +2089,37 @@ pub fn read_nft_rule_counters() -> BTreeMap<String, (u64, u64)> {
 pub fn apply_nftables(state: &StateSnapshot) -> Result<String, String> {
     let script = render_nftables(state)?;
     run_nft_script(&script)?;
+    let _ = std::fs::remove_file(FAILURE_PATH);
     Ok(script)
+}
+
+/// Why the configured ruleset is not in force, written by [`apply_nftables_resilient`] so that
+/// other processes (`boot-init` runs on its own) can show it.
+const FAILURE_PATH: &str = "/run/openros-firewall-failure";
+
+/// The last firewall failure that no later apply has cleared.
+pub fn failure_status() -> Option<String> {
+    std::fs::read_to_string(FAILURE_PATH).ok()
+}
+
+fn describe_failure(
+    result: &Result<(String, Vec<String>), String>,
+    loaded: bool,
+) -> Option<String> {
+    let first = |text: &str| text.lines().next().unwrap_or_default().to_string();
+    if !loaded {
+        return Some("no ruleset is loaded, packet forwarding is not switched on".into());
+    }
+    match result {
+        Err(err) => Some(format!(
+            "ruleset rejected, emergency or previous rules stay in force: {}",
+            first(err)
+        )),
+        Ok((_, warnings)) => warnings
+            .iter()
+            .find(|w| w.starts_with("primary firewall apply failed"))
+            .map(|w| format!("last accepted ruleset restored: {}", first(w))),
+    }
 }
 
 const LAST_GOOD_NFT_PATH: &str = "/run/openros-nft-last-good.nft";
@@ -2103,11 +2133,20 @@ pub fn emergency_fail_closed_ruleset() -> &'static str {
 /// instead of leaving the router with no firewall. Falls back to last-known-good or an
 /// emergency fail-closed ruleset if the script cannot be rendered or `nft` rejects it (OR-19).
 pub fn apply_nftables_resilient(state: &StateSnapshot) -> Result<(String, Vec<String>), String> {
-    apply_with_fallback(
+    let result = apply_with_fallback(
         state,
         LAST_GOOD_NFT_PATH,
         closed_while_repairing(run_nft_script, firewall_is_loaded),
-    )
+    );
+    match describe_failure(&result, firewall_is_loaded()) {
+        Some(why) => {
+            let _ = std::fs::write(FAILURE_PATH, why);
+        }
+        None => {
+            let _ = std::fs::remove_file(FAILURE_PATH);
+        }
+    }
+    result
 }
 
 /// Repairing a rejected script takes several runs of `nft`. If there is no firewall in the
@@ -2127,7 +2166,8 @@ fn closed_while_repairing(
     }
 }
 
-fn firewall_is_loaded() -> bool {
+/// `true` when our filter table is in the kernel.
+pub fn firewall_is_loaded() -> bool {
     std::process::Command::new("nft")
         .args(["list", "table", "inet", "openros"])
         .output()
@@ -2364,6 +2404,21 @@ fn run_nft_script(script: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn firewall_failures_are_described_for_status() {
+        let ok = Ok((String::new(), vec!["skipped one entry".to_string()]));
+        assert_eq!(super::describe_failure(&ok, true), None);
+        assert!(super::describe_failure(&ok, false).is_some());
+        let restored = Ok((
+            String::new(),
+            vec!["primary firewall apply failed: bad".to_string()],
+        ));
+        assert!(super::describe_failure(&restored, true).is_some());
+        let rejected = Err("nft validation failed: bad\nmore".to_string());
+        let why = super::describe_failure(&rejected, true).unwrap();
+        assert!(why.contains("bad") && !why.contains("more"), "{why}");
+    }
+
     use super::*;
     use openros_sys::{MockBackend, SystemBackend};
 

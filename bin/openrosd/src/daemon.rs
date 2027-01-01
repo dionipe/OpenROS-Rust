@@ -441,14 +441,20 @@ fn collect_iface_aliases(snap: &openros_sys::StateSnapshot) -> BTreeMap<String, 
 }
 
 fn sync_runtime_services(rt: &SharedRuntime) {
-    let (snap, users, groups) = {
+    let (snap, users, groups, is_live) = {
         let eng = rt.engine.lock().expect("engine mutex poisoned");
         (
             eng.backend().snapshot(),
             eng.backend().list_generic("user"),
             eng.backend().list_generic("user/group"),
+            eng.backend().backend_name() != "mock",
         )
     };
+
+    // Switches forwarding on once a rejected ruleset has been repaired.
+    if is_live {
+        openros_engine::apply_forwarding(&snap);
+    }
 
     // 1. Sync RBAC AuthStore (REST, ROSAPI, CLI)
     {
@@ -1513,8 +1519,6 @@ pub fn run_unified_daemon(
     // Apply firewall rules, IP/IPv6 sysctl settings, QoS, IPsec, and VPN/PPP services on daemon startup
     {
         let boot_snap = engine.backend().snapshot();
-        // [J-03] Re-apply saved /ip/settings and /ipv6/settings sysctls on boot
-        openros_engine::apply_ip_and_ipv6_settings_from_snapshot(&boot_snap);
         match openros_firewall::apply_nftables_resilient(&boot_snap) {
             Ok((_, warnings)) => {
                 for w in warnings {
@@ -1530,6 +1534,14 @@ pub fn run_unified_daemon(
                 );
             }
         }
+        if engine.backend().backend_name() != "mock" {
+            openros_engine::apply_forwarding(&boot_snap);
+        }
+        if let Some(why) = openros_firewall::failure_status() {
+            engine.record_log("firewall,error", why);
+        }
+        // [J-03] Re-apply saved /ip/settings and /ipv6/settings sysctls on boot
+        openros_engine::apply_ip_and_ipv6_settings_from_snapshot(&boot_snap);
         // [D-06] Re-apply Simple Queue / Queue Tree via unified QoS compiler at boot
         let _ = openros_engine::apply_qos_from_snapshot(&boot_snap);
         let _ = openros_engine::apply_vpn_and_ppp_from_snapshot(&boot_snap);
