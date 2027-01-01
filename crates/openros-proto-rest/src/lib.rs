@@ -1497,10 +1497,20 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
             .and_then(|v| v.as_str())
             .unwrap_or("127.0.0.1");
         let port = val.get("port").and_then(|v| v.as_u64()).unwrap_or(1812) as u16;
-        let secret = val
+        let mut secret = val
             .get("secret")
             .and_then(|v| v.as_str())
-            .unwrap_or("openros-radius-secret");
+            .unwrap_or_default()
+            .to_string();
+        // Testing this device: use the secret its User Manager router entry sets, if any.
+        if secret.is_empty() && address == "127.0.0.1" {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            let tables = guard.backend().snapshot().generic_tables;
+            secret = tables
+                .get(openros_engine::user_manager::UM_ROUTERS)
+                .and_then(|v| openros_engine::user_manager::localhost_router_secret(v))
+                .unwrap_or_default();
+        }
         let live = {
             let guard = engine.lock().expect("engine mutex poisoned");
             guard.files_dir() == std::path::Path::new("/rw/files")
@@ -1513,7 +1523,7 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
             );
         }
         return match openros_engine::user_manager::test_radius_auth(
-            username, password, address, port, secret,
+            username, password, address, port, &secret,
         ) {
             Ok(out) => HttpResponse::json(200, "OK", &json!({"ok": true, "output": out})),
             Err(e) => HttpResponse::json(400, "Bad Request", &json!({"error": 400, "message": e})),

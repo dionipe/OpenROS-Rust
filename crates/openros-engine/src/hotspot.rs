@@ -436,16 +436,14 @@ pub fn authenticate_guest(
             .unwrap_or(1812);
         // [F-21] Only use a registered router's secret if it is explicitly for 127.0.0.1;
         // otherwise fall back to the built-in localhost FreeRADIUS client secret.
-        let secret = tables
-            .get(crate::user_manager::UM_ROUTERS)
-            .and_then(|v| {
-                v.iter()
-                    .find(|r| r.get("address").map(String::as_str) == Some("127.0.0.1"))
-            })
-            .and_then(|r| r.get("shared-secret"))
-            .map(String::as_str)
-            .unwrap_or("openros-radius-secret");
-        crate::user_manager::test_radius_auth(username, password, "127.0.0.1", port, secret)
+        let secret = crate::user_manager::local_radius_secret(
+            tables
+                .get(crate::user_manager::UM_ROUTERS)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )
+        .ok_or("RADIUS authentication rejected")?;
+        crate::user_manager::test_radius_auth(username, password, "127.0.0.1", port, &secret)
             .map_err(|_| "RADIUS authentication rejected".to_string())?;
         return Ok((server_name, "http-pap".into(), true));
     }
