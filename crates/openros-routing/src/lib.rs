@@ -151,6 +151,15 @@ pub struct BirdBgpSession {
     pub state: String,
     pub bgp_state: String,
     pub since: String,
+    /// Unix time the session entered its current state (0 = unknown).
+    #[serde(default)]
+    pub since_unix: i64,
+    /// Seconds the session has been established (0 when it is not, or when unknown).
+    #[serde(default)]
+    pub uptime_secs: u64,
+    /// RouterOS-style uptime text (`1d2h3m4s`), filled by [`localize_session_times`].
+    #[serde(default)]
+    pub uptime: String,
     pub info: String,
     pub neighbor_address: String,
     pub neighbor_as: u32,
@@ -282,6 +291,8 @@ pub fn render_bird_config(
     out.push_str("# Managed by OpenROS-Rust (BIRD 3 BGP Engine)\n");
     out.push_str("# Edit via WinBox 4, WebFig, CLI, or custom include file.\n\n");
     out.push_str("log \"/run/openros-bird.log\" { info, warning, error, fatal };\n");
+    // Full dates in `birdc`, so a session's uptime is exact however long it has been up.
+    out.push_str("timeformat protocol iso long;\ntimeformat base iso long;\n");
     out.push_str(&format!("router id {router_id};\n\n"));
 
     out.push_str("protocol device {\n    scan time 10;\n}\n\n");
@@ -553,6 +564,25 @@ pub fn render_bird_config(
 ///
 /// Note: BGP is intentionally owned by **BIRD 3** in OpenROS-Rust's Hybrid Routing architecture so
 /// `bgpd` never collides on TCP port 179.
+/// FRR's `vtysh`/`frr.conf` syntax is line-based (Cisco-style): each line is one statement, and
+/// there is no quoting or block-delimiter to escape -- a single embedded newline is enough to
+/// end the current statement and start a brand new one at any nesting level (e.g. inside
+/// `router ospf` ... `exit`, breaking out to a top-level `router bgp ...` statement of the
+/// attacker's own choosing). So, unlike `swanctl.conf`/BIRD (which at least need a matching
+/// brace to break out of a block), every interpolated token here must be restricted to a safe,
+/// single-line character set, not just "no newline".
+fn validate_frr_token(value: &str, what: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '_' | '-' | ':'))
+    {
+        return Err(format!("invalid {what} '{value}' for FRR config"));
+    }
+    Ok(())
+}
+
 pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
     let mut out = String::new();
     out.push_str(BEGIN_MARKER);
@@ -561,6 +591,7 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
     if !cfg.bfd.is_empty() {
         out.push_str("bfd\n");
         for b in &cfg.bfd {
+            validate_frr_token(&b.interface, "BFD interface")?;
             out.push_str(&format!(" profile oros_{}\n", b.interface));
             out.push_str(&format!("  transmit-interval {}\n", b.min_tx_ms));
             out.push_str(&format!("  receive-interval {}\n", b.min_rx_ms));
@@ -576,6 +607,7 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
             .map_err(|_| format!("invalid OSPF area-id '{}'", o.area_id))?;
         // [E-18] Render per-interface `ip ospf area` bindings from interface-template `interfaces=`
         for iface in &o.interfaces {
+            validate_frr_token(iface, "OSPF interface")?;
             out.push_str(&format!(
                 "interface {iface}\n ip ospf area {}\nexit\n",
                 o.area_id
@@ -587,10 +619,16 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
                 .map_err(|_| format!("invalid OSPF router-id '{}'", o.router_id))?;
             out.push_str(&format!(" ospf router-id {}\n", o.router_id));
         }
-        for net in &o.networks {
-            out.push_str(&format!(" network {net} area {}\n", o.area_id));
+        // OR-79: FRR rejects mixing per-interface `ip ospf area` with `router ospf` `network ... area`.
+        // Emit `network` statements only when no explicit per-interface bindings were emitted.
+        if o.interfaces.is_empty() {
+            for net in &o.networks {
+                validate_frr_token(net, "OSPF network")?;
+                out.push_str(&format!(" network {net} area {}\n", o.area_id));
+            }
         }
         for p in &o.passive_interfaces {
+            validate_frr_token(p, "OSPF passive-interface")?;
             out.push_str(&format!(" passive-interface {p}\n"));
         }
         if o.redistribute_static {
@@ -616,11 +654,13 @@ pub fn render_frr_config(cfg: &RoutingConfig) -> Result<String, String> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(ldp.router_id.as_str())
         };
+        validate_frr_token(transport, "MPLS LDP transport-address")?;
         out.push_str("mpls ldp\n");
         out.push_str(&format!(" router-id {}\n", ldp.router_id));
         out.push_str(" address-family ipv4\n");
         out.push_str(&format!("  discovery transport-address {transport}\n"));
         for iface in &ldp.interfaces {
+            validate_frr_token(iface, "MPLS LDP interface")?;
             out.push_str(&format!("  interface {iface}\n"));
         }
         out.push_str(" exit-address-family\n");
@@ -765,7 +805,7 @@ fn parse_ros_filter_rule_fallback(
             }
         }
         // Extract first CIDR token if prefix was defaulted
-        if !row.contains_key("prefix") {
+        if row.get("prefix").is_none_or(|s| s.trim().is_empty()) {
             for tok in rule_txt.split(|c: char| {
                 c.is_whitespace() || matches!(c, '(' | ')' | '{' | '}' | ';' | ',')
             }) {
@@ -895,14 +935,32 @@ pub fn routing_config_from_tables(
                 local_address,
                 router_id,
                 cluster_id,
+                // OR-44: Support RouterOS 7 CLI dotted keys (`input.filter`, `input.filter-chain`,
+                // `output.filter-chain`) in addition to hyphenated WebFig/WinBox keys.
                 input_filter: r
                     .get("input-filter")
-                    .or_else(|| tmpl.and_then(|t| t.get("input-filter")))
+                    .or_else(|| r.get("input.filter"))
+                    .or_else(|| r.get("input.filter-chain"))
+                    .or_else(|| {
+                        tmpl.and_then(|t| {
+                            t.get("input-filter")
+                                .or_else(|| t.get("input.filter"))
+                                .or_else(|| t.get("input.filter-chain"))
+                        })
+                    })
                     .cloned()
                     .unwrap_or_default(),
                 output_filter: r
                     .get("output-filter")
-                    .or_else(|| tmpl.and_then(|t| t.get("output-filter")))
+                    .or_else(|| r.get("output.filter"))
+                    .or_else(|| r.get("output.filter-chain"))
+                    .or_else(|| {
+                        tmpl.and_then(|t| {
+                            t.get("output-filter")
+                                .or_else(|| t.get("output.filter"))
+                                .or_else(|| t.get("output.filter-chain"))
+                        })
+                    })
                     .cloned()
                     .unwrap_or_default(),
                 hold_time,
@@ -1341,15 +1399,25 @@ pub fn parse_bird_protocols(output: &str) -> Vec<BirdBgpSession> {
             flush(&mut current, &mut sessions);
             let cols: Vec<&str> = trimmed.split_whitespace().collect();
             if cols.len() >= 4 && cols[1].eq_ignore_ascii_case("BGP") {
-                let info = if cols.len() > 5 {
-                    cols[5..].join(" ")
+                // `timeformat protocol iso long` prints `YYYY-MM-DD HH:MM:SS.mmm`, which is two
+                // columns; the short formats are one.
+                let (since, info_from) = if cols.len() > 5
+                    && parse_ymd(cols[4]).is_some()
+                    && parse_hms(cols[5]).is_some()
+                {
+                    (format!("{} {}", cols[4], cols[5]), 6)
+                } else {
+                    (cols.get(4).copied().unwrap_or("").to_string(), 5)
+                };
+                let info = if cols.len() > info_from {
+                    cols[info_from..].join(" ")
                 } else {
                     String::new()
                 };
                 current = Some(BirdBgpSession {
                     protocol: cols[0].to_string(),
                     state: cols[3].to_string(),
-                    since: cols.get(4).copied().unwrap_or("").to_string(),
+                    since,
                     info,
                     ..Default::default()
                 });
@@ -1399,6 +1467,178 @@ pub fn parse_bird_protocols(output: &str) -> Vec<BirdBgpSession> {
     sessions
 }
 
+/// A timestamp as printed by `birdc`: BIRD's own local time, with no UTC offset shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BirdStamp {
+    /// `YYYY-MM-DD HH:MM:SS[.mmm]`, as local seconds since 1970.
+    Full(i64),
+    /// `HH:MM:SS[.mmm]`: BIRD drops the date for recent events.
+    TimeOnly(i64),
+    /// `YYYY-MM-DD`: BIRD drops the time for older events (local seconds at midnight).
+    DateOnly(i64),
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Inverse of [`days_from_civil`]: `(year, month, day)`.
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// `HH:MM:SS[.mmm]` as seconds since midnight.
+fn parse_hms(s: &str) -> Option<i64> {
+    let mut it = s.split(':');
+    let h: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let sec: i64 = it.next()?.split('.').next()?.parse().ok()?;
+    if it.next().is_some()
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&m)
+        || !(0..=60).contains(&sec)
+    {
+        return None;
+    }
+    Some(h * 3_600 + m * 60 + sec)
+}
+
+/// `YYYY-MM-DD` as days since 1970-01-01.
+fn parse_ymd(s: &str) -> Option<i64> {
+    let mut it = s.split('-');
+    let y: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let d: i64 = it.next()?.parse().ok()?;
+    if it.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+fn parse_bird_stamp(s: &str) -> Option<BirdStamp> {
+    let normalized = s.trim().replace('T', " ");
+    let mut parts = normalized.split_whitespace();
+    let first = parts.next()?;
+    let second = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    match second {
+        Some(t) => Some(BirdStamp::Full(parse_ymd(first)? * 86_400 + parse_hms(t)?)),
+        None if first.contains(':') => Some(BirdStamp::TimeOnly(parse_hms(first)?)),
+        None => Some(BirdStamp::DateOnly(parse_ymd(first)? * 86_400)),
+    }
+}
+
+/// The `Current server time is ...` line of `birdc show status`.
+pub fn bird_server_time(status_output: &str) -> Option<String> {
+    status_output.lines().find_map(|l| {
+        l.trim()
+            .strip_prefix("Current server time is ")
+            .map(|t| t.trim().to_string())
+    })
+}
+
+/// `(since_unix, uptime_secs)` of a session, from its BIRD `since` stamp.
+///
+/// BIRD prints times in its own time zone without saying which. The server time it prints in
+/// `show status` is in the same zone, so the uptime is a plain difference, and comparing that
+/// server time with the real clock gives the zone offset needed to make `since` absolute.
+pub fn session_times(since: &str, server_time: &str, now_unix: i64) -> Option<(i64, u64)> {
+    let BirdStamp::Full(server) = parse_bird_stamp(server_time)? else {
+        return None;
+    };
+    // Zones are a multiple of 15 minutes; the rest is scheduling jitter.
+    let offset = (server - now_unix + 450).div_euclid(900) * 900;
+    let since_local = match parse_bird_stamp(since)? {
+        BirdStamp::Full(v) | BirdStamp::DateOnly(v) => v,
+        BirdStamp::TimeOnly(t) => {
+            let v = server.div_euclid(86_400) * 86_400 + t;
+            if v > server { v - 86_400 } else { v }
+        }
+    };
+    Some((since_local - offset, (server - since_local).max(0) as u64))
+}
+
+/// Fill `since_unix` and `uptime_secs` of every session.
+pub fn enrich_session_times(sessions: &mut [BirdBgpSession], server_time: &str, now_unix: i64) {
+    for s in sessions {
+        if let Some((since_unix, uptime)) = session_times(&s.since, server_time, now_unix) {
+            s.since_unix = since_unix;
+            s.uptime_secs = uptime;
+        }
+    }
+}
+
+/// RouterOS time span: `1w2d3h4m5s`, skipping zero units.
+pub fn format_uptime(secs: u64) -> String {
+    if secs == 0 {
+        return "0s".into();
+    }
+    let mut out = String::new();
+    let (w, d, h, m, s) = (
+        secs / 604_800,
+        secs % 604_800 / 86_400,
+        secs % 86_400 / 3_600,
+        secs % 3_600 / 60,
+        secs % 60,
+    );
+    for (n, unit) in [(w, 'w'), (d, 'd'), (h, 'h'), (m, 'm'), (s, 's')] {
+        if n > 0 {
+            out.push_str(&format!("{n}{unit}"));
+        }
+    }
+    out
+}
+
+/// Unix time as `YYYY-MM-DD HH:MM:SS` in the zone `tz_offset_secs` east of UTC.
+pub fn format_local_time(unix: i64, tz_offset_secs: i32) -> String {
+    let local = unix + i64::from(tz_offset_secs);
+    let (y, m, d) = civil_from_days(local.div_euclid(86_400));
+    let t = local.rem_euclid(86_400);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        t / 3_600,
+        t % 3_600 / 60,
+        t % 60
+    )
+}
+
+/// `true` once the BGP session is up.
+pub fn session_established(s: &BirdBgpSession) -> bool {
+    s.bgp_state.eq_ignore_ascii_case("established") || s.info.eq_ignore_ascii_case("established")
+}
+
+/// Show `since` in the router's time zone and give established sessions an `uptime` text.
+pub fn localize_session_times(sessions: &mut [BirdBgpSession], tz_offset_secs: i32) {
+    for s in sessions {
+        if s.since_unix != 0 {
+            s.since = format_local_time(s.since_unix, tz_offset_secs);
+        }
+        s.uptime = if session_established(s) && s.since_unix != 0 {
+            format_uptime(s.uptime_secs)
+        } else {
+            String::new()
+        };
+    }
+}
+
 fn run_birdc(args: &[&str]) -> Result<String, String> {
     if !Path::new(BIRDC_BIN).exists() {
         return Err("birdc is not installed".into());
@@ -1425,9 +1665,19 @@ pub fn live_bird_bgp_sessions() -> Vec<BirdBgpSession> {
     if !Path::new(BIRD_CTL_SOCKET).exists() {
         return Vec::new();
     }
-    run_birdc(&["show", "protocols", "all"])
+    let mut sessions = run_birdc(&["show", "protocols", "all"])
         .map(|out| parse_bird_protocols(&out))
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Ok(status) = run_birdc(&["show", "status"])
+        && let Some(server_time) = bird_server_time(&status)
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        enrich_session_times(&mut sessions, &server_time, now);
+    }
+    sessions
 }
 
 /// Query live BIRD 3 daemon status + BGP sessions.
@@ -1504,6 +1754,10 @@ pub fn bird_action(action: &str, protocol: Option<&str>) -> Result<String, Strin
             Some(p) => run_birdc(&["reload", p]),
             None => run_birdc(&["reload", "all"]),
         },
+        // Re-evaluate what the peer sent us (RouterOS `refresh`).
+        "reload-in" => run_birdc(&["reload", "in", proto_ok.unwrap_or("all")]),
+        // Send our routes to the peer again (RouterOS `resend`).
+        "reload-out" => run_birdc(&["reload", "out", proto_ok.unwrap_or("all")]),
         "restart" => match proto_ok {
             Some(p) => run_birdc(&["restart", p]),
             None => run_birdc(&["restart", "all"]),
@@ -1708,6 +1962,148 @@ pub fn frr_action(action: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 2027-01-01 15:31:22 UTC.
+    const NOW_UTC: i64 = 1_798_817_482;
+
+    #[test]
+    fn civil_dates_round_trip() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(
+            days_from_civil(2027, 1, 1) * 86_400 + 15 * 3_600 + 31 * 60 + 22,
+            NOW_UTC
+        );
+        for days in [-1, 0, 59, 60, 365, 11_016, 20_454, 47_540] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days, "{y}-{m}-{d}");
+        }
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+    }
+
+    #[test]
+    fn bird_stamps_are_parsed_in_all_three_shapes() {
+        let day = days_from_civil(2027, 1, 1) * 86_400;
+        assert_eq!(
+            parse_bird_stamp("2027-01-01 15:05:49.857"),
+            Some(BirdStamp::Full(day + 15 * 3_600 + 5 * 60 + 49))
+        );
+        assert_eq!(
+            parse_bird_stamp("15:05:49.857"),
+            Some(BirdStamp::TimeOnly(15 * 3_600 + 5 * 60 + 49))
+        );
+        assert_eq!(
+            parse_bird_stamp("2027-01-01"),
+            Some(BirdStamp::DateOnly(day))
+        );
+        assert_eq!(parse_bird_stamp("Established"), None);
+        assert_eq!(parse_bird_stamp(""), None);
+    }
+
+    #[test]
+    fn long_time_format_keeps_info_out_of_since() {
+        let out = "BIRD 3.1.8 ready.\n\
+Name       Proto      Table      State  Since         Info\n\
+bgp_peer1  BGP        ---        up     2027-01-01 15:05:49.857  Established\n\
+  Neighbor address: 192.0.2.12\n\
+\n\
+bgp_peer2  BGP        ---        start  15:06:10.123  Connect\n";
+        let s = parse_bird_protocols(out);
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].since, "2027-01-01 15:05:49.857");
+        assert_eq!(s[0].info, "Established");
+        assert_eq!(s[1].since, "15:06:10.123");
+        assert_eq!(s[1].info, "Connect");
+    }
+
+    #[test]
+    fn session_uptime_is_the_difference_to_the_server_clock() {
+        // BIRD runs in UTC: the server clock equals the real clock.
+        let (since_unix, up) = session_times(
+            "2027-01-01 15:05:49.857",
+            "2027-01-01 15:31:22.100",
+            NOW_UTC,
+        )
+        .unwrap();
+        assert_eq!(up, 25 * 60 + 33);
+        assert_eq!(since_unix, NOW_UTC - 25 * 60 - 33);
+        // Time-only stamps belong to the server's current day.
+        let (_, up) = session_times("15:05:49.857", "2027-01-01 15:31:22.100", NOW_UTC).unwrap();
+        assert_eq!(up, 25 * 60 + 33);
+        // ...or to yesterday when the time has not come yet today.
+        let (_, up) = session_times("23:00:00.000", "2027-01-01 01:00:00.000", NOW_UTC).unwrap();
+        assert_eq!(up, 2 * 3_600);
+    }
+
+    #[test]
+    fn bird_in_another_zone_still_gives_absolute_since() {
+        // BIRD runs in UTC+7: its clock reads 22:31:22 while UTC is 15:31:22.
+        let (since_unix, up) =
+            session_times("2027-01-01 22:05:49", "2027-01-01 22:31:22", NOW_UTC).unwrap();
+        assert_eq!(up, 25 * 60 + 33);
+        assert_eq!(since_unix, NOW_UTC - 25 * 60 - 33);
+        // Missing server time or an unreadable stamp gives nothing rather than a wrong answer.
+        assert_eq!(session_times("15:05:49", "soon", NOW_UTC), None);
+        assert_eq!(session_times("?", "2027-01-01 15:31:22", NOW_UTC), None);
+    }
+
+    #[test]
+    fn server_time_is_read_from_show_status() {
+        let out = "BIRD 3.1.8 ready.\nBIRD 3.1.8\nRouter ID is 10.255.0.1\nCurrent server time is 2027-01-01 15:31:22.123\nLast reboot on 2027-01-01 15:00:00.000\n";
+        assert_eq!(
+            bird_server_time(out).as_deref(),
+            Some("2027-01-01 15:31:22.123")
+        );
+        assert_eq!(bird_server_time("BIRD 3.1.8 ready.\n"), None);
+    }
+
+    #[test]
+    fn uptime_is_a_routeros_time_span() {
+        assert_eq!(format_uptime(0), "0s");
+        assert_eq!(format_uptime(59), "59s");
+        assert_eq!(format_uptime(3_600), "1h");
+        assert_eq!(format_uptime(93_784), "1d2h3m4s");
+        assert_eq!(format_uptime(604_800 + 5), "1w5s");
+    }
+
+    #[test]
+    fn localized_session_shows_system_clock_time_and_uptime() {
+        let mut s = vec![
+            BirdBgpSession {
+                bgp_state: "Established".into(),
+                since: "15:05:49.857".into(),
+                ..Default::default()
+            },
+            BirdBgpSession {
+                bgp_state: "Active".into(),
+                since: "15:06:00.000".into(),
+                ..Default::default()
+            },
+        ];
+        enrich_session_times(&mut s, "2027-01-01 15:31:22.100", NOW_UTC);
+        // System clock is UTC+7.
+        localize_session_times(&mut s, 7 * 3_600);
+        assert_eq!(s[0].since, "2027-01-01 22:05:49");
+        assert_eq!(s[0].uptime, "25m33s");
+        // A session that is not up has a `since`, but no uptime.
+        assert_eq!(s[1].since, "2027-01-01 22:06:00");
+        assert_eq!(s[1].uptime, "");
+        // Unknown times are left alone.
+        let mut unknown = vec![BirdBgpSession {
+            bgp_state: "Established".into(),
+            since: "15:05:49.857".into(),
+            ..Default::default()
+        }];
+        localize_session_times(&mut unknown, 7 * 3_600);
+        assert_eq!(unknown[0].since, "15:05:49.857");
+        assert_eq!(unknown[0].uptime, "");
+    }
+
+    #[test]
+    fn rendered_bird_config_prints_full_dates() {
+        let conf = render_bird_config(&RoutingConfig::default(), None).expect("default config");
+        assert!(conf.contains("timeformat protocol iso long;"));
+        assert!(conf.contains("timeformat base iso long;"));
+    }
 
     fn bgp_with_filters(input: &str) -> BgpConnection {
         BgpConnection {
@@ -1933,5 +2329,78 @@ bgp_isp1   BGP        ---        up     03:39:19.118  Established
         assert_eq!(s.exported_routes, 3);
         assert_eq!(s.preferred_routes, 140);
         assert_eq!(s.input_filter, "oros_chain_isp_in");
+    }
+
+    #[test]
+    fn frr_config_rejects_injection_via_unvalidated_network_interface_fields() {
+        // FRR's `frr.conf` is Cisco-style, line-based -- unlike `swanctl.conf`/BIRD (brace-
+        // delimited), a bare newline is enough to end the current statement and start a
+        // completely new, top-level one. `o.networks`/`o.interfaces`/`o.passive_interfaces`,
+        // `bfd.interface`, and MPLS LDP's `interfaces`/`transport-address` used to go into
+        // `format!()` with zero validation.
+        let base = RoutingConfig {
+            bgp: Vec::new(),
+            ospf: vec![OspfArea {
+                name: "backbone".into(),
+                area_id: "0.0.0.0".into(),
+                networks: vec!["10.0.0.0/24".into()],
+                interfaces: Vec::new(),
+                passive_interfaces: Vec::new(),
+                redistribute_static: false,
+                router_id: String::new(),
+                disabled: false,
+            }],
+            filters: Vec::new(),
+            bfd: Vec::new(),
+            rpki: Vec::new(),
+            mpls_ldp: None,
+        };
+
+        let injected_network =
+            "10.0.0.0/24\nexit\nrouter bgp 65000\n neighbor 1.2.3.4 remote-as 1".to_string();
+        let mut evil_network = base.clone();
+        evil_network.ospf[0].networks = vec![injected_network];
+        assert!(
+            render_frr_config(&evil_network).is_err(),
+            "an OSPF network containing a newline must not reach a brand new top-level statement"
+        );
+
+        let mut evil_iface = base.clone();
+        evil_iface.ospf[0].interfaces = vec!["ether1\nrouter bgp 65000".into()];
+        assert!(render_frr_config(&evil_iface).is_err());
+
+        let mut evil_passive = base.clone();
+        evil_passive.ospf[0].passive_interfaces = vec!["ether1\nrouter bgp 65000".into()];
+        assert!(render_frr_config(&evil_passive).is_err());
+
+        let mut evil_bfd = base.clone();
+        evil_bfd.bfd = vec![BfdConfig {
+            interface: "ether1\nexit\nrouter bgp 65000".into(),
+            min_tx_ms: 300,
+            min_rx_ms: 300,
+            multiplier: 3,
+        }];
+        assert!(render_frr_config(&evil_bfd).is_err());
+
+        let mut evil_ldp = base.clone();
+        evil_ldp.mpls_ldp = Some(MplsLdpConfig {
+            router_id: "10.255.0.1".into(),
+            interfaces: vec!["ether1\nrouter bgp 65000".into()],
+            transport_address: String::new(),
+            disabled: false,
+        });
+        assert!(render_frr_config(&evil_ldp).is_err());
+
+        let mut evil_ldp_transport = base.clone();
+        evil_ldp_transport.mpls_ldp = Some(MplsLdpConfig {
+            router_id: "10.255.0.1".into(),
+            interfaces: Vec::new(),
+            transport_address: "10.255.0.1\nrouter bgp 65000".into(),
+            disabled: false,
+        });
+        assert!(render_frr_config(&evil_ldp_transport).is_err());
+
+        // Legitimate, normal-looking values still render fine.
+        assert!(render_frr_config(&base).is_ok());
     }
 }

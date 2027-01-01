@@ -1522,11 +1522,12 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
 
     // Hybrid Routing (BIRD 3 BGP + FRR MPLS/OSPF) live telemetry & control endpoints for WebFig
     if menu_path == "routing/bird/status" && req.method == "GET" {
-        let (live, tables) = {
+        let (live, tables, tz_offset) = {
             let guard = engine.lock().expect("engine mutex poisoned");
             (
                 guard.files_dir() == std::path::Path::new("/rw/files"),
                 guard.backend().snapshot().generic_tables,
+                guard.system_tz_offset_secs(),
             )
         };
         let cfg = openros_routing::routing_config_from_tables(&tables);
@@ -1551,6 +1552,7 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
             openros_routing::BirdStatus::default()
         };
         openros_routing::humanize_session_filters(&mut st.sessions, &cfg);
+        openros_routing::localize_session_times(&mut st.sessions, tz_offset);
         return HttpResponse::json(
             200,
             "OK",
@@ -3002,7 +3004,7 @@ fn handle_generic_rest<B: SystemBackend>(
             }
             if matches!(
                 rest_table,
-                "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
             ) {
                 fields.insert("owner".into(), actor.to_string());
             }
@@ -3035,7 +3037,7 @@ fn handle_generic_rest<B: SystemBackend>(
             }
             if matches!(
                 rest_table,
-                "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
             ) {
                 fields.insert("owner".into(), actor.to_string());
             }
@@ -3084,7 +3086,7 @@ fn handle_generic_rest<B: SystemBackend>(
             }
             if matches!(
                 table,
-                "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
+                "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
             ) {
                 fields.insert("owner".into(), actor.to_string());
             }
@@ -3394,7 +3396,17 @@ where
                                 guard.lookup_credentials(&u, &p, Policy::RestApi)
                             }
                         };
-                        matches!(lookup, Ok((_, hash)) if openros_auth::verify_password(&p, &hash))
+                        if matches!(&lookup, Err(e) if e == "locked") {
+                            return false;
+                        }
+                        let ok = matches!(lookup, Ok((_, hash)) if openros_auth::verify_password(&p, &hash));
+                        // A guess refused here never reaches the normal login path.
+                        if !ok {
+                            auth.lock()
+                                .expect("auth mutex poisoned")
+                                .record_login_failure(&peer_addr);
+                        }
+                        ok
                     },
                 );
                 if !preauth_ok {
@@ -4978,6 +4990,57 @@ mod tests {
     }
 
     #[test]
+    fn generic_rest_writes_record_who_changed_a_script() {
+        let mut eng = Engine::new(MockBackend::new());
+        eng.execute(
+            "/user add name=noc group=write password=Noc-pass-1",
+            "admin",
+        )
+        .unwrap();
+        eng.execute(
+            "/system script add name=daily source=\"/system identity print\"",
+            "admin",
+        )
+        .unwrap();
+        let id = eng.backend().list_generic("system/script")[0][".id"].clone();
+        let mut auth_store = AuthStore::default();
+        auth_store.sync_from_tables(
+            &eng.backend().list_generic("user/group"),
+            &eng.backend().list_generic("user"),
+        );
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(auth_store));
+        let mut headers = BTreeMap::new();
+        headers.insert("authorization".into(), basic_hdr("noc", "Noc-pass-1"));
+        headers.insert("x-openros-request".into(), "1".into());
+        let owner = || {
+            engine
+                .lock()
+                .unwrap()
+                .backend()
+                .list_generic("system/script")[0]
+                .get("owner")
+                .cloned()
+        };
+
+        for selector in ["0", id.as_str(), "daily"] {
+            engine
+                .lock()
+                .unwrap()
+                .execute("/system script set daily comment=mine", "admin")
+                .unwrap();
+            let patch = HttpRequest {
+                method: "PATCH".into(),
+                path: format!("/rest/generic/system/script/{selector}"),
+                headers: headers.clone(),
+                body: br#"{"source":":log info changed","owner":"admin"}"#.to_vec(),
+            };
+            assert_eq!(handle_http_request(&patch, &engine, &auth).status, 200);
+            assert_eq!(owner().as_deref(), Some("noc"), "{selector}");
+        }
+    }
+
+    #[test]
     fn rest_get_rejects_cli_mutations_in_url_path() {
         let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
         let auth = Arc::new(Mutex::new(AuthStore::default()));
@@ -5029,6 +5092,44 @@ mod tests {
                 .len(),
             0,
             "GET must never create firewall address-list entries"
+        );
+    }
+
+    #[test]
+    fn large_body_login_failures_count_toward_lockout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("Lockout-pass-1")));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        // Declares a large body and sends none of it.
+        for guess in 0..5 {
+            let reply = rt.block_on(async {
+                let (mut client, server) = tokio::io::duplex(1 << 16);
+                let task = tokio::spawn(handle_conn(
+                    server,
+                    "10.0.0.9".into(),
+                    "www",
+                    Arc::clone(&engine),
+                    Arc::clone(&auth),
+                ));
+                let head = format!(
+                    "POST /rest/exec HTTP/1.1\r\nAuthorization: {}\r\nContent-Length: 70000\r\n\r\n",
+                    basic_hdr("admin", &format!("wrong-{guess}"))
+                );
+                client.write_all(head.as_bytes()).await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                let _ = task.await;
+                String::from_utf8_lossy(&reply).into_owned()
+            });
+            assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+        }
+        assert!(
+            auth.lock().unwrap().is_ip_locked("10.0.0.9").is_some(),
+            "five refused logins must lock the address"
         );
     }
 

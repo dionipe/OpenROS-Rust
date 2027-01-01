@@ -4810,9 +4810,15 @@ impl SystemBackend for MockBackend {
             }
             u64::from_str_radix(rest, 16).ok()
         };
+        // Built-in rows (PPP profiles, queue types) use RouterOS's reserved ids `*FFFFFFxx`.
+        // Counting them would move the counter to `*FFFFFFFF`, which WinBox reads as "no
+        // object": the first item added after boot would then never be listed.
+        const RESERVED_ID_FLOOR: u64 = 0xFFFF_0000;
         let mut max_id = self.next_id.saturating_sub(1);
         let mut scan = |id: &str| {
-            if let Some(v) = parse_hex_id(id) {
+            if let Some(v) = parse_hex_id(id)
+                && v < RESERVED_ID_FLOOR
+            {
                 max_id = max_id.max(v);
             }
         };
@@ -4950,6 +4956,24 @@ fn sync_etc_resolv_conf(servers: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_does_not_count_reserved_builtin_ids() {
+        let saved = MockBackend::new().snapshot();
+        let mut backend = MockBackend::new();
+        backend.restore(saved).expect("restore");
+        let id = backend
+            .add_address_opts(
+                "192.0.2.10/32".into(),
+                "ether1".into(),
+                None,
+                false,
+                String::new(),
+            )
+            .expect("add");
+        let n = u64::from_str_radix(id.trim_start_matches('*'), 16).expect("hex id");
+        assert!(n < 0xFFFF_0000, "first id after restore is {id}");
+    }
 
     #[test]
     fn identity_and_interface_validation() {

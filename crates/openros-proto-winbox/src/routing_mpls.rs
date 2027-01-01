@@ -982,15 +982,19 @@ pub(crate) fn handle_bgp_sessions<B: SystemBackend>(
         STD_LIST => {
             let mut objs = Vec::new();
             if live {
-                let cfg = {
+                let (cfg, tz_offset) = {
                     let g = engine.lock().expect("engine mutex poisoned");
-                    openros_routing::routing_config_from_tables(
-                        &g.backend().snapshot().generic_tables,
+                    (
+                        openros_routing::routing_config_from_tables(
+                            &g.backend().snapshot().generic_tables,
+                        ),
+                        g.system_tz_offset_secs(),
                     )
                 };
                 let chains = openros_routing::configured_chain_names(&cfg);
                 let mut sessions = openros_routing::live_bird_bgp_sessions();
                 openros_routing::humanize_session_filters(&mut sessions, &cfg);
+                openros_routing::localize_session_times(&mut sessions, tz_offset);
                 for (idx, sess) in sessions.into_iter().enumerate() {
                     let mut o = M2Message::new();
                     o.add_u32(STD_ID, (idx + 1) as u32);
@@ -1267,14 +1271,9 @@ pub(crate) fn handle_routing_filter_rules<B: SystemBackend>(
                 msg.get_text(0x2C5101).unwrap_or_else(|| "default".into()),
             );
             let rule = msg.get_text(0x2C5102).unwrap_or_else(|| "accept;".into());
-            let action = if rule.contains("reject") {
-                "reject"
-            } else {
-                "accept"
-            };
+            // OR-43: Store the RouterOS `rule` verbatim without forcing `prefix=0.0.0.0/0`
+            // or naive `contains("reject")` so BIRD filter parsing respects the real rule.
             row.insert("rule".into(), rule);
-            row.insert("prefix".into(), "0.0.0.0/0".into());
-            row.insert("action".into(), action.into());
             row.insert(
                 "disabled".into(),
                 if msg.get_bool(STD_DISABLED).unwrap_or(false) {
@@ -1310,16 +1309,10 @@ pub(crate) fn handle_routing_filter_rules<B: SystemBackend>(
                         p.insert("chain".into(), v);
                     }
                     if let Some(v) = msg.get_text(0x2C5102) {
-                        p.insert(
-                            "action".into(),
-                            if v.contains("reject") {
-                                "reject"
-                            } else {
-                                "accept"
-                            }
-                            .into(),
-                        );
+                        // OR-43: Update `rule` verbatim without overwriting with naive action/prefix.
                         p.insert("rule".into(), v);
+                        p.insert("prefix".into(), String::new());
+                        p.insert("action".into(), String::new());
                     }
                     if let Some(v) = msg.get_bool(STD_DISABLED) {
                         p.insert("disabled".into(), if v { "yes" } else { "no" }.into());

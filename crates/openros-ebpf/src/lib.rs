@@ -191,6 +191,29 @@ impl TrafficMonitor {
         }
     }
 
+    /// Apply a freshly re-read `/tool traffic-monitor` config row to this running monitor.
+    /// Editing `interface`, `threshold`, or `trigger` (e.g. `/tool traffic-monitor set`) re-arms
+    /// the hysteresis state, since the old `armed` flag was computed against a threshold that no
+    /// longer applies; leaving the config unchanged tick-to-tick leaves `armed` untouched, so an
+    /// already-fired monitor still needs to drop back below threshold once before firing again.
+    pub fn update_config(
+        &mut self,
+        interface: impl Into<String>,
+        threshold_bps: u64,
+        trigger: TriggerMode,
+    ) {
+        let interface = interface.into();
+        if self.interface != interface
+            || self.threshold_bps != threshold_bps
+            || self.trigger != trigger
+        {
+            self.interface = interface;
+            self.threshold_bps = threshold_bps;
+            self.trigger = trigger;
+            self.armed = true;
+        }
+    }
+
     /// Feed a new interface rate sample in bps. Returns `true` on threshold crossing.
     pub fn observe(&mut self, current_bps: u64) -> bool {
         let matched = match self.trigger {
@@ -265,5 +288,48 @@ mod tests {
         assert!(!mon.observe(15_000_000)); // edge-triggered, does not fire repeatedly
         assert!(!mon.observe(4_000_000)); // re-arms
         assert!(mon.observe(11_000_000)); // fires again
+    }
+
+    #[test]
+    fn traffic_monitor_update_config_picks_up_edits_instead_of_staying_stale() {
+        // `/tool traffic-monitor set` editing threshold/trigger/interface used to have no
+        // effect on an already-running monitor, since the daemon's watcher loop kept the
+        // in-memory `TrafficMonitor` object created the first time it saw this monitor's name
+        // (`monitors.entry(name).or_insert_with(...)` never re-runs the closure for an existing
+        // key) and never looked at the freshly re-read config row again.
+        let mut mon = TrafficMonitor::new("wan-high", "ether1", 10_000_000, TriggerMode::Above);
+        assert!(mon.observe(12_000_000)); // fires once, now disarmed
+
+        // Editing the threshold upward (to something the current rate no longer crosses) must
+        // actually take effect, not keep evaluating against the old 10_000_000 value.
+        mon.update_config("ether1", 20_000_000, TriggerMode::Above);
+        assert_eq!(mon.threshold_bps, 20_000_000);
+        assert!(
+            !mon.observe(12_000_000),
+            "must use the newly configured threshold"
+        );
+
+        // Changing config re-arms: a monitor that had already fired and not yet re-armed must
+        // still be able to fire again right after an edit, without first dropping below
+        // threshold -- the old "armed" state was computed for a config that no longer applies.
+        let mut mon2 = TrafficMonitor::new("wan-high", "ether1", 10_000_000, TriggerMode::Above);
+        assert!(mon2.observe(12_000_000)); // fires, disarmed
+        assert!(!mon2.observe(12_000_000)); // edge-triggered, stays disarmed
+        mon2.update_config("ether1", 10_000_000, TriggerMode::Below); // flip to Below
+        assert!(
+            mon2.observe(5_000_000),
+            "re-armed by the config change, fires under Below"
+        );
+
+        // An unchanged config (the common case -- every 2s tick re-reads the same row) must NOT
+        // reset armed state, or a monitor would never stay disarmed long enough to be edge-
+        // triggered at all.
+        let mut mon3 = TrafficMonitor::new("wan-high", "ether1", 10_000_000, TriggerMode::Above);
+        assert!(mon3.observe(12_000_000)); // fires, disarmed
+        mon3.update_config("ether1", 10_000_000, TriggerMode::Above); // identical config
+        assert!(
+            !mon3.observe(12_000_000),
+            "re-reading the same unchanged config must not spuriously re-arm"
+        );
     }
 }

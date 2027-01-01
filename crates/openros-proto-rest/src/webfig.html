@@ -1227,7 +1227,7 @@ const VIEWS = {
     ],
     actions:[
       { label:'Check For Updates', fn:()=>{ switchSubTab('update'); runPkgUpdateAction('check'); } },
-      { label:'Reboot to Apply', danger:true, fn:()=>confirmExec('Reboot to apply scheduled packages?','/system reboot') }
+      { label:'Apply Changes', danger:true, fn:()=>confirmExec('Verify uploaded packages and reboot to apply changes?','/system package apply-changes') }
     ],
     configs:[{ label:'Upload .orospkg in Files', fn:()=>navigate('files') }]
   },
@@ -2522,7 +2522,7 @@ async function renderBirdSessions(){
       <div class="card" style="padding:0;overflow:auto">
         <table class="ros-table">
           <thead><tr>
-            <th>Protocol</th><th>Name</th><th>State</th><th>Remote Address</th><th>Remote AS</th><th>Local AS</th><th>AFI</th><th>Routes (In/Out/Pref)</th><th>Filters (In / Out)</th><th>Since</th><th>Actions</th>
+            <th>Protocol</th><th>Name</th><th>State</th><th>Remote Address</th><th>Remote AS</th><th>Local AS</th><th>AFI</th><th>Routes (In/Out/Pref)</th><th>Filters (In / Out)</th><th>Since</th><th>Uptime</th><th>Actions</th>
           </tr></thead>
           <tbody>
             ${sess.map(s=>{
@@ -2539,13 +2539,14 @@ async function renderBirdSessions(){
                 <td><b>${s.imported_routes||0}</b> / ${s.exported_routes||0} / ${s.preferred_routes||0}</td>
                 <td style="font-size:11px"><code>${esc(s.input_filter||'-')}</code> / <code>${esc(s.output_filter||'-')}</code></td>
                 <td>${esc(s.since||'')}</td>
+                <td>${esc(s.uptime||'')}</td>
                 <td style="white-space:nowrap">
                   <button class="btn" style="padding:2px 7px;font-size:11px" data-proto="${esc(s.protocol)}" onclick="runBirdAction('reload',this.dataset.proto)">Reload</button>
                   <button class="btn" style="padding:2px 7px;font-size:11px" data-proto="${esc(s.protocol)}" onclick="runBirdAction('restart',this.dataset.proto)">Restart</button>
                   <button class="btn" style="padding:2px 7px;font-size:11px" data-proto="${esc(s.protocol)}" onclick="window._birdRouteProto=this.dataset.proto;switchSubTab('bird_routes')">Routes</button>
                 </td>
               </tr>`;
-            }).join('') || '<tr><td colspan="11" style="padding:20px;text-align:center;color:var(--text-muted)">No active BIRD 3 BGP sessions. Add a peer in the <b>Connections</b> tab.</td></tr>'}
+            }).join('') || '<tr><td colspan="12" style="padding:20px;text-align:center;color:var(--text-muted)">No active BIRD 3 BGP sessions. Add a peer in the <b>Connections</b> tab.</td></tr>'}
           </tbody>
         </table>
       </div>

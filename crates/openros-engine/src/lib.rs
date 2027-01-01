@@ -787,6 +787,24 @@ impl<B: SystemBackend> Engine<B> {
         Ok(())
     }
 
+    /// Who a stored script runs as: the lesser of the caller and whoever last
+    /// changed the script, the same rule the scheduler applies.
+    pub fn script_run_actor(&self, actor: &str, editor: Option<&str>) -> String {
+        use openros_auth::Policy;
+        match editor.map(str::trim) {
+            Some(editor)
+                if !editor.is_empty()
+                    && editor != actor
+                    && (!self.actor_has_policy(editor, Policy::Write)
+                        || (self.actor_has_policy(actor, Policy::Policy)
+                            && !self.actor_has_policy(editor, Policy::Policy))) =>
+            {
+                editor.to_string()
+            }
+            _ => actor.to_string(),
+        }
+    }
+
     /// Check whether `actor` holds `policy` according to `/user` and `/user/group`.
     pub fn actor_has_policy(&self, actor: &str, policy: openros_auth::Policy) -> bool {
         // [security] `"scheduler"` used to be in this unconditional-bypass list: the daemon's
@@ -1147,7 +1165,8 @@ impl<B: SystemBackend> Engine<B> {
                         || menu_path == "container"
                         || menu_path.starts_with("container/")
                         || menu_path == "system/reset-configuration"
-                        || (menu_path == "system/backup" && v == "load"))
+                        || (menu_path == "system/backup" && v == "load")
+                        || menu_path == "system/i2c")
                         && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
                     {
                         return Err("not enough permissions (requires policy)".into());
@@ -1408,7 +1427,7 @@ impl<B: SystemBackend> Engine<B> {
                             "refused: DHCPv6 client (prefix delegation) daemon is not yet implemented".into(),
                         );
                     }
-                    // [D-09] Refuse unenforced PCQ per-client rate & burst-limit shaping parameters
+                    // [D-09] Refuse unenforced PCQ per-client rate shaping parameters
                     if menu_path == "queue/type"
                         && kv_chk.get("kind").map(String::as_str) == Some("pcq")
                         && kv_chk
@@ -1420,13 +1439,91 @@ impl<B: SystemBackend> Engine<B> {
                             "refused: PCQ per-client rate shaping is not yet implemented in Linux tc backend; use per-client simple queues or cake/fq_codel".into(),
                         );
                     }
-                    if matches!(menu_path.as_str(), "queue/simple" | "queue/tree") {
-                        for bk in ["burst-limit", "burst-threshold", "burst-time"] {
-                            if let Some(val) = kv_chk.get(bk) {
-                                let t = val.trim();
-                                if !t.is_empty() && !matches!(t, "0" | "0/0" | "0s" | "0s/0s") {
+                    // Queue burst (burst-limit/burst-threshold/burst-time) is
+                    // implemented in the tc backend (two-level HTB token bucket);
+                    // validate the merged row so `set burst-limit=...` on a
+                    // queue without burst-time/burst-threshold traps like
+                    // RouterOS instead of storing a half-configured burst.
+                    if matches!(v.as_str(), "add" | "set")
+                        && matches!(menu_path.as_str(), "queue/simple" | "queue/tree")
+                    {
+                        let (pos_burst, kv_burst) = parse_args(&args);
+                        let existing = self.backend.list_generic(&menu_path);
+                        let merged_rows: Vec<BTreeMap<String, String>> = if v == "add" {
+                            vec![kv_burst.clone()]
+                        } else {
+                            match self.resolve_targets(&pos_burst, &kv_burst, &existing, false) {
+                                Ok(targets) => existing
+                                    .iter()
+                                    // Targets may be .id values or name tokens.
+                                    .filter(|r| {
+                                        r.get(".id").is_some_and(|id| targets.contains(id))
+                                            || r.get("name").is_some_and(|n| targets.contains(n))
+                                    })
+                                    .map(|r| {
+                                        let mut m = r.clone();
+                                        for (k, val) in &kv_burst {
+                                            if k != "numbers" && k != ".id" {
+                                                m.insert(k.clone(), val.clone());
+                                            }
+                                        }
+                                        m
+                                    })
+                                    .collect(),
+                                // Unresolvable target: let the verb handler
+                                // produce its usual error.
+                                Err(_) => Vec::new(),
+                            }
+                        };
+                        for row in &merged_rows {
+                            let get = |k: &str| row.get(k).map(String::as_str).unwrap_or("");
+                            if menu_path == "queue/simple" {
+                                openros_qos::simple_queue_burst(
+                                    if get("max-limit").is_empty() {
+                                        "0/0"
+                                    } else {
+                                        get("max-limit")
+                                    },
+                                    get("burst-limit"),
+                                    get("burst-threshold"),
+                                    get("burst-time"),
+                                )?;
+                            } else {
+                                openros_qos::tree_queue_burst(
+                                    if get("max-limit").is_empty() {
+                                        "0"
+                                    } else {
+                                        get("max-limit")
+                                    },
+                                    get("burst-limit"),
+                                    get("burst-threshold"),
+                                    get("burst-time"),
+                                )?;
+                                // Burst needs a leaf qdisc for its token
+                                // bucket: refuse it on a parent queue and
+                                // refuse children under a burst parent.
+                                let name = get("name");
+                                let has_burst =
+                                    !matches!(get("burst-limit").trim(), "" | "0" | "0/0");
+                                if has_burst
+                                    && existing.iter().any(|r| {
+                                        r.get("parent").map(String::as_str) == Some(name)
+                                            && r.get("name").map(String::as_str) != Some(name)
+                                    })
+                                {
                                     return Err(format!(
-                                        "refused: '{bk}' burst shaping is not yet implemented in tc backend"
+                                        "tree queue '{name}': burst-limit on a queue with child queues is not supported; set burst on the leaf queues instead"
+                                    ));
+                                }
+                                if let Some(parent) = existing.iter().find(|r| {
+                                    r.get("name").map(String::as_str) == Some(get("parent"))
+                                }) && !matches!(
+                                    parent.get("burst-limit").map(|b| b.trim()).unwrap_or(""),
+                                    "" | "0" | "0/0"
+                                ) {
+                                    return Err(format!(
+                                        "tree queue '{}' has burst-limit set and cannot have child queues; set burst on the leaf queues instead",
+                                        get("parent")
                                     ));
                                 }
                             }
@@ -1604,6 +1701,7 @@ impl<B: SystemBackend> Engine<B> {
                     out
                 };
 
+                let mut firewall_warning = None;
                 if is_mutation {
                     let is_live_backend = self.backend.backend_name() != "mock";
                     if is_firewall_related {
@@ -1639,10 +1737,46 @@ impl<B: SystemBackend> Engine<B> {
                             openros_firewall::render_nftables(&self.backend.snapshot())
                         };
                         if let Err(fw_err) = fw_res {
-                            if let Some(snap) = before {
-                                let _ = self.backend.restore(snap);
+                            // If the old ruleset was rejected as well, rolling back a removal
+                            // would keep two bad entries from ever being taken out.
+                            let keep = matches!(v.as_str(), "remove" | "disable")
+                                && before.as_ref().is_some_and(|old| {
+                                    if is_live_backend {
+                                        openros_firewall::apply_nftables(old).is_err()
+                                    } else {
+                                        openros_firewall::render_nftables(old).is_err()
+                                    }
+                                });
+                            if !keep {
+                                if let Some(snap) = before {
+                                    let _ = self.backend.restore(snap);
+                                }
+                                return Err(fw_err);
                             }
-                            return Err(fw_err);
+                            // Load the change without the bad entries, so that what was removed
+                            // also leaves the kernel.
+                            let now = self.backend.snapshot();
+                            let applied = if is_live_backend {
+                                openros_firewall::apply_nftables_skipping_invalid(&now)
+                            } else {
+                                openros_firewall::render_nftables_resilient(&now)
+                            };
+                            let warning = match applied {
+                                Ok((_, skipped)) => {
+                                    // Says which chains are now closed or lack a rule.
+                                    for w in skipped {
+                                        self.record_log("firewall,warning", w);
+                                    }
+                                    format!(
+                                        "change applied, but invalid firewall entries are still skipped: {fw_err}"
+                                    )
+                                }
+                                Err(err) => format!(
+                                    "change saved but the firewall is NOT applied yet: {err}"
+                                ),
+                            };
+                            self.record_log("system,warning", warning.clone());
+                            firewall_warning = Some(format!("warning: {warning}"));
                         }
                     }
                     if is_routing_related {
@@ -1732,6 +1866,9 @@ impl<B: SystemBackend> Engine<B> {
                     self.persist_if_enabled()?;
                 }
                 let mut out = out;
+                if let Some(warning) = firewall_warning {
+                    out.text.push_str(&format!("{warning}\n"));
+                }
                 // OR-13: Centrally redact secret-shaped fields for any actor lacking `Policy::Sensitive`.
                 if !self.actor_has_policy(actor, openros_auth::Policy::Sensitive) {
                     for row in &mut out.rows {
@@ -1860,6 +1997,68 @@ impl<B: SystemBackend> Engine<B> {
         })
     }
 
+    /// Attach live RouterOS queue counters (`bytes`, `packets`, `dropped`, `rate`,
+    /// `packet-rate`, `queued-bytes`, `queued-packets`, plus `total-*` for simple queues)
+    /// to print rows so CLI `print stats`, the ROS API and REST all expose the same fields
+    /// WinBox already shows. Counters come from `openros_qos::read_tc_class_stats` (tc HTB
+    /// classes + nft simple-queue counters); on the mock backend or before tc is applied
+    /// they are present as zeroes rather than missing, matching RouterOS. Only the print
+    /// copy is annotated -- stored config and `/export` never carry counters.
+    fn inject_queue_stats(&self, path: &str, rows: &mut [BTreeMap<String, String>]) {
+        let stats = if self.backend.backend_name() == "mock" || rows.is_empty() {
+            BTreeMap::new()
+        } else {
+            let names: Vec<String> = self
+                .backend
+                .list_interfaces()
+                .iter()
+                .map(|i| i.name.clone())
+                .collect();
+            openros_qos::read_tc_class_stats(&names)
+        };
+        for (idx, row) in rows.iter_mut().enumerate() {
+            if path == "queue/simple" {
+                let (cid_down, cid_up) = openros_qos::simple_queue_class_ids(idx);
+                let up = stats.get(&cid_up).cloned().unwrap_or_default();
+                let down = stats.get(&cid_down).cloned().unwrap_or_default();
+                // RouterOS composite counters are upload/download; `total-*` only counts
+                // traffic matched by a total limit, which this backend does not implement,
+                // so it stays 0 exactly as RouterOS reports without total-max-limit.
+                let pair = |a: u64, b: u64| format!("{a}/{b}");
+                row.insert("bytes".into(), pair(up.bytes, down.bytes));
+                row.insert("total-bytes".into(), "0".into());
+                row.insert("packets".into(), pair(up.packets, down.packets));
+                row.insert("total-packets".into(), "0".into());
+                row.insert("dropped".into(), pair(up.dropped, down.dropped));
+                row.insert("total-dropped".into(), "0".into());
+                row.insert("rate".into(), pair(up.rate_bps, down.rate_bps));
+                row.insert("total-rate".into(), "0".into());
+                row.insert("packet-rate".into(), pair(up.packet_rate, down.packet_rate));
+                row.insert("total-packet-rate".into(), "0".into());
+                row.insert(
+                    "queued-bytes".into(),
+                    pair(up.queued_bytes, down.queued_bytes),
+                );
+                row.insert("total-queued-bytes".into(), "0".into());
+                row.insert(
+                    "queued-packets".into(),
+                    pair(up.queued_packets, down.queued_packets),
+                );
+                row.insert("total-queued-packets".into(), "0".into());
+            } else {
+                let cid = openros_qos::tree_queue_class_id(idx);
+                let st = stats.get(&cid).cloned().unwrap_or_default();
+                row.insert("bytes".into(), st.bytes.to_string());
+                row.insert("packets".into(), st.packets.to_string());
+                row.insert("dropped".into(), st.dropped.to_string());
+                row.insert("rate".into(), st.rate_bps.to_string());
+                row.insert("packet-rate".into(), st.packet_rate.to_string());
+                row.insert("queued-bytes".into(), st.queued_bytes.to_string());
+                row.insert("queued-packets".into(), st.queued_packets.to_string());
+            }
+        }
+    }
+
     fn dispatch_schema_menu(
         &mut self,
         path: &str,
@@ -1875,38 +2074,8 @@ impl<B: SystemBackend> Engine<B> {
             path
         };
         // [E-17] Serve live BGP sessions (BIRD 3) and OSPF neighbors (FRR) on CLI/REST schema menus
-        if path == "routing/bgp/session" && verb == "print" {
-            let live = self.backend.backend_name() != "mock";
-            let sessions = if live {
-                openros_routing::live_bird_bgp_sessions()
-            } else {
-                Vec::new()
-            };
-            let mut lines = vec![
-                " #  PROTOCOL          REMOTE-ADDRESS   REMOTE-AS  STATE         UPTIME"
-                    .to_string(),
-            ];
-            let mut rows = Vec::new();
-            for (i, s) in sessions.iter().enumerate() {
-                lines.push(format!(
-                    " {:<2} {:<17} {:<16} {:<10} {:<13} {}",
-                    i, s.protocol, s.neighbor_address, s.neighbor_as, s.bgp_state, s.since
-                ));
-                let mut r = BTreeMap::new();
-                r.insert(".id".into(), format!("*{i}"));
-                r.insert("name".into(), s.protocol.clone());
-                r.insert("remote.address".into(), s.neighbor_address.clone());
-                r.insert("remote.as".into(), s.neighbor_as.to_string());
-                r.insert("local.as".into(), s.local_as.to_string());
-                r.insert("state".into(), s.bgp_state.clone());
-                r.insert("uptime".into(), s.since.clone());
-                r.insert("prefix-count".into(), s.imported_routes.to_string());
-                rows.push(r);
-            }
-            return Ok(CommandOutput {
-                text: format!("{}\n", lines.join("\n")),
-                rows,
-            });
+        if path == "routing/bgp/session" {
+            return self.bgp_session_command(verb, &positional, &kv);
         }
         if path == "routing/ospf/neighbor" && verb == "print" {
             let live = self.backend.backend_name() != "mock";
@@ -3374,6 +3543,12 @@ impl<B: SystemBackend> Engine<B> {
                 let addr = openros_sys::i2c::validate_i2c_address(
                     openros_sys::i2c::parse_u8_hex_or_dec(addr_raw)?,
                 )?;
+                // OR-64: Block raw SMBus writes to RAM SPD EEPROM range (0x50..=0x57).
+                if (0x50..=0x57).contains(&addr) {
+                    return Err(format!(
+                        "refused: writing to SPD EEPROM address 0x{addr:02x} (0x50-0x57) is blocked for hardware safety"
+                    ));
+                }
                 let mode = match kv.get("mode") {
                     Some(raw) => openros_sys::i2c::SmbusMode::parse(raw)?,
                     None => openros_sys::i2c::SmbusMode::Byte,
@@ -4679,6 +4854,28 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 Ok(CommandOutput::message(format!("{}\n", msgs.join("\n"))))
             }
+            ("system/package", "apply-changes") => {
+                if !self.actor_has_policy(actor, openros_auth::Policy::Write)
+                    || !self.actor_has_policy(actor, openros_auth::Policy::Reboot)
+                {
+                    return Err("not enough permissions".into());
+                }
+                for name in packages::stage_uploaded_packages(&self.package_paths())? {
+                    self.record_log("system,info", format!("{actor} staged package {name}"));
+                }
+                self.record_log(
+                    "system,warning",
+                    format!("package changes applied, reboot initiated by {actor}"),
+                );
+                let _ = self.persist_if_enabled();
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(
+                        "Applying changes (mock reboot)...\n",
+                    ));
+                }
+                trigger_linux_power(true);
+                Ok(CommandOutput::message("System is rebooting...\n"))
+            }
             ("system/package", "downgrade") => {
                 let paths = self.package_paths();
                 packages::prepare_downgrade(&paths)?;
@@ -4850,7 +5047,13 @@ impl<B: SystemBackend> Engine<B> {
                     // Check if an upgrade package is already staged in upgrade_dir or files_dir
                     let has_staged = packages::list_system_packages(&paths)
                         .iter()
-                        .any(|p| !p.installed && p.staged_path.is_some());
+                        // Only the upgrade directory is installed from; an upload still
+                        // in the files directory needs apply-changes first.
+                        .any(|p| {
+                            let staged = p.staged_path.as_ref();
+                            !p.installed
+                                && staged.is_some_and(|s| s.starts_with(&paths.upgrade_dir))
+                        });
                     if !has_staged {
                         if let Err(e) = packages::download_update(&paths, &mut st) {
                             let _ = self.save_package_update_state(&st);
@@ -9325,6 +9528,15 @@ impl<B: SystemBackend> Engine<B> {
                     .entry("parent".into())
                     .or_insert_with(|| "none".into());
                 fields
+                    .entry("burst-limit".into())
+                    .or_insert_with(|| "0/0".into());
+                fields
+                    .entry("burst-threshold".into())
+                    .or_insert_with(|| "0/0".into());
+                fields
+                    .entry("burst-time".into())
+                    .or_insert_with(|| "0s/0s".into());
+                fields
                     .entry("disabled".into())
                     .or_insert_with(|| "no".into());
                 let id = self.backend.add_generic("queue/simple", fields)?;
@@ -9396,6 +9608,15 @@ impl<B: SystemBackend> Engine<B> {
                 fields
                     .entry("queue".into())
                     .or_insert_with(|| "default-small".into());
+                fields
+                    .entry("burst-limit".into())
+                    .or_insert_with(|| "0".into());
+                fields
+                    .entry("burst-threshold".into())
+                    .or_insert_with(|| "0".into());
+                fields
+                    .entry("burst-time".into())
+                    .or_insert_with(|| "0s".into());
                 fields
                     .entry("disabled".into())
                     .or_insert_with(|| "no".into());
@@ -9793,6 +10014,10 @@ impl<B: SystemBackend> Engine<B> {
                 if name.is_empty() {
                     return Err("secret name cannot be empty".into());
                 }
+                validate_chap_secrets_field("name", &name)?;
+                if let Some(pw) = kv.get("password") {
+                    validate_chap_secrets_field("password", pw)?;
+                }
                 let service = kv.get("service").cloned().unwrap_or_else(|| "any".into());
                 validate_ppp_service(&service)?;
                 let profile = kv
@@ -9830,6 +10055,12 @@ impl<B: SystemBackend> Engine<B> {
                 let pools = self.backend.list_pools();
                 let mut updates = kv.clone();
                 updates.remove("numbers");
+                if let Some(name) = updates.get("name") {
+                    validate_chap_secrets_field("name", name)?;
+                }
+                if let Some(pw) = updates.get("password") {
+                    validate_chap_secrets_field("password", pw)?;
+                }
                 if let Some(service) = updates.get("service") {
                     validate_ppp_service(service)?;
                 }
@@ -10805,7 +11036,10 @@ impl<B: SystemBackend> Engine<B> {
             // ---- Generic RouterOS tables for all remaining menus in MENUS ----
             (path, "print") => {
                 let has_sensitive = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
-                let rows = self.backend.list_generic(path);
+                let mut rows = self.backend.list_generic(path);
+                if matches!(path, "queue/simple" | "queue/tree") {
+                    self.inject_queue_stats(path, &mut rows);
+                }
                 let mut lines = vec![format!("Flags: X - DISABLED (/{path})")];
                 for (i, r) in rows.iter().enumerate() {
                     let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
@@ -11534,6 +11768,144 @@ impl<B: SystemBackend> Engine<B> {
         in_dir
     }
 
+    /// Offset of the system clock's time zone from UTC, in seconds.
+    pub fn system_tz_offset_secs(&self) -> i32 {
+        self.backend
+            .list_generic("system/clock")
+            .into_iter()
+            .next()
+            .map(|saved| {
+                let tz = saved
+                    .get("time-zone-name")
+                    .filter(|s| !s.is_empty())
+                    .map(String::as_str)
+                    .unwrap_or("UTC");
+                if tz.eq_ignore_ascii_case("manual") {
+                    saved
+                        .get("gmt-offset")
+                        .and_then(|s| openros_sys::parse_utc_offset(s))
+                        .unwrap_or(0)
+                } else {
+                    openros_sys::timezone_offset_secs(tz).unwrap_or(0)
+                }
+            })
+            .unwrap_or(0)
+    }
+
+    /// `/routing/bgp/session`: `print`, `find`, and the BIRD actions `clear`, `refresh`, `resend`.
+    fn bgp_session_command(
+        &mut self,
+        verb: &str,
+        positional: &[String],
+        kv: &BTreeMap<String, String>,
+    ) -> Result<CommandOutput, String> {
+        let live = self.backend.backend_name() != "mock";
+        let mut sessions = if live {
+            openros_routing::live_bird_bgp_sessions()
+        } else {
+            Vec::new()
+        };
+        openros_routing::localize_session_times(&mut sessions, self.system_tz_offset_secs());
+        let row_of = |i: usize, s: &openros_routing::BirdBgpSession| {
+            let mut r = BTreeMap::new();
+            r.insert(".id".to_string(), format!("*{i}"));
+            r.insert("name".into(), s.protocol.clone());
+            r.insert("remote.address".into(), s.neighbor_address.clone());
+            r.insert("remote.as".into(), s.neighbor_as.to_string());
+            r.insert("local.as".into(), s.local_as.to_string());
+            r.insert("state".into(), s.bgp_state.clone());
+            r.insert("since".into(), s.since.clone());
+            r.insert("uptime".into(), s.uptime.clone());
+            r.insert("prefix-count".into(), s.imported_routes.to_string());
+            r
+        };
+        match verb {
+            "print" => {
+                let mut lines = vec![
+                    " #  PROTOCOL          REMOTE-ADDRESS   REMOTE-AS  STATE         UPTIME"
+                        .to_string(),
+                ];
+                let mut rows = Vec::new();
+                for (i, s) in sessions.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<17} {:<16} {:<10} {:<13} {}",
+                        i, s.protocol, s.neighbor_address, s.neighbor_as, s.bgp_state, s.uptime
+                    ));
+                    rows.push(row_of(i, s));
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            "find" => {
+                let rows: Vec<_> = sessions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| row_of(i, s))
+                    .filter(|r| {
+                        kv.iter()
+                            .all(|(k, v)| r.get(k).is_some_and(|have| have == v))
+                    })
+                    .collect();
+                let ids: Vec<&str> = rows.iter().map(|r| r[".id"].as_str()).collect();
+                Ok(CommandOutput {
+                    text: format!("{}\n", ids.join(",")),
+                    rows,
+                })
+            }
+            "clear" | "refresh" | "resend" => {
+                let action = match verb {
+                    "clear" => "restart",
+                    "refresh" => "reload-in",
+                    _ => "reload-out",
+                };
+                let mut wanted: Vec<&str> = kv
+                    .get("numbers")
+                    .into_iter()
+                    .flat_map(|n| n.split(','))
+                    .collect();
+                wanted.extend(positional.iter().flat_map(|p| p.split(',')));
+                let wanted: Vec<&str> = wanted
+                    .into_iter()
+                    .map(str::trim)
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                let mut targets: Vec<usize> = Vec::new();
+                if wanted.is_empty() {
+                    targets.extend(0..sessions.len());
+                }
+                for w in wanted {
+                    let by_number = w
+                        .strip_prefix('*')
+                        .unwrap_or(w)
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|i| *i < sessions.len());
+                    let idx = by_number.or_else(|| {
+                        sessions
+                            .iter()
+                            .position(|s| s.protocol == w || s.description == w)
+                    });
+                    let idx = idx.ok_or_else(|| format!("no such item ({w})"))?;
+                    if !targets.contains(&idx) {
+                        targets.push(idx);
+                    }
+                }
+                for i in targets {
+                    openros_routing::bird_action(action, Some(&sessions[i].protocol))?;
+                }
+                Ok(CommandOutput {
+                    text: String::new(),
+                    rows: Vec::new(),
+                })
+            }
+            other => Err(format!(
+                "unsupported command '{other}' on /routing/bgp/session"
+            )),
+        }
+    }
+
     fn render_help(&self) -> String {
         let mut out = String::new();
         if !self.context.is_empty() {
@@ -11545,6 +11917,8 @@ impl<B: SystemBackend> Engine<B> {
                 if !menu.columns.is_empty() {
                     out.push_str(&format!("  Properties:  {}\n", menu.columns.join(", ")));
                 }
+            } else if let Some(verbs) = openros_model::schema::schema_menu_verbs(&cur) {
+                out.push_str(&format!("  Commands:    {}\n", verbs.join(", ")));
             }
             let prefix = format!("{cur}/");
             let mut sub: Vec<&str> = Vec::new();
@@ -13950,6 +14324,9 @@ fn parse_qos_from_snapshot(
                         dst: r.get("dst").cloned().unwrap_or_default(),
                         max_limit: r.get("max-limit").cloned().unwrap_or_else(|| "0/0".into()),
                         limit_at: r.get("limit-at").cloned().unwrap_or_default(),
+                        burst_limit: r.get("burst-limit").cloned().unwrap_or_default(),
+                        burst_threshold: r.get("burst-threshold").cloned().unwrap_or_default(),
+                        burst_time: r.get("burst-time").cloned().unwrap_or_default(),
                         priority: prio,
                         queue_type: r
                             .get("queue")
@@ -13998,6 +14375,9 @@ fn parse_qos_from_snapshot(
                     dst: String::new(),
                     max_limit,
                     limit_at: String::new(),
+                    burst_limit: String::new(),
+                    burst_threshold: String::new(),
+                    burst_time: String::new(),
                     priority: 8,
                     queue_type: "default-small".into(),
                     disabled: false,
@@ -14026,6 +14406,9 @@ fn parse_qos_from_snapshot(
                             .unwrap_or_default(),
                         max_limit: r.get("max-limit").cloned().unwrap_or_else(|| "0".into()),
                         limit_at: r.get("limit-at").cloned().unwrap_or_default(),
+                        burst_limit: r.get("burst-limit").cloned().unwrap_or_default(),
+                        burst_threshold: r.get("burst-threshold").cloned().unwrap_or_default(),
+                        burst_time: r.get("burst-time").cloned().unwrap_or_default(),
                         priority: prio,
                         queue_type: r
                             .get("queue")
@@ -14043,11 +14426,40 @@ fn parse_qos_from_snapshot(
 
 /// OR-45: Validate all QoS queues and types in a snapshot without touching kernel `tc`.
 pub fn validate_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
+    // Priority/kind are clamped or defaulted while parsing, so check the raw
+    // values here: an out-of-range priority or unknown kind must be rejected
+    // instead of silently shaping with a different value than configured.
+    let tables = &snap.generic_tables;
+    for (table, paired) in [("queue/simple", true), ("queue/tree", false)] {
+        for row in tables.get(table).into_iter().flatten() {
+            if let Some(priority) = row.get("priority") {
+                let parts: Vec<&str> = priority.split('/').collect();
+                let valid = (parts.len() == 1 || (paired && parts.len() == 2))
+                    && parts.iter().all(|p| {
+                        p.trim()
+                            .parse::<u8>()
+                            .map(|v| (1..=8).contains(&v))
+                            .unwrap_or(false)
+                    });
+                if !valid {
+                    return Err(format!("invalid queue priority '{priority}'"));
+                }
+            }
+        }
+    }
+    for row in tables.get("queue/type").into_iter().flatten() {
+        if let Some(kind) = row.get("kind")
+            && openros_qos::QueueKind::parse(kind).is_none()
+        {
+            return Err(format!("invalid queue kind '{kind}'"));
+        }
+    }
     let (simple, tree, types) = parse_qos_from_snapshot(snap);
     openros_qos::validate_qos_config(&simple, &tree, &types)
 }
 
 pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
+    validate_qos_from_snapshot(snap)?;
     let ifaces: Vec<String> = snap
         .interfaces
         .iter()
@@ -14078,12 +14490,113 @@ fn pid_file_alive(path: &str) -> bool {
     pid > 1 && std::path::Path::new(&format!("/proc/{pid}")).exists()
 }
 
+// pppd splits its option and secrets files into words and accepts privileged options from
+// them, so every configured value must stay exactly one word.
+
+/// Quote a value for a pppd option or secrets file.
+fn ppp_quote(value: &str) -> String {
+    format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Whether pppd reads `value` as one literal word without quoting.
+fn is_ppp_word(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('#')
+        && !value
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
+}
+
+/// A numeric pppd option (an `s` suffix is allowed); anything else gives `default`.
+fn ppp_number(row: &BTreeMap<String, String>, key: &str, default: u32) -> u32 {
+    row.get(key)
+        .and_then(|v| v.trim().trim_end_matches('s').parse().ok())
+        .unwrap_or(default)
+}
+
+fn ppp_secret_line(client: &str, server: &str, secret: &str, address: &str) -> String {
+    format!(
+        "{} {server} {} {address}\n",
+        ppp_quote(client),
+        ppp_quote(secret)
+    )
+}
+
+/// Whether a PPPoE client's name and interface can be written to its peer file.
+fn pppoe_client_is_writable(client: &BTreeMap<String, String>) -> bool {
+    is_ppp_word(
+        client
+            .get("name")
+            .map(String::as_str)
+            .unwrap_or("pppoe-out1"),
+    ) && is_ppp_word(
+        client
+            .get("interface")
+            .map(String::as_str)
+            .unwrap_or("ether1"),
+    )
+}
+
+/// Whether a PPPoE server's settings can be handed to rp-pppoe, which builds a shell command
+/// from them: the interface unquoted and the service name between single quotes.
+fn pppoe_server_is_writable(server: &BTreeMap<String, String>) -> bool {
+    let interface = server
+        .get("interface")
+        .map(String::as_str)
+        .unwrap_or("ether1");
+    let service = server
+        .get("service-name")
+        .map(String::as_str)
+        .unwrap_or("service1");
+    validate_safe_object_name("interface", interface).is_ok()
+        && !service.chars().any(|c| c == '\'' || c.is_control())
+}
+
+/// The part of a PPPoE client's peer file that carries configured values.
+fn pppoe_peer_header(client: &BTreeMap<String, String>) -> String {
+    let get = |key: &str, default: &'static str| {
+        client
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or(default)
+            .to_string()
+    };
+    // [F-37] Set explicit kernel `ifname {name}` so firewall/NAT/route rules targeting
+    // the configured PPPoE client name (e.g. `pppoe-out1`) match the interface directly.
+    let mut out = format!(
+        "plugin rp-pppoe.so {}\nifname {}\nuser {}\nnoauth\npersist\nmaxfail 0\nmtu 1492\nmru 1492\n",
+        get("interface", "ether1"),
+        get("name", "pppoe-out1"),
+        ppp_quote(&get("user", "")),
+    );
+    // [F-39] Forward configured PPPoE service-name into rp-pppoe PADI tag
+    let service_name = get("service-name", "");
+    if !service_name.is_empty() {
+        out.push_str(&format!("rp_pppoe_service {}\n", ppp_quote(&service_name)));
+    }
+    out
+}
+
 pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
     let tables = &snap.generic_tables;
-    let clients = tables
+    let mut clients = tables
         .get("interface/pppoe-client")
         .cloned()
         .unwrap_or_default();
+    // A client left out here is treated like a removed one below.
+    clients.retain(|c| {
+        let writable = pppoe_client_is_writable(c);
+        if !writable {
+            eprintln!(
+                "warning: pppoe-client '{}' skipped: name or interface is not a single word",
+                c.get("name")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .escape_debug()
+            );
+        }
+        writable
+    });
     let secrets = tables.get("ppp/secret").cloned().unwrap_or_default();
 
     let _ = std::fs::create_dir_all("/etc/ppp/peers");
@@ -14095,27 +14608,14 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
     let mut pppoe_changed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for c in &clients {
         let name = c.get("name").map(String::as_str).unwrap_or("pppoe-out1");
-        let iface = c.get("interface").map(String::as_str).unwrap_or("ether1");
         let user = c.get("user").map(String::as_str).unwrap_or("");
         let pass = c.get("password").map(String::as_str).unwrap_or("");
         let def_rt = c.get("add-default-route").map(String::as_str) != Some("no");
         let peer_dns = c.get("use-peer-dns").map(String::as_str) != Some("no");
-        let service_name = c
-            .get("service-name")
-            .map(|s| s.replace(['"', '\n', '\r'], ""))
-            .unwrap_or_default();
         if !user.is_empty() {
-            chap.push_str(&format!("\"{user}\" * \"{pass}\" *\n"));
+            chap.push_str(&ppp_secret_line(user, "*", pass, "*"));
         }
-        // [F-37] Set explicit kernel `ifname {name}` so firewall/NAT/route rules targeting
-        // the configured PPPoE client name (e.g. `pppoe-out1`) match the interface directly.
-        let mut peer_cfg = format!(
-            "plugin rp-pppoe.so {iface}\nifname {name}\nuser \"{user}\"\nnoauth\npersist\nmaxfail 0\nmtu 1492\nmru 1492\n"
-        );
-        // [F-39] Forward configured PPPoE service-name into rp-pppoe PADI tag
-        if !service_name.is_empty() {
-            peer_cfg.push_str(&format!("rp_pppoe_service \"{service_name}\"\n"));
-        }
+        let mut peer_cfg = pppoe_peer_header(c);
         if def_rt {
             peer_cfg.push_str("defaultroute\n");
         }
@@ -14171,7 +14671,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             } else {
                 "*"
             };
-            chap.push_str(&format!("\"{u}\" {server_col} \"{p}\" {ip_col}\n"));
+            chap.push_str(&ppp_secret_line(u, server_col, p, ip_col));
         }
     }
     let _ = std::fs::write("/run/openros-chap-secrets", &chap);
@@ -14266,8 +14766,8 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
                 }
             }
         }
-        let mtu = pptp.get("max-mtu").map(String::as_str).unwrap_or("1450");
-        let mru = pptp.get("max-mru").map(String::as_str).unwrap_or("1450");
+        let mtu = ppp_number(pptp, "max-mtu", 1450);
+        let mru = ppp_number(pptp, "max-mru", 1450);
         let auth_methods = pptp
             .get("authentication")
             .map(String::as_str)
@@ -14383,12 +14883,9 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
                 }
             }
         }
-        let mtu = l2tp.get("max-mtu").map(String::as_str).unwrap_or("1450");
-        let mru = l2tp.get("max-mru").map(String::as_str).unwrap_or("1450");
-        let keepalive = l2tp
-            .get("keepalive-timeout")
-            .map(String::as_str)
-            .unwrap_or("30");
+        let mtu = ppp_number(l2tp, "max-mtu", 1450);
+        let mru = ppp_number(l2tp, "max-mru", 1450);
+        let keepalive = ppp_number(l2tp, "keepalive-timeout", 30);
         let auth_methods = l2tp
             .get("authentication")
             .map(String::as_str)
@@ -14521,6 +15018,12 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             if srv.get("disabled").map(String::as_str) == Some("yes") {
                 continue;
             }
+            if !pppoe_server_is_writable(srv) {
+                eprintln!(
+                    "warning: pppoe-server {idx} skipped: interface or service-name cannot be passed on safely"
+                );
+                continue;
+            }
             let iface = srv.get("interface").map(String::as_str).unwrap_or("ether1");
             let svc = srv
                 .get("service-name")
@@ -14532,8 +15035,8 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
                 .unwrap_or("default");
             let (local_ip, remote_ranges, _pool, dns, _enc) =
                 resolve_ppp_profile_network(snap, def_prof);
-            let mtu = srv.get("max-mtu").map(String::as_str).unwrap_or("1480");
-            let mru = srv.get("max-mru").map(String::as_str).unwrap_or("1480");
+            let mtu = ppp_number(srv, "max-mtu", 1480);
+            let mru = ppp_number(srv, "max-mru", 1480);
             let opt_path = format!("/run/openros-pppoesrv-{idx}.options");
             let mut opts = format!(
                 "name openros-pppoe\nrequire-chap\nrequire-mschap-v2\nmtu {mtu}\nmru {mru}\nlcp-echo-interval 10\nlcp-echo-failure 3\nipparam pppoe\n"
@@ -14864,10 +15367,14 @@ fn read_iface_runtime_stats(iface: &str) -> (u64, u64, String) {
 }
 
 fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
-    let mut rows = Vec::new();
     let Ok(text) = std::fs::read_to_string("/proc/net/nf_conntrack") else {
-        return rows;
+        return Vec::new();
     };
+    parse_kernel_conntrack(&text)
+}
+
+fn parse_kernel_conntrack(text: &str) -> Vec<BTreeMap<String, String>> {
+    let mut rows = Vec::new();
     for line in text.lines().take(200) {
         let toks: Vec<&str> = line.split_whitespace().collect();
         if toks.len() < 6 {
@@ -14879,37 +15386,85 @@ fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
         let mut dst_ip = "";
         let mut sport = "";
         let mut dport = "";
+        let mut reply_src_ip = "";
+        let mut reply_dst_ip = "";
+        let mut reply_sport = "";
+        let mut reply_dport = "";
+        let mut icmp_id = "";
+        let mut orig_packets: u64 = 0;
+        let mut orig_bytes: u64 = 0;
+        let mut repl_packets: u64 = 0;
+        let mut repl_bytes: u64 = 0;
+        let mut tuple_idx = 0u8; // 0 = original tuple, 1 = reply tuple
         let mut state = "";
         for &t in &toks[5..] {
-            if let Some(v) = t.strip_prefix("src=")
-                && src_ip.is_empty()
+            if let Some(v) = t.strip_prefix("src=") {
+                if tuple_idx == 0 && src_ip.is_empty() {
+                    src_ip = v;
+                } else if tuple_idx == 0 {
+                    tuple_idx = 1;
+                    reply_src_ip = v;
+                } else if reply_src_ip.is_empty() {
+                    reply_src_ip = v;
+                }
+            } else if let Some(v) = t.strip_prefix("dst=") {
+                if tuple_idx == 0 && dst_ip.is_empty() {
+                    dst_ip = v;
+                } else if tuple_idx == 0 {
+                    tuple_idx = 1;
+                    reply_dst_ip = v;
+                } else if reply_dst_ip.is_empty() {
+                    reply_dst_ip = v;
+                }
+            } else if let Some(v) = t.strip_prefix("sport=") {
+                if tuple_idx == 0 && sport.is_empty() {
+                    sport = v;
+                } else if tuple_idx == 0 {
+                    tuple_idx = 1;
+                    reply_sport = v;
+                } else if reply_sport.is_empty() {
+                    reply_sport = v;
+                }
+            } else if let Some(v) = t.strip_prefix("dport=") {
+                if tuple_idx == 0 && dport.is_empty() {
+                    dport = v;
+                } else if tuple_idx == 0 {
+                    tuple_idx = 1;
+                    reply_dport = v;
+                } else if reply_dport.is_empty() {
+                    reply_dport = v;
+                }
+            } else if let Some(v) = t.strip_prefix("packets=") {
+                if tuple_idx == 0 {
+                    orig_packets = v.parse().unwrap_or(0);
+                } else {
+                    repl_packets = v.parse().unwrap_or(0);
+                }
+            } else if let Some(v) = t.strip_prefix("bytes=") {
+                if tuple_idx == 0 {
+                    orig_bytes = v.parse().unwrap_or(0);
+                } else {
+                    repl_bytes = v.parse().unwrap_or(0);
+                }
+            } else if let Some(v) = t.strip_prefix("id=")
+                && icmp_id.is_empty()
             {
-                src_ip = v;
-            } else if let Some(v) = t.strip_prefix("dst=")
-                && dst_ip.is_empty()
-            {
-                dst_ip = v;
-            } else if let Some(v) = t.strip_prefix("sport=")
-                && sport.is_empty()
-            {
-                sport = v;
-            } else if let Some(v) = t.strip_prefix("dport=")
-                && dport.is_empty()
-            {
-                dport = v;
-            } else if matches!(
-                t,
-                "ESTABLISHED"
-                    | "SYN_SENT"
-                    | "SYN_RECV"
-                    | "TIME_WAIT"
-                    | "CLOSE_WAIT"
-                    | "FIN_WAIT"
-                    | "UNREPLIED"
-                    | "ASSURED"
-            ) && state.is_empty()
-            {
-                state = t;
+                icmp_id = v;
+            } else {
+                let st = t.trim_matches(['[', ']']);
+                if matches!(
+                    st,
+                    "ESTABLISHED"
+                        | "SYN_SENT"
+                        | "SYN_RECV"
+                        | "TIME_WAIT"
+                        | "CLOSE_WAIT"
+                        | "FIN_WAIT"
+                        | "UNREPLIED"
+                ) && state.is_empty()
+                {
+                    state = st;
+                }
             }
         }
         let mut row = BTreeMap::new();
@@ -14930,6 +15485,33 @@ fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
                 format!("{dst_ip}:{dport}")
             },
         );
+        if !reply_src_ip.is_empty() {
+            row.insert(
+                "reply-src-address".into(),
+                if reply_sport.is_empty() {
+                    reply_src_ip.into()
+                } else {
+                    format!("{reply_src_ip}:{reply_sport}")
+                },
+            );
+        }
+        if !reply_dst_ip.is_empty() {
+            row.insert(
+                "reply-dst-address".into(),
+                if reply_dport.is_empty() {
+                    reply_dst_ip.into()
+                } else {
+                    format!("{reply_dst_ip}:{reply_dport}")
+                },
+            );
+        }
+        if !icmp_id.is_empty() {
+            row.insert("icmp-id".into(), icmp_id.into());
+        }
+        row.insert("orig-packets".into(), orig_packets.to_string());
+        row.insert("orig-bytes".into(), orig_bytes.to_string());
+        row.insert("repl-packets".into(), repl_packets.to_string());
+        row.insert("repl-bytes".into(), repl_bytes.to_string());
         row.insert(
             "state".into(),
             if state.is_empty() { "active" } else { state }.into(),
@@ -14938,6 +15520,45 @@ fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
         rows.push(row);
     }
     rows
+}
+
+#[cfg(test)]
+mod conntrack_parse_tests {
+    use super::parse_kernel_conntrack;
+
+    #[test]
+    fn parses_orig_and_reply_counters() {
+        let text = "\
+ipv4     2 udp      17 29 src=172.18.0.3 dst=8.8.8.8 sport=36798 dport=53 packets=2 bytes=166 src=8.8.8.8 dst=172.18.0.3 sport=53 dport=36798 packets=1 bytes=40 mark=0 zone=0 use=2
+ipv4     2 icmp     1 29 src=192.168.44.2 dst=192.168.44.1 type=8 code=0 id=114 packets=60 bytes=3240 src=192.168.44.1 dst=192.168.44.2 type=0 code=0 id=114 packets=60 bytes=3240 mark=0 zone=0 use=2
+";
+        let rows = parse_kernel_conntrack(text);
+        assert_eq!(rows.len(), 2);
+        let r = &rows[0];
+        assert_eq!(r.get("protocol").map(String::as_str), Some("udp"));
+        assert_eq!(r.get("orig-bytes").map(String::as_str), Some("166"));
+        assert_eq!(r.get("repl-bytes").map(String::as_str), Some("40"));
+        assert_eq!(r.get("orig-packets").map(String::as_str), Some("2"));
+        assert_eq!(r.get("repl-packets").map(String::as_str), Some("1"));
+        assert_eq!(
+            r.get("reply-src-address").map(String::as_str),
+            Some("8.8.8.8:53")
+        );
+        assert_eq!(
+            r.get("reply-dst-address").map(String::as_str),
+            Some("172.18.0.3:36798")
+        );
+        assert_eq!(r.get("state").map(String::as_str), Some("active"));
+        let icmp = &rows[1];
+        assert_eq!(icmp.get("protocol").map(String::as_str), Some("icmp"));
+        assert_eq!(icmp.get("icmp-id").map(String::as_str), Some("114"));
+        assert_eq!(icmp.get("orig-bytes").map(String::as_str), Some("3240"));
+        assert_eq!(icmp.get("repl-bytes").map(String::as_str), Some("3240"));
+        assert_eq!(
+            icmp.get("reply-src-address").map(String::as_str),
+            Some("192.168.44.1")
+        );
+    }
 }
 
 fn read_wg_peer_dump() -> BTreeMap<(String, String), (String, u64, u64, u64)> {
@@ -15731,6 +16352,22 @@ pub fn validate_no_control_chars(key: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `/etc/ppp/accel-chap-secrets` is a plain space-delimited, one-line-per-user file
+/// (`render_accel_chap_secrets` in `accel_ppp.rs`) with no quoting support at all: `name` and
+/// `password` from `ppp/secret` go into it as bare, unescaped columns. A newline in either field
+/// starts a brand new, fully attacker-controlled chap-secrets line (a rogue PPPoE account, with
+/// its own username/secret/static-IP); a literal space shifts column boundaries within the same
+/// line. Reachable with plain `Policy::Write` via `/ppp secret add`/`set` -- no special gate.
+fn validate_chap_secrets_field(key: &str, val: &str) -> Result<(), String> {
+    validate_no_control_chars(key, val)?;
+    if val.contains(' ') {
+        return Err(format!(
+            "parameter '{key}' cannot contain spaces (accel-ppp chap-secrets has no quoting)"
+        ));
+    }
+    Ok(())
+}
+
 /// Returns true if `key` legitimately accepts multi-line text (scripts, notes, PEM certs, raw configs).
 pub fn is_multiline_allowed_key(key: &str) -> bool {
     matches!(
@@ -15806,6 +16443,36 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
             validate_no_control_chars(k, v)?;
         }
     }
+    // [security] `("user", "add"/"set")` in the CLI calls `openros_auth::validate_username`
+    // directly before ever touching the backend, but that path writes via
+    // `self.backend.add_generic(...)` -- the raw backend method, bypassing this function
+    // entirely. `add_generic_entry`/`set_generic_entry` (what `PUT/PATCH /rest/generic/user`
+    // calls) go through `validate_generic_fields` instead, which never ran this check, so a
+    // `name` containing e.g. `:`/`/` (not a control character, so the generic check above
+    // doesn't catch it either) passed the generic-REST path straight through. That name is
+    // later formatted verbatim into a real `/etc/passwd` line
+    // (`"{name}:x:{uid}:1000:OpenROS User:{home_dir}:/bin/openrosd-ssh-shell"`), so an
+    // attacker-controlled `:` there splits into extra passwd fields -- UID, GID, home
+    // directory, login shell -- of the attacker's own choosing, on the real OS, not just
+    // inside the application's own RBAC model.
+    if table == "user"
+        && let Some(name) = fields.get("name")
+    {
+        openros_auth::validate_username(name)?;
+    }
+    // [security] `("ppp/secret", "add"/"set")` in the CLI now validates `name`/`password` via
+    // `validate_chap_secrets_field`, but like the `"user"` case above, that happens in the CLI
+    // dispatch arm, not here -- so `add_generic_entry`/`set_generic_entry` (what
+    // `PUT/PATCH /rest/generic/ppp/secret` calls) need the same check explicitly, since a plain
+    // space (not a control character) in either field still shifts columns in the space-
+    // delimited, unquoted `accel-chap-secrets` line format.
+    if table == "ppp/secret" {
+        for key in ["name", "password"] {
+            if let Some(v) = fields.get(key) {
+                validate_chap_secrets_field(key, v)?;
+            }
+        }
+    }
     if matches!(
         table,
         "certificate"
@@ -15820,6 +16487,9 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
     ) && let Some(name) = fields.get("name").filter(|n| !n.is_empty())
     {
         validate_safe_object_name(table, name)?;
+    }
+    if table == "tool/proxy-lb" || table.starts_with("tool/proxy-lb/") {
+        proxy_lb::validate_fields(fields)?;
     }
     if table == "container/mounts"
         && let Some(src) = fields.get("src").filter(|s| !s.is_empty())
@@ -16136,8 +16806,153 @@ pub fn system_software_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ppp_row(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// Split a line the way pppd reads words: blanks separate, quotes group, `\` escapes.
+    fn pppd_words(line: &str) -> Vec<String> {
+        let (mut words, mut word, mut quoted, mut open) = (Vec::new(), String::new(), false, false);
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    word.extend(chars.next());
+                    open = true;
+                }
+                '"' => {
+                    quoted = !quoted;
+                    open = true;
+                }
+                c if c.is_whitespace() && !quoted => {
+                    if open {
+                        words.push(std::mem::take(&mut word));
+                    }
+                    open = false;
+                }
+                c => {
+                    word.push(c);
+                    open = true;
+                }
+            }
+        }
+        if open {
+            words.push(word);
+        }
+        words
+    }
+
+    #[test]
+    fn ppp_values_stay_single_words() {
+        for value in [
+            "plain",
+            "with space",
+            "say \"hi\"",
+            "back\\slash\\",
+            "#hash # inside",
+            "a\" * -- x \"",
+        ] {
+            assert_eq!(
+                pppd_words(&ppp_secret_line(value, "*", value, "*")),
+                [value, "*", value, "*"],
+                "{value:?}"
+            );
+            let header = pppoe_peer_header(&ppp_row(&[("user", value), ("service-name", value)]));
+            for key in ["user ", "rp_pppoe_service "] {
+                let line = header.lines().find(|l| l.starts_with(key)).unwrap();
+                assert_eq!(pppd_words(line), [key.trim_end(), value], "{value:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn pppoe_server_values_cannot_leave_their_quoting() {
+        assert!(pppoe_server_is_writable(&ppp_row(&[
+            ("interface", "ether1.100"),
+            ("service-name", "My ISP \"fast\" $5; #1"),
+        ])));
+        for (key, bad) in [
+            ("service-name", "a'b"),
+            ("service-name", "a\nb"),
+            ("interface", "eth0;x"),
+            ("interface", "eth0 x"),
+            ("interface", "$(x)"),
+        ] {
+            assert!(
+                !pppoe_server_is_writable(&ppp_row(&[(key, bad)])),
+                "{key}={bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ppp_unquoted_values_cannot_add_options() {
+        assert!(pppoe_client_is_writable(&ppp_row(&[
+            ("name", "pppoe-out1"),
+            ("interface", "ether1.100"),
+        ])));
+        for bad in ["ether1 debug", "ether1\tdebug", "#x", "a\"b", "a\\", ""] {
+            for key in ["name", "interface"] {
+                assert!(
+                    !pppoe_client_is_writable(&ppp_row(&[(key, bad)])),
+                    "{key}={bad:?}"
+                );
+            }
+        }
+        let row = ppp_row(&[
+            ("max-mtu", "1400"),
+            ("max-mru", "1400 debug"),
+            ("keepalive-timeout", "20s"),
+        ]);
+        assert_eq!(ppp_number(&row, "max-mtu", 1450), 1400);
+        assert_eq!(ppp_number(&row, "max-mru", 1450), 1450);
+        assert_eq!(ppp_number(&row, "keepalive-timeout", 30), 20);
+    }
     use openros_sys::MockBackend;
     use openros_sys::ethtool_sfp::SfpDiagnostics;
+
+    #[test]
+    fn bgp_session_commands_resolve_and_fail_cleanly_without_bird() {
+        let mut engine = Engine::new(MockBackend::new());
+        // `print` works, with the UPTIME header, and `find` returns no ids.
+        let out = engine
+            .execute("/routing/bgp/session print", "admin")
+            .unwrap();
+        assert!(out.text.contains("UPTIME"), "{}", out.text);
+        assert!(out.rows.is_empty());
+        let found = engine
+            .execute("/routing/bgp/session find state=established", "admin")
+            .unwrap();
+        assert_eq!(found.text.trim(), "");
+        // Actions on all sessions are a no-op when there is none; a named one does not exist.
+        for verb in ["clear", "refresh", "resend"] {
+            let all = engine
+                .execute(&format!("/routing/bgp/session {verb}"), "admin")
+                .unwrap();
+            assert!(all.text.is_empty(), "{verb}: {}", all.text);
+            let err = engine
+                .execute(&format!("/routing/bgp/session {verb} bgp1"), "admin")
+                .unwrap_err();
+            assert!(err.contains("no such item (bgp1)"), "{verb}: {err}");
+        }
+        // Verbs RouterOS lists but BIRD 3 cannot do are refused, not silently ignored.
+        assert!(
+            engine
+                .execute("/routing/bgp/session stop", "admin")
+                .is_err()
+        );
+        // The `?` help names the commands that work.
+        engine.execute("/routing/bgp/session", "admin").unwrap();
+        let help = engine.execute("?", "admin").unwrap().text;
+        assert!(
+            help.contains("print, find, clear, refresh, resend"),
+            "{help}"
+        );
+    }
 
     #[test]
     fn abbreviated_commands_and_safe_mode_rollback() {
@@ -17496,6 +18311,122 @@ mod tests {
     }
 
     #[test]
+    fn queue_burst_add_set_validation() {
+        let mut engine = Engine::new(MockBackend::new());
+        // Full RouterOS burst shape is accepted and stored.
+        engine
+            .execute(
+                "/queue simple add name=burstq target=192.168.88.0/24 max-limit=5M/5M burst-limit=8M/8M burst-threshold=4M/4M burst-time=10s/10s",
+                "admin",
+            )
+            .unwrap();
+        let rows = engine.backend().list_generic("queue/simple");
+        let row = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("burstq"))
+            .unwrap();
+        assert_eq!(row.get("burst-limit").map(String::as_str), Some("8M/8M"));
+        assert_eq!(row.get("burst-time").map(String::as_str), Some("10s/10s"));
+
+        // burst-limit without burst-time / burst-threshold traps.
+        assert!(engine
+            .execute(
+                "/queue simple add name=bad1 target=192.168.88.0/24 max-limit=5M/5M burst-limit=8M/8M burst-threshold=4M/4M",
+                "admin",
+            )
+            .is_err());
+        assert!(engine
+            .execute(
+                "/queue simple add name=bad2 target=192.168.88.0/24 max-limit=5M/5M burst-limit=8M/8M burst-time=10s/10s",
+                "admin",
+            )
+            .is_err());
+        // Threshold above max-limit and burst-limit not above max-limit trap.
+        assert!(engine
+            .execute(
+                "/queue simple add name=bad3 target=192.168.88.0/24 max-limit=5M/5M burst-limit=8M/8M burst-threshold=6M/6M burst-time=10s/10s",
+                "admin",
+            )
+            .is_err());
+        assert!(engine
+            .execute(
+                "/queue simple add name=bad4 target=192.168.88.0/24 max-limit=5M/5M burst-limit=5M/5M burst-threshold=4M/4M burst-time=10s/10s",
+                "admin",
+            )
+            .is_err());
+
+        // Plain queue gets RouterOS burst defaults; setting burst-limit
+        // alone on it traps (no burst-time yet), setting all three works,
+        // and lowering max-limit below the threshold traps.
+        engine
+            .execute(
+                "/queue simple add name=plain target=192.168.89.0/24 max-limit=2M/2M",
+                "admin",
+            )
+            .unwrap();
+        let rows = engine.backend().list_generic("queue/simple");
+        let plain = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("plain"))
+            .unwrap();
+        assert_eq!(plain.get("burst-limit").map(String::as_str), Some("0/0"));
+        assert_eq!(plain.get("burst-time").map(String::as_str), Some("0s/0s"));
+        assert!(
+            engine
+                .execute("/queue simple set plain burst-limit=8M/8M", "admin")
+                .is_err()
+        );
+        engine
+            .execute(
+                "/queue simple set plain burst-limit=8M/8M burst-threshold=2M/2M burst-time=8s/8s",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            engine
+                .execute("/queue simple set plain max-limit=1M/1M", "admin")
+                .is_err()
+        );
+
+        // Queue tree burst works on a leaf; a burst parent cannot gain
+        // children and a parent with children cannot gain burst.
+        engine
+            .execute(
+                "/queue tree add name=tleaf parent=global packet-mark=m1 max-limit=2M burst-limit=8M burst-threshold=1500k burst-time=8s",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            engine
+                .execute(
+                    "/queue tree add name=tchild parent=tleaf packet-mark=m2 max-limit=1M",
+                    "admin",
+                )
+                .is_err()
+        );
+        engine
+            .execute(
+                "/queue tree add name=tparent parent=global max-limit=10M",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/queue tree add name=tkid parent=tparent packet-mark=m3 max-limit=1M",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            engine
+                .execute(
+                    "/queue tree set tparent burst-limit=20M burst-threshold=10M burst-time=8s",
+                    "admin",
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
     fn firewall_queue_upload_mark_matches_qos_fwmark_cross_crate() {
         use openros_sys::SystemBackend;
         let mut backend = MockBackend::new();
@@ -17510,6 +18441,66 @@ mod tests {
             openros_qos::simple_queue_upload_fwmark(0)
         );
         assert!(nft.contains(&expected), "missing {expected} in nft output");
+    }
+
+    #[test]
+    fn queue_print_exposes_routeros_stats_counters() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/queue simple add name=client target=192.168.88.10/32 max-limit=2M/2M",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/queue tree add name=tree1 parent=global packet-mark=mark1 max-limit=2M",
+                "admin",
+            )
+            .unwrap();
+        let out = engine
+            .execute("/queue simple print stats", "admin")
+            .unwrap();
+        assert_eq!(out.rows.len(), 1);
+        let r = &out.rows[0];
+        // Mock backend has no tc dataplane: counters present as zero, never missing.
+        for (k, v) in [
+            ("bytes", "0/0"),
+            ("packets", "0/0"),
+            ("dropped", "0/0"),
+            ("rate", "0/0"),
+            ("packet-rate", "0/0"),
+            ("queued-bytes", "0/0"),
+            ("queued-packets", "0/0"),
+            ("total-bytes", "0"),
+            ("total-packets", "0"),
+            ("total-dropped", "0"),
+            ("total-rate", "0"),
+            ("total-packet-rate", "0"),
+            ("total-queued-bytes", "0"),
+            ("total-queued-packets", "0"),
+        ] {
+            assert_eq!(r.get(k).map(String::as_str), Some(v), "missing {k}");
+            assert!(out.text.contains(&format!("{k}={v}")), "text missing {k}");
+        }
+        let out = engine.execute("/queue tree print stats", "admin").unwrap();
+        assert_eq!(out.rows.len(), 1);
+        let r = &out.rows[0];
+        for k in [
+            "bytes",
+            "packets",
+            "dropped",
+            "rate",
+            "packet-rate",
+            "queued-bytes",
+            "queued-packets",
+        ] {
+            assert_eq!(r.get(k).map(String::as_str), Some("0"), "missing {k}");
+        }
+        // Counters are read-only runtime state: they must not leak into /export.
+        let exported = engine.export_all();
+        assert!(!exported.contains("queued-bytes"), "export leaked counters");
+        assert!(!exported.contains("total-bytes"), "export leaked counters");
     }
 
     #[test]
@@ -17882,6 +18873,83 @@ mod tests {
     }
 
     #[test]
+    fn two_bad_firewall_entries_can_be_removed_one_by_one() {
+        let mut engine = Engine::new(MockBackend::new());
+        let bad = BTreeMap::from([("src-address".to_string(), "bad".to_string())]);
+        for (table, chain) in [("filter", "forward"), ("nat", "srcnat")] {
+            engine
+                .backend_mut()
+                .add_firewall_rule(
+                    table,
+                    chain.into(),
+                    "accept".into(),
+                    bad.clone(),
+                    String::new(),
+                )
+                .unwrap();
+        }
+
+        let out = engine
+            .execute("/ip firewall filter remove numbers=0", "admin")
+            .unwrap();
+        assert!(out.text.contains("still skipped"), "{}", out.text);
+        let log = engine.execute("/log print", "admin").unwrap().text;
+        assert!(log.contains("skipped invalid nat"), "{log}");
+        let out = engine
+            .execute("/ip firewall nat remove numbers=0", "admin")
+            .unwrap();
+        assert!(!out.text.contains("warning"), "{}", out.text);
+        assert!(openros_firewall::render_nftables(&engine.backend().snapshot()).is_ok());
+
+        // A working ruleset still rejects a bad change.
+        assert!(
+            engine
+                .execute(
+                    "/ip firewall filter add chain=input src-address=bad",
+                    "admin"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn removed_rule_leaves_the_ruleset_while_another_entry_is_invalid() {
+        let mut engine = Engine::new(MockBackend::new());
+        for (key, value) in [("src-address", "bad"), ("dst-port", "1111")] {
+            let params = BTreeMap::from([
+                ("protocol".to_string(), "tcp".to_string()),
+                (key.to_string(), value.to_string()),
+            ]);
+            engine
+                .backend_mut()
+                .add_firewall_rule(
+                    "filter",
+                    "input".into(),
+                    "accept".into(),
+                    params,
+                    String::new(),
+                )
+                .unwrap();
+        }
+        let ruleset = |engine: &Engine<MockBackend>| {
+            openros_firewall::render_nftables_resilient(&engine.backend().snapshot())
+                .unwrap()
+                .0
+        };
+        assert!(ruleset(&engine).contains("1111"));
+        let index = engine.backend().list_firewall_rules("filter").len() - 1;
+
+        let out = engine
+            .execute(
+                &format!("/ip firewall filter remove numbers={index}"),
+                "admin",
+            )
+            .unwrap();
+        assert!(out.text.contains("still skipped"), "{}", out.text);
+        assert!(!ruleset(&engine).contains("1111"));
+    }
+
+    #[test]
     fn ppp_secret_set_rejects_invalid_service() {
         let mut engine = Engine::new(MockBackend::new());
         engine
@@ -17903,6 +18971,44 @@ mod tests {
             .unwrap();
         let rows = engine.backend().list_generic("ppp/secret");
         assert_eq!(rows[0].get("service").map(String::as_str), Some("l2tp"));
+    }
+
+    #[test]
+    fn queue_set_rejects_invalid_priority_and_kind() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/queue simple add name=q1 target=10.1.1.1/32 max-limit=5M/5M priority=3/3",
+                "admin",
+            )
+            .unwrap();
+        for bad in ["priority=99", "priority=banana", "priority=3/99"] {
+            assert!(
+                engine
+                    .execute(&format!("/queue simple set 0 {bad}"), "admin")
+                    .is_err(),
+                "invalid {bad} must be rejected on set"
+            );
+        }
+        let rows = engine.backend().list_generic("queue/simple");
+        assert_eq!(rows[0].get("priority").map(String::as_str), Some("3/3"));
+
+        engine
+            .execute("/queue type add name=t1 kind=pfifo", "admin")
+            .unwrap();
+        let types = engine.backend().list_generic("queue/type");
+        let idx = types
+            .iter()
+            .position(|r| r.get("name").map(String::as_str) == Some("t1"))
+            .unwrap();
+        assert!(
+            engine
+                .execute(&format!("/queue type set {idx} kind=banana"), "admin")
+                .is_err(),
+            "invalid queue kind must be rejected on set"
+        );
+        let types = engine.backend().list_generic("queue/type");
+        assert_eq!(types[idx].get("kind").map(String::as_str), Some("pfifo"));
     }
 
     #[test]
@@ -18023,5 +19129,114 @@ mod tests {
             .map(|r| r.params.get("dst-port").cloned().unwrap_or_default())
             .collect();
         assert_eq!(ports, vec!["4", "5", "1", "2", "3"]);
+    }
+
+    #[test]
+    fn generic_rest_user_add_set_reject_passwd_breaking_usernames() {
+        // `("user", "add"/"set")` in the CLI calls `openros_auth::validate_username` directly,
+        // but writes via `self.backend.add_generic(...)` -- bypassing `validate_generic_fields`
+        // entirely. `add_generic_entry`/`set_generic_entry` (what `PUT/PATCH
+        // /rest/generic/user` calls) go through `validate_generic_fields` instead, which never
+        // ran this check. The username later gets formatted verbatim into a real `/etc/passwd`
+        // line, so an unchecked `:` splits into extra passwd fields (UID, GID, home directory,
+        // login shell) of an attacker's own choosing.
+        let mut engine = Engine::new(MockBackend::new());
+        let mut fields = BTreeMap::new();
+        fields.insert("name".into(), "evil:0:0::/root:/bin/sh".into());
+        fields.insert("group".into(), "full".into());
+        fields.insert("password".into(), "x".into());
+        let err = engine
+            .add_generic_entry("user", fields)
+            .expect_err("a username containing ':' must be rejected, not stored verbatim");
+        assert!(err.contains("invalid username"), "got: {err}");
+        assert!(
+            !engine
+                .backend()
+                .list_generic("user")
+                .iter()
+                .any(|u| u.get("name").is_some_and(|n| n.contains(':'))),
+            "no user row with a colon in its name may ever be persisted"
+        );
+
+        // A legitimate username still works normally through the same generic-REST path.
+        let mut ok_fields = BTreeMap::new();
+        ok_fields.insert("name".into(), "noc".into());
+        ok_fields.insert("group".into(), "write".into());
+        ok_fields.insert("password".into(), "NocPass123".into());
+        assert!(engine.add_generic_entry("user", ok_fields).is_ok());
+
+        // `set_generic_entry` (PATCH) is covered by the same check, via a rename attempt.
+        let uid = engine
+            .backend()
+            .list_generic("user")
+            .into_iter()
+            .find(|u| u.get("name").map(String::as_str) == Some("noc"))
+            .and_then(|u| u.get(".id").cloned())
+            .unwrap();
+        let mut rename = BTreeMap::new();
+        rename.insert("name".into(), "noc:0:0::/root:/bin/sh".into());
+        assert!(engine.set_generic_entry("user", &uid, rename).is_err());
+    }
+
+    #[test]
+    fn ppp_secret_rejects_chap_secrets_line_injection_via_cli_and_generic_rest() {
+        // `render_accel_chap_secrets` (accel_ppp.rs) writes `name`/`password` verbatim into
+        // `/etc/ppp/accel-chap-secrets`, a plain space-delimited, one-line-per-user file with
+        // no quoting support. A `name` containing a newline followed by a full, valid
+        // chap-secrets line creates a brand new, fully attacker-controlled PPPoE account
+        // (its own username, secret, and static IP) the moment the config is regenerated.
+        // Reachable with plain Policy::Write via `/ppp secret add`/`set` -- no special gate.
+        let mut engine = Engine::new(MockBackend::new());
+
+        // CLI path (engine.execute) -- used to call self.backend.add_generic(...) directly,
+        // bypassing even the baseline control-character check.
+        let err = engine
+            .execute(
+                "/ppp secret add name=\"victim\nattacker * rogue-secret 10.0.0.99\" password=x",
+                "admin",
+            )
+            .expect_err("a newline-carrying secret name must be rejected, not stored verbatim");
+        assert!(err.contains("newline"), "got: {err}");
+        assert!(engine.backend().list_generic("ppp/secret").is_empty());
+
+        // A plain space (no newline at all) must also be rejected -- the format has no quoting,
+        // so a space in `name` still shifts every column after it on the same line.
+        let err = engine
+            .execute("/ppp secret add name=\"vic tim\" password=x", "admin")
+            .expect_err("a space in the secret name must be rejected too");
+        assert!(err.contains("space"), "got: {err}");
+
+        // Same two checks again via the generic-REST path (add_generic_entry), which is a
+        // separate code path from the CLI dispatch arm above.
+        let mut evil_name = BTreeMap::new();
+        evil_name.insert(
+            "name".into(),
+            "victim\nattacker * rogue-secret 10.0.0.99".into(),
+        );
+        evil_name.insert("password".into(), "x".into());
+        assert!(engine.add_generic_entry("ppp/secret", evil_name).is_err());
+
+        let mut evil_password = BTreeMap::new();
+        evil_password.insert("name".into(), "vic".into());
+        evil_password.insert("password".into(), "has space".into());
+        assert!(
+            engine
+                .add_generic_entry("ppp/secret", evil_password)
+                .is_err()
+        );
+
+        // A legitimate secret still works normally through both paths.
+        assert!(
+            engine
+                .execute(
+                    "/ppp secret add name=normaluser password=NormalPass123",
+                    "admin"
+                )
+                .is_ok()
+        );
+        let mut ok_fields = BTreeMap::new();
+        ok_fields.insert("name".into(), "normaluser2".into());
+        ok_fields.insert("password".into(), "NormalPass123".into());
+        assert!(engine.add_generic_entry("ppp/secret", ok_fields).is_ok());
     }
 }

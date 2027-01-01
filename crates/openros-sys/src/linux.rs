@@ -204,6 +204,27 @@ pub(crate) fn classify_route_protocol(proto: u8) -> (&'static str, bool) {
     }
 }
 
+/// `true` if some *other* active (non-disabled) route already claims the same
+/// `(dst_address, distance)` pair as the one about to be created/edited. `exclude_id`, when
+/// set, is the id of the route being edited (via `set`), so it never collides with itself.
+/// Shared by `add_route` and `set_route` so both enforce the same RouterOS-style invariant:
+/// two active routes may never silently overwrite each other in the Linux FIB by sharing a
+/// destination and metric.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn route_collides(
+    routes: &[crate::RouteRecord],
+    exclude_id: Option<&str>,
+    dst: &str,
+    distance: u8,
+) -> bool {
+    routes.iter().any(|r| {
+        Some(r.id.as_str()) != exclude_id
+            && !r.disabled
+            && r.dst_address == dst
+            && r.distance == distance
+    })
+}
+
 /// Merge saved IPv4 address records with the addresses currently present in the kernel.
 ///
 /// `kernel_addrs` holds `(interface, cidr, peer)` tuples. Saved records keep their order and
@@ -271,6 +292,7 @@ pub(crate) fn merge_ipv4_records(
 
 #[cfg(target_os = "linux")]
 pub mod native {
+    use super::route_collides;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -1905,12 +1927,7 @@ pub mod native {
         ) -> Result<String, String> {
             // [E-05] Reject duplicate active (dst-address, distance) so routes never silently
             // overwrite each other in the Linux FIB.
-            if self
-                .shadow
-                .list_routes()
-                .iter()
-                .any(|r| !r.disabled && r.dst_address == dst && r.distance == distance)
-            {
+            if route_collides(&self.shadow.list_routes(), None, &dst, distance) {
                 return Err(format!(
                     "route for '{dst}' with distance {distance} already exists; use a different distance for failover"
                 ));
@@ -1940,6 +1957,18 @@ pub mod native {
             let new_gw = gateway.clone().unwrap_or_else(|| old.gateway.clone());
             let new_dist = distance.unwrap_or(old.distance);
             let new_dis = disabled.unwrap_or(old.disabled);
+
+            // [idpanyoet #46] Apply the same duplicate-route guard `add_route` already has
+            // ([E-05]): editing `dst-address`/`distance` via `set` must not let two active
+            // routes collide on the same (dst-address, distance) pair either -- `add` already
+            // refuses to create that collision directly, but `set` used to let you reach the
+            // exact same state by editing an existing, non-colliding route into one, silently
+            // leaving two entries that overwrite each other in the kernel FIB.
+            if !new_dis && route_collides(&live, Some(&old.id), &new_dst, new_dist) {
+                return Err(format!(
+                    "route for '{new_dst}' with distance {new_dist} already exists; use a different distance for failover"
+                ));
+            }
 
             if !old.disabled {
                 self.del_kernel_route_v4(&old.dst_address, &old.gateway);
@@ -4481,7 +4510,7 @@ exit 0
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{MockBackend, SystemBackend};
+    use crate::{MockBackend, RouteRecord, SystemBackend};
 
     fn addr_rec(id: &str, address: &str, dynamic: bool) -> crate::IpAddressRecord {
         crate::IpAddressRecord {
@@ -4513,6 +4542,48 @@ mod tests {
         let ids: std::collections::BTreeSet<_> = merged.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids.len(), 3, "ids must be unique: {merged:?}");
         assert_eq!(merged[0].id, "*D1", "first saved id is preserved");
+    }
+
+    fn route_rec(id: &str, dst: &str, distance: u8, disabled: bool) -> RouteRecord {
+        RouteRecord {
+            id: id.into(),
+            dst_address: dst.into(),
+            gateway: "1.1.1.1".into(),
+            interface: String::new(),
+            distance,
+            blackhole: false,
+            dynamic: false,
+            protocol: String::new(),
+            disabled,
+            comment: String::new(),
+        }
+    }
+
+    #[test]
+    fn route_collision_guard_covers_add_and_set_the_same_way() {
+        // `add_route` already refused to create two active routes sharing (dst, distance)
+        // ([E-05]) -- `set_route` used to have no equivalent check, so editing an existing
+        // route's `distance`/`dst-address` could reach the exact same colliding state `add`
+        // was designed to prevent, silently leaving two routes that overwrite each other in the
+        // Linux FIB.
+        let routes = vec![
+            route_rec("*1", "10.0.0.0/24", 1, false),
+            route_rec("*2", "10.0.0.0/24", 2, false),
+            route_rec("*3", "10.0.0.0/24", 3, true), // disabled: never collides
+        ];
+
+        // add_route's case: no `exclude_id`, a brand new route colliding with *1.
+        assert!(route_collides(&routes, None, "10.0.0.0/24", 1));
+        // A genuinely new distance does not collide.
+        assert!(!route_collides(&routes, None, "10.0.0.0/24", 4));
+
+        // set_route's case: editing *2's distance to 1 would collide with *1.
+        assert!(route_collides(&routes, Some("*2"), "10.0.0.0/24", 1));
+        // Editing *1 itself (same id excluded) to its own current (dst, distance) is not a
+        // collision -- a no-op edit must not lock you out of your own route.
+        assert!(!route_collides(&routes, Some("*1"), "10.0.0.0/24", 1));
+        // A disabled route never blocks anything, even at the exact same (dst, distance).
+        assert!(!route_collides(&routes, None, "10.0.0.0/24", 3));
     }
 
     #[test]
