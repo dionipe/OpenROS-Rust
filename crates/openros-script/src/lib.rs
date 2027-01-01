@@ -397,11 +397,23 @@ impl ScriptVm {
             return Ok(ScriptVal::Array(arr));
         }
 
-        // Binary operators by ascending precedence
-        for op in [
-            "||", "&&", "!=", "<=", ">=", "=", "<", ">", ".", "+", "-", "*", "/", "%",
+        // Binary operators by ascending precedence; `*`, `/` and `%` share one
+        // level and associate left-to-right, as in RouterOS.
+        for ops in [
+            &["||"][..],
+            &["&&"],
+            &["!="],
+            &["<="],
+            &[">="],
+            &["="],
+            &["<"],
+            &[">"],
+            &["."],
+            &["+"],
+            &["-"],
+            &["*", "/", "%"],
         ] {
-            if let Some((lhs_s, rhs_s)) = split_binary_op(s, op) {
+            if let Some((op, lhs_s, rhs_s)) = split_binary_op(s, ops) {
                 let lhs = self.eval_expr(lhs_s, locals, engine, actor)?;
                 let rhs = self.eval_expr(rhs_s, locals, engine, actor)?;
                 return apply_binary_op(op, lhs, rhs);
@@ -1095,17 +1107,17 @@ fn extract_kv_value<'a>(s: &'a str, key: &str) -> Result<&'a str, String> {
     Ok(&after[..end])
 }
 
-fn split_binary_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+fn split_binary_op<'a>(s: &'a str, ops: &[&'a str]) -> Option<(&'a str, &'a str, &'a str)> {
     let bytes = s.as_bytes();
-    let op_bytes = op.as_bytes();
     let mut paren = 0usize;
     let mut bracket = 0usize;
     let mut brace = 0usize;
     let mut in_quotes = false;
 
     // [H-12] Split on the RIGHTMOST top-level operator so `-`, `/`, `%`, etc. are left-associative
-    // (e.g. `10-4-3` -> `(10-4)-3 = 3`, `100/5/2` -> `(100/5)/2 = 10`).
-    let mut best: Option<usize> = None;
+    // (e.g. `10-4-3` -> `(10-4)-3 = 3`, `100/5/2` -> `(100/5)/2 = 10`). Operators in
+    // `ops` share one precedence level, so `2*3/2` splits at `/` -> `(2*3)/2 = 3`.
+    let mut best: Option<(usize, &'a str)> = None;
     for i in 0..bytes.len() {
         match bytes[i] {
             b'"' => in_quotes = !in_quotes,
@@ -1117,13 +1129,10 @@ fn split_binary_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
             b'}' if !in_quotes => brace = brace.saturating_sub(1),
             _ => {}
         }
-        if !in_quotes
-            && paren == 0
-            && bracket == 0
-            && brace == 0
-            && i > 0
-            && bytes[i..].starts_with(op_bytes)
-        {
+        let Some(&op) = ops.iter().find(|op| bytes[i..].starts_with(op.as_bytes())) else {
+            continue;
+        };
+        if !in_quotes && paren == 0 && bracket == 0 && brace == 0 && i > 0 {
             // Avoid splitting `!=`, `<=`, `>=` when searching for `=`, `<`, `>`
             if op == "="
                 && (bytes[i - 1] == b'!'
@@ -1143,10 +1152,20 @@ fn split_binary_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
             {
                 continue;
             }
-            best = Some(i);
+            // A `+`/`-` right after another operator is unary (`6/-2`, `2*-3`)
+            if (op == "+" || op == "-")
+                && s[..i]
+                    .trim_end()
+                    .bytes()
+                    .next_back()
+                    .is_some_and(|b| b"*/%+-=<>!&|(".contains(&b))
+            {
+                continue;
+            }
+            best = Some((i, op));
         }
     }
-    best.map(|i| (s[..i].trim(), s[i + op.len()..].trim()))
+    best.map(|(i, op)| (op, s[..i].trim(), s[i + op.len()..].trim()))
 }
 
 fn apply_binary_op(op: &str, lhs: ScriptVal, rhs: ScriptVal) -> Result<ScriptVal, String> {
@@ -1310,6 +1329,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, vec!["3", "10", "3", "2", "1"]);
+    }
+
+    #[test]
+    fn mixed_multiplicative_operators_are_left_associative() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        let mut vm = ScriptVm::new();
+        let out = vm
+            .eval(
+                ":put (2*3/2); :put (2*3%2); :put (100/5*2); :put (2%3*4); \
+                 :put (3*4/2%5); :put (2+3*4); :put ((2+3)*4); :put (7/2); \
+                 :put (7%3); :put (-2*3); :put (6/-2)",
+                &mut engine,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec!["3", "0", "40", "8", "1", "14", "20", "3", "1", "-6", "-3"]
+        );
     }
 
     #[test]
