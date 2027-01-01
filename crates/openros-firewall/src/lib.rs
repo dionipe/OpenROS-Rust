@@ -600,15 +600,20 @@ fn compile_rule_expr(
 
     let has_flowtable = has_flowtable_devices(state);
     let action_expr = match (rule.table.as_str(), rule.action.as_str()) {
-        (_, "add-src-to-address-list") => {
+        (_, "add-src-to-address-list" | "add-dst-to-address-list") => {
             let list = rule
                 .params
                 .get("address-list")
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .ok_or("add-src-to-address-list requires address-list")?;
+                .ok_or_else(|| format!("{} requires address-list", rule.action))?;
             let set_id = address_list_set_name(list)?;
-            format!("add @{set_id} {{ ip saddr }}")
+            let field = if rule.action == "add-src-to-address-list" {
+                "saddr"
+            } else {
+                "daddr"
+            };
+            format!("add @{set_id} {{ ip {field} }}")
         }
         (_, "accept") => "accept".to_string(),
         ("filter" | "mangle" | "raw", "drop") => "drop".to_string(),
@@ -894,18 +899,21 @@ fn render_nftables_inner(
         sets.entry(set_id).or_default().push(elem);
     }
     let mut defined_sets: BTreeSet<String> = sets.keys().cloned().collect();
-    // Lists fed at runtime by the RouterOS `add-src-to-address-list` action need a
-    // dynamic nftables set; interval sets (CIDR elements) cannot carry the dynamic flag.
+    // Lists fed at runtime by the RouterOS `add-src-to-address-list` and
+    // `add-dst-to-address-list` actions need a dynamic nftables set; interval sets
+    // (CIDR elements) cannot carry the dynamic flag.
     let mut dyn_sets: BTreeMap<String, Option<String>> = BTreeMap::new();
     for r in &state.firewall_rules {
-        if r.disabled || r.action != "add-src-to-address-list" {
+        if r.disabled
+            || (r.action != "add-src-to-address-list" && r.action != "add-dst-to-address-list")
+        {
             continue;
         }
         if r.table == "nat" {
             return Err(format!(
-                "add-src-to-address-list in nat table is not supported by rule '{}' \
+                "{} in nat table is not supported by rule '{}' \
                  (nftables sets are table-scoped)",
-                r.id
+                r.action, r.id
             ));
         }
         if let Some(list) = r
@@ -927,7 +935,7 @@ fn render_nftables_inner(
     for (sid, elems) in &sets {
         if dyn_sets.contains_key(sid) && elems.iter().any(|e| e.contains('/') || e.contains('-')) {
             return Err(format!(
-                "address-list '{sid}' mixes CIDR/range entries with dynamic add-src-to-address-list"
+                "address-list '{sid}' mixes CIDR/range entries with dynamic add-src/add-dst-to-address-list"
             ));
         }
     }
@@ -2329,6 +2337,51 @@ mod tests {
         assert!(out.contains("flags dynamic,timeout"), "{out}");
         assert!(out.contains("timeout 1d"), "{out}");
         assert!(out.contains("add @addr_"), "{out}");
+    }
+
+    #[test]
+    fn add_dst_to_address_list_renders_dynamic_set() {
+        let backend = MockBackend::new();
+        let mut rule = FirewallRuleRecord {
+            id: "*1".into(),
+            table: "filter".into(),
+            chain: "forward".into(),
+            action: "add-dst-to-address-list".into(),
+            params: BTreeMap::new(),
+            disabled: false,
+            comment: String::new(),
+        };
+        rule.params.insert("address-list".into(), "Kantor".into());
+        rule.params
+            .insert("address-list-timeout".into(), "1d".into());
+        rule.params.insert("protocol".into(), "tcp".into());
+        rule.params.insert("dst-port".into(), "8443".into());
+        let mut state = backend.snapshot();
+        state.firewall_rules.push(rule);
+        let out = render_nftables(&state).unwrap();
+        assert!(out.contains("flags dynamic,timeout"), "{out}");
+        assert!(out.contains("timeout 1d"), "{out}");
+        assert!(out.contains("{ ip daddr }"), "{out}");
+    }
+
+    #[test]
+    fn add_dst_to_address_list_without_timeout_uses_default() {
+        let backend = MockBackend::new();
+        let mut rule = FirewallRuleRecord {
+            id: "*1".into(),
+            table: "filter".into(),
+            chain: "forward".into(),
+            action: "add-dst-to-address-list".into(),
+            params: BTreeMap::new(),
+            disabled: false,
+            comment: String::new(),
+        };
+        rule.params.insert("address-list".into(), "Kantor".into());
+        let mut state = backend.snapshot();
+        state.firewall_rules.push(rule);
+        let out = render_nftables(&state).unwrap();
+        assert!(out.contains("timeout 30m"), "{out}");
+        assert!(out.contains("{ ip daddr }"), "{out}");
     }
 
     #[test]
