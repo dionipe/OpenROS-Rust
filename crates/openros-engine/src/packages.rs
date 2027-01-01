@@ -299,6 +299,7 @@ pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
 
 pub const GITHUB_REPO: &str = "dionipe/OpenROS-Rust";
 pub const UPDATE_TABLE: &str = "system/package/update";
+const PUBKEY_PATH: &str = "/etc/openros/pkg-pubkey";
 
 #[derive(Debug, Clone)]
 pub struct PackagePaths {
@@ -306,6 +307,8 @@ pub struct PackagePaths {
     pub packages_dir: PathBuf,
     pub upgrade_dir: PathBuf,
     pub boot_dir: PathBuf,
+    /// Release public key that uploaded packages must be signed with.
+    pub pubkey: PathBuf,
 }
 
 impl PackagePaths {
@@ -316,6 +319,7 @@ impl PackagePaths {
                 packages_dir: PathBuf::from("/rw/packages"),
                 upgrade_dir: PathBuf::from("/rw/upgrade"),
                 boot_dir: PathBuf::from("/mnt/iso/boot"),
+                pubkey: PathBuf::from(PUBKEY_PATH),
             }
         } else {
             Self {
@@ -323,6 +327,7 @@ impl PackagePaths {
                 packages_dir: files_dir.join("packages"),
                 upgrade_dir: files_dir.join("upgrade"),
                 boot_dir: files_dir.join("_boot"),
+                pubkey: PathBuf::from(PUBKEY_PATH),
             }
         }
     }
@@ -787,26 +792,6 @@ pub fn list_system_packages(paths: &PackagePaths) -> Vec<PackageEntry> {
                 staged_path: Some(p),
             });
         }
-    }
-
-    // 5. Raw drop-in `/rw/files/system.sqfs`
-    let raw_sqfs = paths.files_dir.join("system.sqfs");
-    if raw_sqfs.is_file() {
-        let sz = fs::metadata(&raw_sqfs).map(|m| m.len()).unwrap_or(0);
-        let bt = file_mtime_u32(&raw_sqfs).unwrap_or(base_time);
-        out.push(PackageEntry {
-            name: "routeros".into(),
-            version: "staged-system.sqfs".into(),
-            build_time: bt,
-            size_bytes: sz,
-            installed: false,
-            disabled: false,
-            scheduled: "waiting for Apply Changes to install".into(),
-            bundle: None,
-            is_core: false,
-            description: "Raw SquashFS system image staged for upgrade".into(),
-            staged_path: Some(raw_sqfs),
-        });
     }
 
     out
@@ -1469,9 +1454,321 @@ fn fetch_extra_package(
     Ok(final_path)
 }
 
+/// Verify the `.orospkg` files uploaded to the files directory and move them to the
+/// upgrade directory, the only place the initramfs installs from. Nothing is staged
+/// unless every upload passes.
+pub fn stage_uploaded_packages(paths: &PackagePaths) -> Result<Vec<String>, String> {
+    let Ok(rd) = fs::read_dir(&paths.files_dir) else {
+        return Ok(Vec::new());
+    };
+    let mut uploads: Vec<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".orospkg") && !n.starts_with('.'))
+        .collect();
+    if uploads.is_empty() {
+        return Ok(uploads);
+    }
+    uploads.sort();
+    fs::create_dir_all(&paths.upgrade_dir)
+        .map_err(|e| format!("create upgrade dir failed: {e}"))?;
+
+    // Each upload is copied first and the private copy is verified, so what gets
+    // installed cannot be changed after the check.
+    let part = |name: &str| paths.upgrade_dir.join(format!("{name}.part"));
+    let mut systems = Vec::new();
+    let checked: Result<(), String> = uploads.iter().try_for_each(|name| {
+        copy_regular_file(&paths.files_dir.join(name), &part(name))
+            .and_then(|()| verify_signed_package(&part(name), &paths.pubkey))
+            .map(|()| {
+                if is_system_package(&part(name)) {
+                    systems.push(name.clone());
+                }
+            })
+            .map_err(|e| format!("package {name} rejected: {e}"))
+    });
+    // The initramfs installs in file name order, so two system images would end on
+    // whichever sorts last.
+    let checked = checked.and_then(|()| match systems.len() {
+        0 | 1 => Ok(()),
+        _ => Err(format!(
+            "package rejected: upload only one system package (found {})",
+            systems.join(", ")
+        )),
+    });
+    let result = checked.and_then(|()| {
+        if !systems.is_empty() {
+            remove_staged_system_packages(&paths.upgrade_dir)?;
+        }
+        uploads.iter().try_for_each(|name| {
+            fs::rename(part(name), paths.upgrade_dir.join(name))
+                .map_err(|e| format!("stage {name} failed: {e}"))
+        })
+    });
+    for name in &uploads {
+        let _ = fs::remove_file(part(name));
+    }
+    result?;
+    for name in &uploads {
+        let _ = fs::remove_file(paths.files_dir.join(name));
+    }
+    Ok(uploads)
+}
+
+fn is_system_package(package: &Path) -> bool {
+    inspect_orospkg_tar(package)
+        .is_ok_and(|(manifest, _)| manifest.get("KIND").is_some_and(|k| k == "system"))
+}
+
+/// A newly uploaded system image replaces one that is still waiting to be installed.
+fn remove_staged_system_packages(upgrade_dir: &Path) -> Result<(), String> {
+    let rd = fs::read_dir(upgrade_dir).map_err(|e| format!("read upgrade dir failed: {e}"))?;
+    for path in rd.flatten().map(|e| e.path()) {
+        if path.extension().is_some_and(|x| x == "orospkg") && is_system_package(&path) {
+            fs::remove_file(&path).map_err(|e| format!("remove old package failed: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Copy `source` to a new file at `dest`, refusing symlinks and special files.
+fn copy_regular_file(source: &Path, dest: &Path) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let io = |e: std::io::Error| format!("copy failed: {e}");
+    // O_NONBLOCK keeps a FIFO from stalling the open; it has no effect on a regular file.
+    let input = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => "not a regular file".to_string(),
+            _ => io(e),
+        })?;
+    let opened = input.metadata().map_err(io)?;
+    if !opened.is_file() {
+        return Err("not a regular file".into());
+    }
+    let _ = fs::remove_file(dest);
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)
+        .map_err(io)?;
+    // An upload that is still growing must not keep the copy going.
+    let copied = std::io::copy(&mut input.take(opened.len() + 1), &mut output).map_err(io)?;
+    if copied != opened.len() {
+        return Err("file changed while being read".into());
+    }
+    output.sync_all().map_err(io)
+}
+
+/// Require a release signature over `SHA256SUMS` and require `SHA256SUMS` to cover
+/// exactly the files in the archive.
+fn verify_signed_package(package: &Path, pubkey: &Path) -> Result<(), String> {
+    let key = fs::read(pubkey).map_err(|e| format!("cannot read release public key: {e}"))?;
+    let key = openros_pkgsig::parse_pubkey(&key)?;
+
+    let truncated = |_| "truncated package archive".to_string();
+    let mut f = fs::File::open(package).map_err(|e| format!("read package: {e}"))?;
+    let mut digests: BTreeMap<String, String> = BTreeMap::new();
+    let mut sums = Vec::new();
+    let mut signature = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let mut header = [0u8; 512];
+        f.read_exact(&mut header).map_err(truncated)?;
+        if header.iter().all(|&b| b == 0) {
+            // Some tar readers continue past one zero block, so nothing may follow it.
+            loop {
+                match f.read(&mut buf).map_err(|e| format!("read package: {e}"))? {
+                    0 => break,
+                    n if buf[..n].iter().all(|&b| b == 0) => {}
+                    _ => return Err("package has data after the end of the archive".into()),
+                }
+            }
+            break;
+        }
+        if digests.len() >= 64 {
+            return Err("too many files in package".into());
+        }
+        let field = |range: std::ops::Range<usize>| {
+            std::str::from_utf8(&header[range])
+                .unwrap_or("")
+                .trim_matches(['\0', ' '])
+        };
+        // Bare regular files only: no links, directories, paths or extended headers.
+        let name = field(0..100);
+        let name = name.strip_prefix("./").unwrap_or(name).to_string();
+        if !matches!(header[156], b'0' | 0)
+            || name.is_empty()
+            || name.starts_with('.')
+            || name.contains('/')
+            || header[345] != 0
+        {
+            return Err("package may only contain plain files".into());
+        }
+        let size = u64::from_str_radix(field(124..136), 8).map_err(|_| "invalid tar header")?;
+        let keep = name == "SHA256SUMS" || name == "SHA256SUMS.sig";
+        if keep && size > 65536 {
+            return Err(format!("{name} is too large"));
+        }
+        let mut hasher = Sha256::new();
+        let mut left = size;
+        while left > 0 {
+            let chunk = &mut buf[..left.min(65536) as usize];
+            f.read_exact(chunk).map_err(truncated)?;
+            hasher.update(&*chunk);
+            if name == "SHA256SUMS" {
+                sums.extend_from_slice(chunk);
+            } else if name == "SHA256SUMS.sig" {
+                signature.extend_from_slice(chunk);
+            }
+            left -= chunk.len() as u64;
+        }
+        let padding = (512 - size % 512) % 512;
+        f.read_exact(&mut buf[..padding as usize])
+            .map_err(truncated)?;
+        let digest = hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if digests.insert(name, digest).is_some() {
+            return Err("duplicate file in package".into());
+        }
+    }
+
+    let signature: [u8; 64] = signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| "package is not signed")?;
+    openros_pkgsig::verify_message(&key, &signature, &sums)?;
+
+    digests.remove("SHA256SUMS");
+    digests.remove("SHA256SUMS.sig");
+    let sums = std::str::from_utf8(&sums).map_err(|_| "SHA256SUMS is not text")?;
+    let mut listed = BTreeMap::new();
+    for line in sums.lines() {
+        let (hex, name) = line
+            .split_once([' ', '\t'])
+            .ok_or("malformed SHA256SUMS line")?;
+        let name = name.trim_start_matches([' ', '*']);
+        listed.insert(name.to_string(), hex.to_string());
+    }
+    if listed != digests || !digests.contains_key("manifest.env") {
+        return Err("package contents do not match the signed SHA256SUMS".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 8032 test 1 secret key and the packages built from it at run time.
+    fn signed_package(dir: &Path, name: &str, edit: &str) {
+        let run = |cmd: &str| {
+            let ok = Command::new("sh")
+                .args(["-ec", cmd])
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{cmd}");
+        };
+        run(&format!(
+            "printf 'KIND=extra\\nNAME=demo\\n' > manifest.env; echo payload > demo.sqfs; \
+             sha256sum demo.sqfs manifest.env > SHA256SUMS; \
+             openssl pkeyutl -sign -inkey key.pem -rawin -in SHA256SUMS -out SHA256SUMS.sig; \
+             {edit}; tar -cf files/{name} manifest.env SHA256SUMS SHA256SUMS.sig demo.sqfs $(ls extra 2>/dev/null)"
+        ));
+    }
+
+    #[test]
+    fn only_signed_uploads_are_staged() {
+        let root = std::env::temp_dir().join(format!("openros-upload-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let files = root.join("files");
+        fs::create_dir_all(&files).unwrap();
+        let keys = Command::new("sh")
+            .args([
+                "-ec",
+                "openssl genpkey -algorithm ED25519 -out key.pem; \
+                 openssl pkey -in key.pem -pubout -outform DER | tail -c 32 > key.pub",
+            ])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        assert!(keys.success());
+        let mut paths = PackagePaths::from_files_dir(&files);
+        paths.pubkey = root.join("key.pub");
+        let staged = paths.upgrade_dir.join("good.orospkg");
+
+        signed_package(&root, "good.orospkg", "true");
+        let good = fs::read(files.join("good.orospkg")).unwrap();
+        for (edit, reason) in [
+            ("echo x >> demo.sqfs", "do not match"),
+            ("echo x > extra", "do not match"),
+            ("echo x >> SHA256SUMS", "signature"),
+            (": > SHA256SUMS.sig", "not signed"),
+        ] {
+            signed_package(&root, "bad.orospkg", edit);
+            let err = stage_uploaded_packages(&paths).unwrap_err();
+            assert!(
+                err.contains("bad.orospkg") && err.contains(reason),
+                "{edit}: {err}"
+            );
+            // One bad upload keeps everything in place.
+            assert_eq!(fs::read(files.join("good.orospkg")).unwrap(), good);
+            assert_eq!(fs::read_dir(&paths.upgrade_dir).unwrap().count(), 0);
+            let _ = fs::remove_file(root.join("extra"));
+        }
+
+        // A file hidden behind the end-of-archive block.
+        signed_package(&root, "bad.orospkg", "true");
+        assert!(
+            Command::new("sh")
+                .args(["-ec", "echo x > grub.cfg; tar -cf tail.tar grub.cfg"])
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut bytes = fs::read(files.join("bad.orospkg")).unwrap();
+        let end = (0..bytes.len() / 512)
+            .find(|i| bytes[i * 512..(i + 1) * 512].iter().all(|&b| b == 0))
+            .unwrap()
+            * 512;
+        bytes.truncate(end + 512);
+        bytes.extend(fs::read(root.join("tail.tar")).unwrap());
+        fs::write(files.join("bad.orospkg"), bytes).unwrap();
+        let err = stage_uploaded_packages(&paths).unwrap_err();
+        assert!(err.contains("after the end"), "{err}");
+
+        // Two system images at once are refused.
+        let system = "sed -i 's/KIND=extra/KIND=system/' manifest.env; \
+                      sha256sum demo.sqfs manifest.env > SHA256SUMS; \
+                      openssl pkeyutl -sign -inkey key.pem -rawin -in SHA256SUMS -out SHA256SUMS.sig";
+        signed_package(&root, "bad.orospkg", system);
+        fs::copy(files.join("bad.orospkg"), files.join("bad2.orospkg")).unwrap();
+        let err = stage_uploaded_packages(&paths).unwrap_err();
+        assert!(err.contains("only one system package"), "{err}");
+        fs::remove_file(files.join("bad2.orospkg")).unwrap();
+
+        fs::remove_file(files.join("bad.orospkg")).unwrap();
+        fs::rename(files.join("good.orospkg"), root.join("outside")).unwrap();
+        std::os::unix::fs::symlink(root.join("outside"), files.join("good.orospkg")).unwrap();
+        let err = stage_uploaded_packages(&paths).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        fs::remove_file(files.join("good.orospkg")).unwrap();
+        fs::rename(root.join("outside"), files.join("good.orospkg")).unwrap();
+        assert_eq!(stage_uploaded_packages(&paths).unwrap(), ["good.orospkg"]);
+        assert_eq!(fs::read(&staged).unwrap(), good);
+        assert!(!files.join("good.orospkg").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     /// Serve `release` as the release metadata and any other path as `package`, recording paths.
     fn release_server(

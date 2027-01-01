@@ -4855,6 +4855,28 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 Ok(CommandOutput::message(format!("{}\n", msgs.join("\n"))))
             }
+            ("system/package", "apply-changes") => {
+                if !self.actor_has_policy(actor, openros_auth::Policy::Write)
+                    || !self.actor_has_policy(actor, openros_auth::Policy::Reboot)
+                {
+                    return Err("not enough permissions".into());
+                }
+                for name in packages::stage_uploaded_packages(&self.package_paths())? {
+                    self.record_log("system,info", format!("{actor} staged package {name}"));
+                }
+                self.record_log(
+                    "system,warning",
+                    format!("package changes applied, reboot initiated by {actor}"),
+                );
+                let _ = self.persist_if_enabled();
+                if self.backend.backend_name() == "mock" {
+                    return Ok(CommandOutput::message(
+                        "Applying changes (mock reboot)...\n",
+                    ));
+                }
+                trigger_linux_power(true);
+                Ok(CommandOutput::message("System is rebooting...\n"))
+            }
             ("system/package", "downgrade") => {
                 let paths = self.package_paths();
                 packages::prepare_downgrade(&paths)?;
@@ -5026,7 +5048,13 @@ impl<B: SystemBackend> Engine<B> {
                     // Check if an upgrade package is already staged in upgrade_dir or files_dir
                     let has_staged = packages::list_system_packages(&paths)
                         .iter()
-                        .any(|p| !p.installed && p.staged_path.is_some());
+                        // Only the upgrade directory is installed from; an upload still
+                        // in the files directory needs apply-changes first.
+                        .any(|p| {
+                            let staged = p.staged_path.as_ref();
+                            !p.installed
+                                && staged.is_some_and(|s| s.starts_with(&paths.upgrade_dir))
+                        });
                     if !has_staged {
                         if let Err(e) = packages::download_update(&paths, &mut st) {
                             let _ = self.save_package_update_state(&st);

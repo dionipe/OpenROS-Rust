@@ -704,6 +704,7 @@ dependencies = [
  "openros-daemons",
  "openros-firewall",
  "openros-model",
+ "openros-pkgsig",
  "openros-qos",
  "openros-routing",
  "openros-store",

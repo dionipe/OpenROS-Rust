@@ -1227,7 +1227,7 @@ const VIEWS = {
     ],
     actions:[
       { label:'Check For Updates', fn:()=>{ switchSubTab('update'); runPkgUpdateAction('check'); } },
-      { label:'Reboot to Apply', danger:true, fn:()=>confirmExec('Reboot to apply scheduled packages?','/system reboot') }
+      { label:'Apply Changes', danger:true, fn:()=>confirmExec('Verify uploaded packages and reboot to apply changes?','/system package apply-changes') }
     ],
     configs:[{ label:'Upload .orospkg in Files', fn:()=>navigate('files') }]
   },
