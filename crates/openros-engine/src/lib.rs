@@ -2206,6 +2206,20 @@ impl<B: SystemBackend> Engine<B> {
                 ) {
                     kv.insert("owner".into(), actor.to_string());
                 }
+                // [security] `/radius` has no dedicated handler above, so it falls all the way
+                // through to this fully-generic arm, which writes via `self.backend.add_generic`
+                // directly -- bypassing `validate_generic_fields` (and its baseline control-char
+                // check) entirely. `address`/`secret` go unquoted into accel-ppp.conf's
+                // comma-delimited `[radius]` `server=` line; a newline there can open a brand
+                // new `[section]` (e.g. a rogue `[modules]` entry), and a bare comma alone
+                // already shifts every column after it on the same line.
+                if path == "radius" {
+                    for key in ["address", "secret"] {
+                        if let Some(v) = kv.get(key) {
+                            validate_radius_server_field(key, v)?;
+                        }
+                    }
+                }
                 let id = self.backend.add_generic(path, kv)?;
                 Ok(ret_output(id))
             }
@@ -2219,6 +2233,13 @@ impl<B: SystemBackend> Engine<B> {
                     "system/scheduler" | "tool/traffic-monitor" | "tool/netwatch"
                 ) {
                     updates.insert("owner".into(), actor.to_string());
+                }
+                if path == "radius" {
+                    for key in ["address", "secret"] {
+                        if let Some(v) = updates.get(key) {
+                            validate_radius_server_field(key, v)?;
+                        }
+                    }
                 }
                 for t in targets {
                     self.backend.set_generic(path, &t, updates.clone())?;
@@ -16198,6 +16219,24 @@ pub fn validate_no_control_chars(key: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `accel-ppp.conf` (`crates/openros-engine/src/accel_ppp.rs`) is INI-format: `[section]`
+/// headers and `key=value` lines. `/radius`'s `address`/`secret` go into it unquoted, as
+/// `server={addr},{sec},auth-port=...,acct-port=...` inside the `[radius]` section. A newline
+/// in either field closes the current line and can open a brand new `[section]` header of the
+/// attacker's choosing (e.g. a rogue `[modules]` entry controlling which accel-ppp modules
+/// load) -- the same class of bug as `frr.conf`/`swanctl.conf`, but for accel-ppp. A literal
+/// comma, even without a newline, already shifts every comma-delimited column after it on the
+/// same `server=` line, since this format has no quoting at all.
+fn validate_radius_server_field(key: &str, val: &str) -> Result<(), String> {
+    validate_no_control_chars(key, val)?;
+    if val.contains(',') {
+        return Err(format!(
+            "parameter '{key}' cannot contain ',' (accel-ppp radius server line is comma-delimited with no quoting)"
+        ));
+    }
+    Ok(())
+}
+
 /// Returns true if `key` legitimately accepts multi-line text (scripts, notes, PEM certs, raw configs).
 pub fn is_multiline_allowed_key(key: &str) -> bool {
     matches!(
@@ -16289,6 +16328,19 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
         && let Some(name) = fields.get("name")
     {
         openros_auth::validate_username(name)?;
+    }
+    // [security] `/radius` has no dedicated CLI handler -- `("add"|"set")`'s fully-generic
+    // fallback writes via `self.backend.add_generic(...)`/`set_generic(...)` directly, bypassing
+    // this function (and its baseline control-char check) entirely. `add_generic_entry`/
+    // `set_generic_entry` (REST generic) do call this function, but the baseline check above
+    // still lets a comma through, which already corrupts accel-ppp's comma-delimited `server=`
+    // line on its own, without needing a newline at all.
+    if table == "radius" {
+        for key in ["address", "secret"] {
+            if let Some(v) = fields.get(key) {
+                validate_radius_server_field(key, v)?;
+            }
+        }
     }
     if matches!(
         table,
@@ -18952,5 +19004,59 @@ mod tests {
         let mut rename = BTreeMap::new();
         rename.insert("name".into(), "noc:0:0::/root:/bin/sh".into());
         assert!(engine.set_generic_entry("user", &uid, rename).is_err());
+    }
+
+    #[test]
+    fn radius_rejects_config_injection_via_cli_and_generic_rest() {
+        // `/radius` has no dedicated CLI handler, so `add`/`set` fall through to the fully
+        // generic dispatch arm, which used to write straight to the backend with zero
+        // validation. `address`/`secret` go unquoted into accel-ppp.conf's `[radius]` section
+        // as a comma-delimited `server=addr,secret,auth-port=...` line -- a newline there can
+        // open a brand new `[section]` (e.g. a rogue `[modules]` entry controlling which
+        // accel-ppp modules load), and a bare comma alone already shifts every column after it.
+        let mut engine = Engine::new(MockBackend::new());
+
+        // CLI path (fully-generic "add" fallback).
+        let err = engine
+            .execute(
+                "/radius add address=\"1.2.3.4\nrogue\" secret=realsecret service=ppp",
+                "admin",
+            )
+            .expect_err("a newline-carrying radius address must be rejected");
+        assert!(err.contains("newline"), "got: {err}");
+        assert!(engine.backend().list_generic("radius").is_empty());
+
+        let err = engine
+            .execute(
+                "/radius add address=1.2.3.4 secret=\"evil,injected\" service=ppp",
+                "admin",
+            )
+            .expect_err("a comma in the radius secret must be rejected too");
+        assert!(err.contains(','), "got: {err}");
+
+        // Generic-REST path (add_generic_entry) -- a separate code path from the CLI arm above.
+        let mut evil = BTreeMap::new();
+        evil.insert("address".into(), "1.2.3.4\n[modules]\nrogue-module".into());
+        evil.insert("secret".into(), "realsecret".into());
+        assert!(engine.add_generic_entry("radius", evil).is_err());
+
+        let mut evil_comma = BTreeMap::new();
+        evil_comma.insert("address".into(), "1.2.3.4".into());
+        evil_comma.insert("secret".into(), "evil,secret".into());
+        assert!(engine.add_generic_entry("radius", evil_comma).is_err());
+
+        // A legitimate entry still works normally through both paths.
+        assert!(
+            engine
+                .execute(
+                    "/radius add address=10.0.0.1 secret=NormalSecret123 service=ppp",
+                    "admin"
+                )
+                .is_ok()
+        );
+        let mut ok_fields = BTreeMap::new();
+        ok_fields.insert("address".into(), "10.0.0.2".into());
+        ok_fields.insert("secret".into(), "NormalSecret456".into());
+        assert!(engine.add_generic_entry("radius", ok_fields).is_ok());
     }
 }
