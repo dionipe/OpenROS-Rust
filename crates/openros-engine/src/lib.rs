@@ -533,6 +533,31 @@ impl<B: SystemBackend> Engine<B> {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Warn about stored names that contain a path. The rows stay, so that an administrator can
+    /// fix them, but no file is written under them.
+    pub fn warn_unsafe_names(&mut self) {
+        for table in [
+            "certificate",
+            "interface/pppoe-client",
+            "interface/ovpn-server/server",
+            "user",
+        ] {
+            for row in self.backend.list_generic(table) {
+                if let Some(name) = row.get("name").filter(|n| {
+                    !is_plain_name(n)
+                        || (table == "user" && n.contains(|c: char| c == ':' || c.is_control()))
+                }) {
+                    let msg = format!(
+                        "{table} '{}' has a name that is unsafe in a file path, so its files are not created; rename or remove it",
+                        name.escape_debug()
+                    );
+                    eprintln!("warning: {msg}");
+                    self.record_log("system,warning", msg);
+                }
+            }
+        }
+    }
+
     pub fn record_log(&mut self, topics: &str, message: impl Into<String>) {
         let msg_str = message.into();
         if self.logs.len() >= 1000 {
@@ -3972,6 +3997,9 @@ impl<B: SystemBackend> Engine<B> {
                         .get("days-valid")
                         .cloned()
                         .unwrap_or_else(|| "365".into());
+                    if !is_plain_name(&name) || !ca_name.as_deref().is_none_or(is_plain_name) {
+                        return Err("certificate and CA names must not contain a path".into());
+                    }
                     let key_path = certs_dir.join(format!("{name}.key"));
                     let crt_path = certs_dir.join(format!("{name}.crt"));
                     let csr_path = certs_dir.join(format!("{name}.csr"));
@@ -4110,6 +4138,11 @@ impl<B: SystemBackend> Engine<B> {
                         return Err(format!("certificate '{t}' not found"));
                     };
                     let name = row.get("name").cloned().unwrap_or_else(|| "cert".into());
+                    if !is_plain_name(&name) {
+                        return Err(
+                            "certificate name contains a path; remove and recreate it".into()
+                        );
+                    }
                     let src = certs_dir.join(format!("{name}.crt"));
                     let dst = self.files_dir.join(format!("cert_export_{name}.crt"));
                     if !src.exists() {
@@ -5261,6 +5294,9 @@ impl<B: SystemBackend> Engine<B> {
                     ),
                 };
                 let _ = std::fs::create_dir_all(&self.files_dir);
+                if !is_plain_name(&file_name) {
+                    return Err("backup name must not contain a path".into());
+                }
                 let path = self.files_dir.join(&file_name);
                 openros_backup::save_backup(&path, &self.backend.snapshot(), &secret, mode)?;
                 self.record_log("system,info", format!("saved backup '{file_name}'"));
@@ -5302,6 +5338,7 @@ impl<B: SystemBackend> Engine<B> {
                 self.bump_revision();
                 self.persist_if_enabled()?;
                 self.record_log("system,info", format!("loaded backup '{raw_name}'"));
+                self.warn_unsafe_names();
                 self.bump_revision();
                 self.persist_if_enabled()?;
                 self.record_log("system,info", format!("loaded backup '{raw_name}'"));
@@ -10152,6 +10189,7 @@ impl<B: SystemBackend> Engine<B> {
                 {
                     return Err(format!("PPP profile '{dp}' does not exist"));
                 }
+                validate_safe_object_name("interface/ovpn-server/server", &name)?;
                 let mut fields = kv.clone();
                 fields.insert("name".into(), name);
                 fields.insert("default-profile".into(), dp);
@@ -10200,6 +10238,9 @@ impl<B: SystemBackend> Engine<B> {
                 let rows = self.backend.list_generic("interface/ovpn-server/server");
                 let mut updates = kv.clone();
                 updates.remove("numbers");
+                if let Some(name) = updates.get("name") {
+                    validate_safe_object_name("interface/ovpn-server/server", name)?;
+                }
                 if let Some(dp) = updates.get("default-profile")
                     && !dp.is_empty()
                 {
@@ -14496,17 +14537,18 @@ fn ppp_secret_line(client: &str, server: &str, secret: &str, address: &str) -> S
 
 /// Whether a PPPoE client's name and interface can be written to its peer file.
 fn pppoe_client_is_writable(client: &BTreeMap<String, String>) -> bool {
-    is_ppp_word(
-        client
-            .get("name")
-            .map(String::as_str)
-            .unwrap_or("pppoe-out1"),
-    ) && is_ppp_word(
-        client
-            .get("interface")
-            .map(String::as_str)
-            .unwrap_or("ether1"),
-    )
+    let name = client
+        .get("name")
+        .map(String::as_str)
+        .unwrap_or("pppoe-out1");
+    is_ppp_word(name)
+        && is_plain_name(name)
+        && is_ppp_word(
+            client
+                .get("interface")
+                .map(String::as_str)
+                .unwrap_or("ether1"),
+        )
 }
 
 /// Whether a PPPoE server's settings can be handed to rp-pppoe, which builds a shell command
@@ -16409,6 +16451,12 @@ pub fn resolve_confined_file_path(
     Ok(joined)
 }
 
+/// Whether `name` can be put into a file path without leaving the folder it is joined to.
+/// Used where stored names become paths: older releases and restored backups may hold any name.
+pub fn is_plain_name(name: &str) -> bool {
+    !matches!(name, "." | "..") && !name.contains(['/', '\0'])
+}
+
 fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Result<(), String> {
     for (k, v) in fields {
         if !is_multiline_allowed_key(k) {
@@ -16452,6 +16500,7 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
             | "interface/pppoe-server"
             | "interface/ovpn-client"
             | "interface/ovpn-server"
+            | "interface/ovpn-server/server"
             | "interface/l2tp-client"
             | "interface/pptp-client"
             | "container"
@@ -18713,6 +18762,44 @@ mod tests {
                 .contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             "OR-13: read user /export must strip WireGuard private-key"
         );
+    }
+
+    #[test]
+    fn stored_names_with_a_path_write_nothing_outside_the_files_folder() {
+        let dir = std::env::temp_dir().join(format!("openros-names-{}", std::process::id()));
+        let files = dir.join("files");
+        std::fs::create_dir_all(files.join("certs")).unwrap();
+        let mut engine = Engine::new(MockBackend::new());
+        engine.set_files_dir(files.clone());
+        // As an older release or a restored backup would hold it.
+        let row = BTreeMap::from([("name".to_string(), "../../out".to_string())]);
+        engine
+            .backend
+            .add_generic("certificate", row.clone())
+            .unwrap();
+        for cmd in [
+            "/certificate sign ../../out",
+            "/certificate export-certificate ../../out",
+            "/system backup save name=../out",
+            "/interface ovpn-server server add name=../out",
+        ] {
+            assert!(engine.execute(cmd, "admin").is_err(), "{cmd}");
+        }
+        assert!(
+            engine
+                .add_generic_entry("interface/ovpn-server/server", row.clone())
+                .is_err()
+        );
+        assert!(!dir.join("out.key").exists() && !dir.join("out.backup").exists());
+        assert!(!pppoe_client_is_writable(&row));
+        engine.warn_unsafe_names();
+        assert!(
+            engine
+                .logs
+                .iter()
+                .any(|l| format!("{l:?}").contains("unsafe in a file path"))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
