@@ -3700,6 +3700,20 @@ pub async fn serve_async<B: SystemBackend + 'static>(
             drop(stream);
             continue;
         };
+        // Plaintext HTTP (www) on non-loopback is denied unless the operator opted in or
+        // scoped `/ip service www address=`; HTTPS (www-ssl) keeps its per-request ACL.
+        if acceptor.is_none() {
+            let allowed = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                let svcs = g.backend().list_generic("ip/service");
+                openros_engine::service_allows_peer(&svcs, "www", peer.ip())
+                    && openros_engine::plaintext_lan_allowed(&svcs, "www", peer.ip())
+            };
+            if !allowed {
+                drop(stream);
+                continue;
+            }
+        }
         let peer_ip = peer.ip().to_string();
         let engine = Arc::clone(&engine);
         let auth = Arc::clone(&auth);

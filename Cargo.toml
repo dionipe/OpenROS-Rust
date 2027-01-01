@@ -18,7 +18,9 @@ members = [
     "crates/openros-proto-rest",
     "crates/openros-proto-winbox",
     "crates/openros-cli",
+    "crates/openros-pkgsig",
     "bin/openrosd",
+    "bin/openros-verify",
 ]
 
 [workspace.package]

@@ -15600,6 +15600,38 @@ pub fn service_allows_peer(
     cidrs.iter().any(|c| peer_ip_matches_cidr(peer, c))
 }
 
+/// Operator opt-in for plaintext management listeners on non-loopback networks:
+/// `OPENROS_ALLOW_INSECURE_LAN=1`, the persistent `allow-insecure-lan` marker, or the
+/// one-boot `bootstrap-open` marker created by the init script while no config is saved yet.
+pub fn insecure_lan_allowed() -> bool {
+    std::env::var("OPENROS_ALLOW_INSECURE_LAN").as_deref() == Ok("1")
+        || [
+            "/rw/etc/openros/allow-insecure-lan",
+            "/rw/etc/openros/bootstrap-open",
+        ]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists())
+}
+
+/// Plaintext (non-TLS) management listener gate. Non-loopback peers are refused unless the
+/// operator opted in (`insecure_lan_allowed`) or explicitly scoped the service with a
+/// non-empty `/ip service <name> address=` whitelist (which `service_allows_peer` already matched).
+pub fn plaintext_lan_allowed(
+    services: &[BTreeMap<String, String>],
+    service_name: &str,
+    peer: std::net::IpAddr,
+) -> bool {
+    if peer.is_loopback() || insecure_lan_allowed() {
+        return true;
+    }
+    services
+        .iter()
+        .find(|r| r.get("name").map(String::as_str) == Some(service_name))
+        .and_then(|r| r.get("address"))
+        .map(|a| !a.trim().is_empty())
+        .unwrap_or(false)
+}
+
 pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
     if let Some(raw_pw) = fields.get("password").cloned() {
         let was_hashed = openros_auth::is_stored_password_hash(&raw_pw);

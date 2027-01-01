@@ -167,6 +167,7 @@ apply_system_file() {
 # 3. Apply scheduled extra package ops, downgrades, and staged .orospkg updates
 if [ -n "$DATA_DEV" ]; then
     mkdir -p /mnt/rw/etc/openros /mnt/rw/files /mnt/rw/packages /mnt/rw/upgrade
+    chmod 700 /mnt/rw/upgrade /mnt/rw/packages 2>/dev/null || true
     echo "$DATA_DEV" > /run/openros-persistent
 
     for sched in /mnt/rw/packages/*.schedule; do
@@ -213,7 +214,7 @@ if [ -n "$DATA_DEV" ]; then
     fi
 
     STAGE_DIR="/mnt/rw/upgrade/.stage"
-    for pkg in /mnt/rw/upgrade/*.orospkg /mnt/rw/files/*.orospkg; do
+    for pkg in /mnt/rw/upgrade/*.orospkg; do
         [ -f "$pkg" ] || continue
         PFILE="$(basename "$pkg")"
         rm -rf "$STAGE_DIR"
@@ -224,13 +225,18 @@ if [ -n "$DATA_DEV" ]; then
             mv "$pkg" "${pkg}.failed" 2>/dev/null || true
             continue
         fi
-        if [ -f "$STAGE_DIR/SHA256SUMS" ]; then
-            if ! (cd "$STAGE_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
-                log_upgrade "ERROR: SHA256 verification failed for ${PFILE}"
-                rm -rf "$STAGE_DIR"
-                mv "$pkg" "${pkg}.failed" 2>/dev/null || true
-                continue
-            fi
+        if [ ! -f "$STAGE_DIR/SHA256SUMS" ] || ! (cd "$STAGE_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+            log_upgrade "ERROR: SHA256 verification failed for ${PFILE} (missing or invalid SHA256SUMS)"
+            rm -rf "$STAGE_DIR"
+            mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+            continue
+        fi
+        if [ ! -f /pkg-pubkey ] || [ ! -f "$STAGE_DIR/SHA256SUMS.sig" ] || [ ! -x /bin/openros-verify ] || \
+            ! /bin/openros-verify /pkg-pubkey "$STAGE_DIR/SHA256SUMS.sig" "$STAGE_DIR/SHA256SUMS" >/dev/null 2>&1; then
+            log_upgrade "ERROR: invalid or missing Ed25519 signature for ${PFILE}"
+            rm -rf "$STAGE_DIR"
+            mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+            continue
         fi
         KIND=""
         NAME=""
@@ -308,17 +314,7 @@ if [ -n "$DATA_DEV" ]; then
         rm -rf "$STAGE_DIR"
     done
 
-    if [ -f /mnt/rw/files/system.sqfs ]; then
-        if is_writable_boot_dev && remount_boot_rw; then
-            if apply_system_file /mnt/rw/files/system.sqfs "$ROOTFILE"; then
-                remount_boot_ro
-                rm -f /mnt/rw/files/system.sqfs
-                log_upgrade "Upgraded base system from raw system.sqfs"
-            else
-                remount_boot_ro
-            fi
-        fi
-    fi
+    # Unsigned raw system.sqfs drop-ins are not applied; only signed .orospkg packages.
 fi
 
 # 4. Mount base SquashFS with automatic rollback to .bak if corrupted
