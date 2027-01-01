@@ -580,15 +580,12 @@ fn sync_runtime_services(rt: &SharedRuntime) {
                     .cloned()
                     .unwrap_or_default();
                 let mut domains = std::collections::BTreeSet::new();
-                if let Some(fname) = r.get("file").filter(|s| !s.is_empty()) {
-                    let p = if fname.starts_with('/') {
-                        PathBuf::from(fname)
-                    } else {
-                        PathBuf::from("/rw/files").join(fname)
-                    };
-                    if let Ok(text) = std::fs::read_to_string(&p) {
-                        domains.extend(openros_daemons::dns_proxy::parse_adlist_text(&text));
-                    }
+                if let Some(fname) = r.get("file").filter(|s| !s.is_empty())
+                    && let Ok(p) =
+                        openros_engine::resolve_confined_file_path(Path::new("/rw/files"), fname)
+                    && let Ok(text) = std::fs::read_to_string(&p)
+                {
+                    domains.extend(openros_daemons::dns_proxy::parse_adlist_text(&text));
                 }
                 // Check cached downloaded adlist file by sanitized ID
                 let cache_path = format!("/run/openros-adlist-{}.txt", id.trim_start_matches('*'));
@@ -2775,12 +2772,19 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
     let mut session_owns_safe_mode = false;
     let mut last_actor = String::from("admin");
 
+    use tokio::io::AsyncReadExt;
+    const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024;
     loop {
         line_buf.clear();
-        let Ok(n) = reader.read_line(&mut line_buf).await else {
+        // OR-49: Cap IPC request line length to 1 MiB so local clients cannot trigger OOM.
+        let Ok(n) = (&mut reader)
+            .take(MAX_IPC_LINE_BYTES + 1)
+            .read_line(&mut line_buf)
+            .await
+        else {
             break;
         };
-        if n == 0 {
+        if n == 0 || (n as u64) > MAX_IPC_LINE_BYTES {
             break;
         }
         let Ok(mut req) = serde_json::from_str::<IpcRequest>(line_buf.trim()) else {

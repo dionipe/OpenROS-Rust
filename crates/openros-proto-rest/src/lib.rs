@@ -851,7 +851,10 @@ fn authorize_rest_request<B: SystemBackend>(
                         || rest_sub.starts_with("generic/user/")
                         || rest_sub == "routing/bird/custom-config"
                         || rest_sub == "tool/proxy-lb/raw-config"
-                        || rest_sub == "container/action"
+                        || rest_sub == "container"
+                        || rest_sub.starts_with("container/")
+                        || rest_sub == "generic/container"
+                        || rest_sub.starts_with("generic/container/")
                         || rest_sub == "system/reset-configuration"
                         || rest_sub == "system/backup/load")
                     && !guard.has_policy(&canonical, Policy::Policy)
@@ -3288,13 +3291,32 @@ where
     let mut chunk = [0u8; 8192];
     let mut expected_total: Option<usize> = None;
     let mut max_bytes = MAX_HTTP_BYTES;
+    const MAX_HEADER_BYTES: usize = 32 * 1024;
+    const MAX_PREAUTH_BODY_BYTES: usize = 64 * 1024;
 
     while raw.len() < max_bytes {
-        let n = stream.read(&mut chunk).await?;
+        // OR-17: Enforce read timeout so slowloris/stalled clients cannot hold FDs forever.
+        let n =
+            match tokio::time::timeout(std::time::Duration::from_secs(15), stream.read(&mut chunk))
+                .await
+            {
+                Ok(Ok(n)) => n,
+                _ => return Ok(()),
+            };
         if n == 0 {
             break;
         }
         raw.extend_from_slice(&chunk[..n]);
+        if expected_total.is_none() && raw.len() > MAX_HEADER_BYTES {
+            let resp = HttpResponse::json(
+                431,
+                "Request Header Fields Too Large",
+                &json!({"error": 431, "message": "HTTP headers exceed 32 KiB limit"}),
+            );
+            let _ = stream.write_all(&resp.to_wire_bytes()).await;
+            let _ = stream.flush().await;
+            return Ok(());
+        }
         if expected_total.is_none()
             && let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n")
         {
@@ -3303,9 +3325,6 @@ where
                 return handle_sstp_connection(stream, &trailing, peer_addr, engine).await;
             }
             let head = String::from_utf8_lossy(&raw[..hdr_end]);
-            if head.starts_with("POST /rest/files/upload") {
-                max_bytes = MAX_UPLOAD_BYTES;
-            }
             let clen = head
                 .lines()
                 .find_map(|l| {
@@ -3316,6 +3335,38 @@ where
                         .flatten()
                 })
                 .unwrap_or(0);
+            // OR-18: Reject large unauthenticated /rest/ bodies BEFORE allocating or reading them.
+            let is_rest_req = head
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .is_some_and(|p| p.starts_with("/rest/"));
+            if is_rest_req && clen > MAX_PREAUTH_BODY_BYTES {
+                let auth_hdr = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("authorization")
+                        .then(|| v.trim().to_string())
+                });
+                let preauth_ok =
+                    auth_hdr
+                        .as_deref()
+                        .and_then(decode_basic_auth)
+                        .is_some_and(|(u, p)| {
+                            let guard = auth.lock().expect("auth mutex poisoned");
+                            guard.is_ip_locked(&peer_addr).is_none()
+                                && guard.authenticate(&u, &p, Policy::RestApi).is_ok()
+                        });
+                if !preauth_ok {
+                    let resp = HttpResponse::unauthorized();
+                    let _ = stream.write_all(&resp.to_wire_bytes()).await;
+                    let _ = stream.flush().await;
+                    return Ok(());
+                }
+            }
+            if head.starts_with("POST /rest/files/upload") {
+                max_bytes = MAX_UPLOAD_BYTES;
+            }
             expected_total = Some(hdr_end + 4 + clen);
         }
         if let Some(total) = expected_total
@@ -3509,6 +3560,23 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
     } else if !is_mock
         && let Some((program, args)) = openros_cli::parse_streaming_command(&cmd, &[])
     {
+        // OR-20: Enforce Policy::Write + Policy::Policy before spawning shell escape (`!cmd` / `sh`).
+        let allowed_stream = {
+            let guard = auth.lock().expect("auth mutex poisoned");
+            if program == "sh" {
+                guard.has_policy(&actor, Policy::Write) && guard.has_policy(&actor, Policy::Policy)
+            } else if matches!(program.as_str(), "iperf3" | "openros-pkg") {
+                guard.has_policy(&actor, Policy::Write)
+            } else {
+                guard.has_policy(&actor, Policy::Read)
+            }
+        };
+        if !allowed_stream {
+            let _ = write_http_chunk(stream, b"error: not enough permissions\n").await;
+            let _ = stream.write_all(b"0\r\n\r\n").await;
+            let _ = stream.flush().await;
+            return Ok(());
+        }
         use std::io::Read;
         use std::process::{Command, Stdio};
 
@@ -3589,19 +3657,36 @@ pub async fn serve_async<B: SystemBackend + 'static>(
 ) -> io::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     let acceptor = tls.map(TlsAcceptor::from);
+    // OR-17: Cap concurrent HTTP/HTTPS connections and recover on transient accept errors (EMFILE/ENFILE).
+    let sem = Arc::new(tokio::sync::Semaphore::new(128));
     eprintln!(
         "openros-rest ({}) listening on {addr}",
         if acceptor.is_some() { "HTTPS" } else { "HTTP" }
     );
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("openros-rest accept error: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let peer_ip = peer.ip().to_string();
         let engine = Arc::clone(&engine);
         let auth = Arc::clone(&auth);
         let acceptor = acceptor.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Some(acc) = acceptor {
-                if let Ok(tls_stream) = acc.accept(stream).await {
+                if let Ok(Ok(tls_stream)) =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), acc.accept(stream))
+                        .await
+                {
                     let _ = handle_conn(tls_stream, peer_ip, "www-ssl", engine, auth).await;
                 }
             } else {

@@ -43,26 +43,23 @@ if [ ! -s "$SSH_KEY" ] && [ -x /usr/bin/dropbearkey ]; then
     dropbearkey -t ed25519 -f "$SSH_KEY" >/dev/null 2>&1 || true
 fi
 
-# Native Dropbear SSH. Root login and blank passwords are disabled by default.
-# Set OPENROS_ENABLE_SSH=0 to run without SSH, or OPENROS_SSH_ALLOW_BLANK=1
-# only for a trusted local bootstrap network before setting an admin password.
+# Native Dropbear SSH. Root login and blank passwords are rejected.
+# Set OPENROS_ENABLE_SSH=0 to run without SSH; /ip service ssh manages the port.
 if [ "${OPENROS_ENABLE_SSH:-1}" = "1" ] && [ -x /sbin/dropbear ]; then
-    DB_FLAGS="-F -E -R -w -p ${OPENROS_SSH_PORT:-22}"
-    if [ ! -f "$RW_DIR/etc/openros/.admin-password-set" ] \
-        && [ "${OPENROS_SSH_ALLOW_BLANK:-0}" = "1" ]; then
-        DB_FLAGS="$DB_FLAGS -B"
-    fi
-    /sbin/dropbear $DB_FLAGS >>/run/openros-ssh.log 2>&1 &
+    /sbin/dropbear -F -E -R -w -p 22 >>/run/openros-ssh.log 2>&1 &
 
-    # Setting the admin password makes openrosd kill Dropbear so it can drop -B.
-    # Restart it once without blank-password support unless the daemon already did.
+    # Setting the admin password makes openrosd kill Dropbear. Restart it once
+    # with the current /ip service ssh port unless it is already listening
+    # (or SSH was disabled in the service table).
     (
         while [ ! -f "$RW_DIR/etc/openros/.admin-password-set" ]; do
             sleep 2
         done
         sleep 2
-        if ! ss -ltn 2>/dev/null | grep -q ":${OPENROS_SSH_PORT:-22} "; then
-            /sbin/dropbear -F -E -R -w -p "${OPENROS_SSH_PORT:-22}" >>/run/openros-ssh.log 2>&1 &
+        SVC="$(openrosd exec "/ip service print" 2>/dev/null || true)"
+        PORT="$(printf '%s\n' "$SVC" | awk '$2=="ssh"{print $3; exit} $2=="X"&&$3=="ssh"{exit}')"
+        if [ -n "$PORT" ] && ! ss -ltn 2>/dev/null | grep -q ":${PORT} "; then
+            /sbin/dropbear -F -E -R -w -p "$PORT" >>/run/openros-ssh.log 2>&1 &
         fi
     ) &
 fi

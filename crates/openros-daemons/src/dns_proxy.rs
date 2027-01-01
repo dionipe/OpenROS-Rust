@@ -769,9 +769,18 @@ pub async fn serve_tcp(
 ) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
+    // OR-17: Bound concurrent TCP DNS connections and recover on transient accept errors (EMFILE/ENFILE).
+    let sem = Arc::new(tokio::sync::Semaphore::new(64));
     let mut handled = 0u32;
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("dns-tcp accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let allowed = {
             let guard = resolver.lock().expect("dns resolver mutex poisoned");
             guard.allow_remote_requests || peer.ip().is_loopback()
@@ -779,8 +788,12 @@ pub async fn serve_tcp(
         if !allowed {
             continue;
         }
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            continue;
+        };
         let res = Arc::clone(&resolver);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_tcp_conn(stream, res).await;
         });
         handled += 1;
@@ -809,7 +822,12 @@ async fn handle_tcp_conn(
             break;
         }
         let mut query = vec![0u8; qlen];
-        if stream.read_exact(&mut query).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut query))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .is_none()
+        {
             break;
         }
         if let Some(resp) = resolve_with_upstream(query, Arc::clone(&resolver)).await {

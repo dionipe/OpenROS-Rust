@@ -173,7 +173,12 @@ pub fn parse_dhcp_option_value(raw: &str) -> Option<Vec<u8>> {
             .chars()
             .filter(|c| !c.is_whitespace() && *c != ':')
             .collect();
-        if clean.is_empty() || !clean.len().is_multiple_of(2) {
+        // OR-37: Verify ASCII hex before slicing 2-byte chunks so multi-byte UTF-8 never panics.
+        if clean.is_empty()
+            || !clean.is_ascii()
+            || !clean.len().is_multiple_of(2)
+            || !clean.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             return None;
         }
         let mut out = Vec::with_capacity(clean.len() / 2);

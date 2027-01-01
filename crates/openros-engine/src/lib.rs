@@ -220,6 +220,7 @@ impl<B: SystemBackend> Engine<B> {
         table: &str,
         mut fields: BTreeMap<String, String>,
     ) -> Result<String, String> {
+        validate_generic_fields(table, &fields)?;
         if table == "user" {
             let uname = fields.get("name").cloned().unwrap_or_default();
             protect_user_credentials(&uname, &mut fields);
@@ -236,6 +237,7 @@ impl<B: SystemBackend> Engine<B> {
         id: &str,
         mut fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
+        validate_generic_fields(table, &fields)?;
         if table == "user" {
             let disabling = fields.get("disabled").map(String::as_str) == Some("yes");
             let demoting = fields
@@ -1040,6 +1042,8 @@ impl<B: SystemBackend> Engine<B> {
                     if (menu_path == "user"
                         || menu_path == "user/group"
                         || menu_path.starts_with("user/")
+                        || menu_path == "container"
+                        || menu_path.starts_with("container/")
                         || menu_path == "system/reset-configuration"
                         || (menu_path == "system/backup" && v == "load"))
                         && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
@@ -1052,6 +1056,12 @@ impl<B: SystemBackend> Engine<B> {
                     {
                         return Err("not enough permissions (requires sensitive)".into());
                     }
+                }
+
+                // OR-09 & OR-10: Centrally reject control characters / unsafe names on mutating commands.
+                if !is_read_only_verb {
+                    let (_, kv_check) = parse_args(&args);
+                    validate_generic_fields(&menu_path, &kv_check)?;
                 }
 
                 // [J-02] Include `sign` so signed certificate metadata persists across restarts
@@ -1109,6 +1119,73 @@ impl<B: SystemBackend> Engine<B> {
                     }
                 }
 
+                // Reject invalid hotspot users instead of silently storing them:
+                // duplicate/empty names and unknown properties must trap like
+                // RouterOS, otherwise voucher provisioning (ROSAPI/REST/CLI all
+                // funnel through here) reports success for dirty data.
+                if matches!(v.as_str(), "add" | "set") && menu_path == hotspot::HS_USERS {
+                    const HS_USER_PROPS: &[&str] = &[
+                        "name",
+                        "password",
+                        "profile",
+                        "server",
+                        "address",
+                        "mac-address",
+                        "email",
+                        "routes",
+                        "limit-uptime",
+                        "limit-bytes-in",
+                        "limit-bytes-out",
+                        "limit-bytes-total",
+                        "uptime",
+                        "bytes-in",
+                        "bytes-out",
+                        "comment",
+                        "disabled",
+                        "numbers",
+                        ".id",
+                        "place-before",
+                    ];
+                    let (pos_hs, kv_hs) = parse_args(&args);
+                    for k in kv_hs.keys() {
+                        if !HS_USER_PROPS.contains(&k.as_str()) {
+                            return Err(format!("unknown property '{k}' on '/{menu_path}'"));
+                        }
+                    }
+                    let existing = self.backend.list_generic(hotspot::HS_USERS);
+                    if v == "add" {
+                        let name = kv_hs
+                            .get("name")
+                            .map(|n| n.trim())
+                            .filter(|n| !n.is_empty())
+                            .ok_or("missing parameter 'name'")?;
+                        if existing
+                            .iter()
+                            .any(|u| u.get("name").map(String::as_str) == Some(name))
+                        {
+                            return Err(format!("hotspot user '{name}' already exists"));
+                        }
+                    } else if let Some(raw_name) = kv_hs.get("name") {
+                        let name = raw_name.trim();
+                        if name.is_empty() {
+                            return Err("missing parameter 'name'".into());
+                        }
+                        if let Ok(targets) = self.resolve_targets(&pos_hs, &kv_hs, &existing, false)
+                        {
+                            if targets.len() > 1 {
+                                return Err(format!("hotspot user '{name}' already exists"));
+                            }
+                            if existing.iter().any(|u| {
+                                u.get("name").map(String::as_str) == Some(name)
+                                    && !targets.iter().any(|t| {
+                                        Some(t.as_str()) == u.get(".id").map(String::as_str)
+                                    })
+                            }) {
+                                return Err(format!("hotspot user '{name}' already exists"));
+                            }
+                        }
+                    }
+                }
                 // [I-06] Refuse veth container netns IP/gateway settings (containers use host network)
                 if matches!(v.as_str(), "add" | "set") && menu_path == "interface/veth" {
                     let (_, kv_veth) = parse_args(&args);
@@ -3837,6 +3914,7 @@ impl<B: SystemBackend> Engine<B> {
                     .get("url")
                     .or_else(|| positional.first())
                     .ok_or("missing parameter 'url'")?;
+                validate_http_url(url)?;
                 let default_name = url
                     .rsplit('/')
                     .next()
@@ -3865,17 +3943,21 @@ impl<B: SystemBackend> Engine<B> {
                 // [J-10] Bound remote fetch time so stalled servers never lock the router indefinitely
                 cmd.args([
                     "-fsSL",
+                    "--proto",
+                    "=http,https",
+                    "--proto-redir",
+                    "=http,https",
                     "--connect-timeout",
                     "5",
                     "--max-time",
                     "30",
                     "-o",
                     &dst.to_string_lossy(),
-                    url,
                 ]);
                 if kv.get("check-certificate").map(String::as_str) == Some("no") {
                     cmd.arg("-k");
                 }
+                cmd.arg("--").arg(url);
                 let out = cmd
                     .output()
                     .map_err(|e| format!("failed to run {curl}: {e}"))?;
@@ -8462,6 +8544,9 @@ impl<B: SystemBackend> Engine<B> {
                 let targets = self.resolve_targets(&positional, &kv, &rows, false)?;
                 let mut updates = kv.clone();
                 updates.remove("numbers");
+                if let Some(new_name) = updates.get("name") {
+                    openros_auth::validate_username(new_name)?;
+                }
                 if let Some(group) = updates.get("group") {
                     let groups = self.backend.list_generic("user/group");
                     if !groups
@@ -10508,10 +10593,7 @@ impl<B: SystemBackend> Engine<B> {
                 let mut fields = kv.clone();
                 if matches!(
                     path,
-                    "system/scheduler"
-                        | "system/script"
-                        | "tool/traffic-monitor"
-                        | "tool/netwatch"
+                    "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
                 ) {
                     fields.insert("owner".into(), actor.to_string());
                 }
@@ -10525,10 +10607,7 @@ impl<B: SystemBackend> Engine<B> {
                 updates.remove("numbers");
                 if matches!(
                     path,
-                    "system/scheduler"
-                        | "system/script"
-                        | "tool/traffic-monitor"
-                        | "tool/netwatch"
+                    "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
                 ) {
                     updates.insert("owner".into(), actor.to_string());
                 }
@@ -12480,27 +12559,36 @@ fn reload_adlists(
         };
         let mut text = String::new();
         if let Some(fname) = r.get("file").filter(|s| !s.is_empty()) {
-            let p = if fname.starts_with('/') {
-                PathBuf::from(fname)
-            } else {
-                files_dir.join(fname)
-            };
-            if let Ok(s) = std::fs::read_to_string(&p) {
+            if let Ok(p) = resolve_confined_file_path(files_dir, fname)
+                && let Ok(s) = std::fs::read_to_string(&p)
+            {
                 text.push_str(&s);
             }
         } else if let Some(url) = r.get("url").filter(|s| !s.is_empty())
             && !is_mock
         {
+            if validate_http_url(url).is_err() {
+                continue;
+            }
             let curl = if std::path::Path::new("/usr/bin/curl").exists() {
                 "/usr/bin/curl"
             } else {
                 "curl"
             };
             let mut cmd = std::process::Command::new(curl);
-            cmd.args(["-fsSL", "--max-time", "15", url]);
+            cmd.args([
+                "-fsSL",
+                "--proto",
+                "=http,https",
+                "--proto-redir",
+                "=http,https",
+                "--max-time",
+                "15",
+            ]);
             if r.get("ssl-verify").map(String::as_str) == Some("no") {
                 cmd.arg("-k");
             }
+            cmd.arg("--").arg(url);
             if let Ok(out) = cmd.output()
                 && out.status.success()
             {
@@ -15196,6 +15284,134 @@ pub fn tokenize(line: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// OR-08: Allow only `http://` or `https://` URLs with no leading `-` or control characters.
+pub fn validate_http_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return Err(format!("invalid URL '{url}'"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err("only http:// and https:// URLs are allowed".into());
+    }
+    Ok(())
+}
+
+/// OR-09: Reject CR, LF, NUL, and other ASCII control characters in config values to prevent
+/// directive injection into rendered daemon configs (OpenVPN, pppd, strongSwan, HAProxy, FRR, nft, tc).
+pub fn validate_no_control_chars(key: &str, val: &str) -> Result<(), String> {
+    if val
+        .bytes()
+        .any(|b| b == b'\0' || b == b'\r' || b == b'\n' || (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return Err(format!(
+            "parameter '{key}' cannot contain newline or control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Returns true if `key` legitimately accepts multi-line text (scripts, notes, PEM certs, raw configs).
+pub fn is_multiline_allowed_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "source"
+            | "on-event"
+            | "up-script"
+            | "down-script"
+            | "note"
+            | "body"
+            | "key"
+            | "certificate"
+            | "custom-config"
+            | "raw-config"
+            | "comment"
+    )
+}
+
+/// OR-10: Strict safe object name (`[A-Za-z0-9._-]`, len 1..=64, no leading `.` or `-`, no `..` or `/`).
+pub fn validate_safe_object_name(kind: &str, name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 64
+        || bytes[0] == b'-'
+        || bytes[0] == b'.'
+        || name.contains("..")
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(format!(
+            "invalid {kind} name '{name}' (allowed: A-Z, a-z, 0-9, '_', '-', '.'; no leading '-' or '..')"
+        ));
+    }
+    Ok(())
+}
+
+/// OR-39: Strictly confine a user-supplied file name inside `files_dir`.
+/// Rejects absolute paths, `..`, path separators, and symlinks escaping `files_dir`.
+pub fn resolve_confined_file_path(
+    files_dir: &std::path::Path,
+    raw_name: &str,
+) -> Result<PathBuf, String> {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!(
+            "file path '{raw_name}' must be a plain filename inside the Files directory"
+        ));
+    }
+    let joined = files_dir.join(trimmed);
+    if let Ok(canon_dir) = std::fs::canonicalize(files_dir)
+        && let Ok(canon_file) = std::fs::canonicalize(&joined)
+        && !canon_file.starts_with(&canon_dir)
+    {
+        return Err(format!(
+            "file '{raw_name}' escapes the Files directory via symlink"
+        ));
+    }
+    Ok(joined)
+}
+
+fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Result<(), String> {
+    for (k, v) in fields {
+        if !is_multiline_allowed_key(k) {
+            validate_no_control_chars(k, v)?;
+        }
+    }
+    if matches!(
+        table,
+        "certificate"
+            | "interface/pppoe-client"
+            | "interface/pppoe-server"
+            | "interface/ovpn-client"
+            | "interface/ovpn-server"
+            | "interface/l2tp-client"
+            | "interface/pptp-client"
+            | "container"
+            | "container/mounts"
+    ) && let Some(name) = fields.get("name").filter(|n| !n.is_empty())
+    {
+        validate_safe_object_name(table, name)?;
+    }
+    if table == "container/mounts"
+        && let Some(src) = fields.get("src").filter(|s| !s.is_empty())
+    {
+        container::validate_mount_src(src, std::path::Path::new("/rw/containers"))?;
+    }
+    Ok(())
+}
+
 /// Returns true if `key` names a credential-shaped field (password, PSK, private key, API
 /// token, etc.) that must never be echoed back in a read response -- only ever written.
 pub fn is_secret_param_key(key: &str) -> bool {
@@ -15402,7 +15618,8 @@ pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, St
     }
 }
 
-fn system_software_id() -> String {
+/// Return the persistent installation software ID used by `/system license print`.
+pub fn system_software_id() -> String {
     const PERSIST_PATH: &str = "/rw/etc/openros/software-id";
     if let Ok(saved) = std::fs::read_to_string(PERSIST_PATH) {
         let trimmed = saved.trim();
@@ -15500,6 +15717,99 @@ mod tests {
         assert!(!engine.safe_mode_active());
         assert_eq!(engine.identity(), "lab-rust");
         assert_eq!(engine.backend().list_addresses().len(), 0);
+    }
+
+    #[test]
+    fn hotspot_user_add_rejects_duplicate_empty_and_unknown_property() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/ip hotspot user add name=voucher1 password=secret profile=default",
+                "admin",
+            )
+            .unwrap();
+        let dup = engine
+            .execute("/ip hotspot user add name=voucher1 password=other", "admin")
+            .unwrap_err();
+        assert!(dup.contains("already exists"), "{dup}");
+        let empty = engine
+            .execute("/ip hotspot user add name= password=secret", "admin")
+            .unwrap_err();
+        assert!(empty.contains("missing parameter 'name'"), "{empty}");
+        let missing = engine
+            .execute("/ip hotspot user add password=secret", "admin")
+            .unwrap_err();
+        assert!(missing.contains("missing parameter 'name'"), "{missing}");
+        let bogus = engine
+            .execute("/ip hotspot user add name=voucher2 bogus-attr=xyz", "admin")
+            .unwrap_err();
+        assert!(bogus.contains("unknown property 'bogus-attr'"), "{bogus}");
+        // Valid add still works and only valid rows were stored.
+        engine
+            .execute(
+                "/ip hotspot user add name=voucher2 password=secret limit-uptime=1h",
+                "admin",
+            )
+            .unwrap();
+        let names: Vec<String> = engine
+            .backend()
+            .list_generic(hotspot::HS_USERS)
+            .iter()
+            .filter_map(|u| u.get("name").cloned())
+            .collect();
+        assert_eq!(names, vec!["voucher1".to_string(), "voucher2".to_string()]);
+    }
+
+    #[test]
+    fn hotspot_user_set_rejects_rename_to_duplicate_empty_and_unknown_property() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/ip hotspot user add name=alice password=secret", "admin")
+            .unwrap();
+        engine
+            .execute("/ip hotspot user add name=bob password=secret", "admin")
+            .unwrap();
+        let bob_id = engine
+            .backend()
+            .list_generic(hotspot::HS_USERS)
+            .iter()
+            .find(|u| u.get("name").map(String::as_str) == Some("bob"))
+            .and_then(|u| u.get(".id").cloned())
+            .unwrap();
+        let dup = engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} name=alice"),
+                "admin",
+            )
+            .unwrap_err();
+        assert!(dup.contains("already exists"), "{dup}");
+        let empty = engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} name="),
+                "admin",
+            )
+            .unwrap_err();
+        assert!(empty.contains("missing parameter 'name'"), "{empty}");
+        let bogus = engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} bogus-attr=xyz"),
+                "admin",
+            )
+            .unwrap_err();
+        assert!(bogus.contains("unknown property 'bogus-attr'"), "{bogus}");
+        // Renaming to a fresh name and keeping the same name both still work.
+        engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} name=bobby"),
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} name=bobby disabled=yes"),
+                "admin",
+            )
+            .unwrap();
     }
 
     #[test]
@@ -16773,7 +17083,10 @@ mod tests {
 
         // Adding a second active full admin allows disabling the first, but not both
         engine
-            .execute("/user add name=ops group=full password=OpsSecret123!", "admin")
+            .execute(
+                "/user add name=ops group=full password=OpsSecret123!",
+                "admin",
+            )
             .unwrap();
         engine.execute("/user disable admin", "ops").unwrap();
         assert!(
@@ -16842,8 +17155,14 @@ mod tests {
             &dst.backend().list_generic("user/group"),
             &dst.backend().list_generic("user"),
         );
-        assert!(auth.authenticate("ops", "", openros_auth::Policy::RestApi).is_err());
-        assert!(auth.authenticate("ops", "", openros_auth::Policy::Local).is_err());
+        assert!(
+            auth.authenticate("ops", "", openros_auth::Policy::RestApi)
+                .is_err()
+        );
+        assert!(
+            auth.authenticate("ops", "", openros_auth::Policy::Local)
+                .is_err()
+        );
     }
 
     #[test]
@@ -16853,7 +17172,10 @@ mod tests {
             .execute("/user add name=noc group=write password=NocPass!1", "admin")
             .unwrap();
         engine
-            .execute("/user add name=tempfull group=full password=SecretOld99!", "admin")
+            .execute(
+                "/user add name=tempfull group=full password=SecretOld99!",
+                "admin",
+            )
             .unwrap();
         engine.execute("/user remove tempfull", "admin").unwrap();
 
@@ -16875,10 +17197,7 @@ mod tests {
 
     #[test]
     fn or06_backup_requires_policy_sensitive_and_uses_per_device_random_key() {
-        let tmp = std::env::temp_dir().join(format!(
-            "openros-or06-test-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("openros-or06-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -16889,9 +17208,15 @@ mod tests {
             .unwrap();
 
         // Write user lacks `sensitive` and `policy` -> denied
-        assert!(engine.execute("/system backup save name=t1", "noc").is_err());
+        assert!(
+            engine
+                .execute("/system backup save name=t1", "noc")
+                .is_err()
+        );
         // Admin succeeds
-        engine.execute("/system backup save name=t1", "admin").unwrap();
+        engine
+            .execute("/system backup save name=t1", "admin")
+            .unwrap();
         // Backup must NOT decrypt with the old hardcoded "openros-device-key"
         let backup_path = tmp.join("t1.backup");
         assert!(
@@ -16899,9 +17224,17 @@ mod tests {
             "OR-06: device backup must not use hardcoded openros-device-key"
         );
         // Admin verify & load succeed with per-device key; write user denied
-        engine.execute("/system backup verify name=t1.backup", "admin").unwrap();
-        assert!(engine.execute("/system backup load name=t1.backup", "noc").is_err());
-        engine.execute("/system backup load name=t1.backup", "admin").unwrap();
+        engine
+            .execute("/system backup verify name=t1.backup", "admin")
+            .unwrap();
+        assert!(
+            engine
+                .execute("/system backup load name=t1.backup", "noc")
+                .is_err()
+        );
+        engine
+            .execute("/system backup load name=t1.backup", "admin")
+            .unwrap();
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -16913,11 +17246,15 @@ mod tests {
             .execute("/user add name=noc group=write password=NocPass!1", "admin")
             .unwrap();
         assert!(
-            engine.execute("/system reset-configuration", "noc").is_err(),
+            engine
+                .execute("/system reset-configuration", "noc")
+                .is_err(),
             "OR-07: write user must not run /system reset-configuration"
         );
         assert!(
-            engine.execute("/system reset-configuration", "admin").is_ok(),
+            engine
+                .execute("/system reset-configuration", "admin")
+                .is_ok(),
             "full admin can run /system reset-configuration"
         );
     }
@@ -16926,7 +17263,10 @@ mod tests {
     fn or13_sensitive_policy_redacts_secrets_in_print_and_export() {
         let mut engine = Engine::new(MockBackend::new());
         engine
-            .execute("/user add name=viewer group=read password=ViewerPass!1", "admin")
+            .execute(
+                "/user add name=viewer group=read password=ViewerPass!1",
+                "admin",
+            )
             .unwrap();
         engine
             .execute(
@@ -16956,8 +17296,96 @@ mod tests {
         // Read user export must not contain WireGuard private-key
         let exp_read = engine.execute("/export", "viewer").unwrap();
         assert!(
-            !exp_read.text.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            !exp_read
+                .text
+                .contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             "OR-13: read user /export must strip WireGuard private-key"
         );
+    }
+
+    #[test]
+    fn or08_or09_or10_or11_or39_central_input_validation_blocks_injections_and_traversals() {
+        // OR-08: URL validation blocks curl flags and file:// scheme
+        assert!(validate_http_url("-K/etc/passwd").is_err());
+        assert!(validate_http_url("file:///etc/shadow").is_err());
+        assert!(validate_http_url("gopher://127.0.0.1/").is_err());
+        assert!(validate_http_url("https://example.com/list.txt").is_ok());
+        assert!(validate_http_url("http://192.0.2.1/file.rsc").is_ok());
+
+        let mut engine = Engine::new(MockBackend::new());
+        assert!(
+            engine
+                .execute("/tool fetch url=file:///etc/shadow", "admin")
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute("/tool fetch url=-K/tmp/evil", "admin")
+                .is_err()
+        );
+
+        // OR-09: Control characters / newlines rejected in daemon config parameters
+        assert!(validate_no_control_chars("user", "alice\nplugin /bin/sh").is_err());
+        assert!(validate_no_control_chars("address", "10.0.0.1\r\nexec /bin/sh").is_err());
+        let mut bad_ovpn = BTreeMap::new();
+        bad_ovpn.insert("name".into(), "ovpn1".into());
+        bad_ovpn.insert("user".into(), "alice\nscript-security 3".into());
+        assert!(
+            engine
+                .add_generic_entry("interface/ovpn-client", bad_ovpn)
+                .is_err()
+        );
+
+        // OR-10: Unsafe object names (path traversal) rejected
+        assert!(validate_safe_object_name("certificate", "../../etc/evil").is_err());
+        assert!(validate_safe_object_name("interface/pppoe-client", "-bad").is_err());
+        assert!(validate_safe_object_name("certificate", "router-ca_01.pem").is_ok());
+        let mut bad_cert = BTreeMap::new();
+        bad_cert.insert("name".into(), "../../etc/openros-evil".into());
+        assert!(engine.add_generic_entry("certificate", bad_cert).is_err());
+
+        // OR-11: Container mount rejects host `/` and requires Policy::Policy for write users
+        assert!(
+            container::validate_mount_src("/", std::path::Path::new("/rw/containers")).is_err()
+        );
+        assert!(
+            container::validate_mount_src("/etc", std::path::Path::new("/rw/containers")).is_err()
+        );
+        assert!(
+            container::validate_mount_src(
+                "/rw/containers/mounts/../../etc",
+                std::path::Path::new("/rw/containers")
+            )
+            .is_err()
+        );
+        assert!(
+            container::validate_mount_src(
+                "/rw/containers/mounts/app1",
+                std::path::Path::new("/rw/containers")
+            )
+            .is_ok()
+        );
+        engine
+            .execute("/user add name=noc group=write password=NocPass!1", "admin")
+            .unwrap();
+        assert!(
+            engine
+                .execute("/container mounts add name=m1 src=/ dst=/host", "noc")
+                .is_err(),
+            "OR-11: write user must not add container mounts"
+        );
+        assert!(
+            engine
+                .execute("/container mounts add name=m1 src=/ dst=/host", "admin")
+                .is_err(),
+            "OR-11: even admin must not bind-mount host root '/'"
+        );
+
+        // OR-39: Confined file path rejects absolute paths and traversal
+        let dir = std::path::Path::new("/tmp");
+        assert!(resolve_confined_file_path(dir, "/etc/passwd").is_err());
+        assert!(resolve_confined_file_path(dir, "../etc/shadow").is_err());
+        assert!(resolve_confined_file_path(dir, "sub/file.rsc").is_err());
+        assert!(resolve_confined_file_path(dir, "backup.rsc").is_ok());
     }
 }

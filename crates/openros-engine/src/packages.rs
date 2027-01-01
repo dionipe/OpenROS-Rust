@@ -274,7 +274,7 @@ fn run_curl_download_with_progress(
     }
 }
 
-fn sha256_file_hex(path: &Path) -> Result<String, String> {
+pub(crate) fn sha256_file_hex(path: &Path) -> Result<String, String> {
     let mut file =
         fs::File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -1183,21 +1183,49 @@ pub fn download_update_with_progress(
         return Err("downloaded .orospkg is missing manifest.env".into());
     }
 
-    // Verify SHA256 against SHA256SUMS if provided by the release
+    // OR-12: Verify SHA256 against SHA256SUMS fail-closed (never silently skip on fetch error or missing entry)
     if !state.sha256_url.is_empty() {
+        let lower_sha_url = state.sha256_url.trim().to_ascii_lowercase();
+        if !lower_sha_url.starts_with("https://") || lower_sha_url.starts_with('-') {
+            let _ = fs::remove_file(&part_path);
+            state.state = 1;
+            state.status = "ERROR: sha256_url must use https://".into();
+            on_progress(state);
+            return Err("sha256_url must use https://".into());
+        }
         state.state = 2;
         state.status = "verifying SHA256 checksum...".into();
         on_progress(state);
 
         let mut s_args = build_curl_common_args(state);
-        s_args.push("--max-time".into());
-        s_args.push("30".into());
-        s_args.push(state.sha256_url.clone());
-        if let Ok(s_out) = Command::new(curl).args(&s_args).output()
-            && s_out.status.success()
-        {
-            let sums = String::from_utf8_lossy(&s_out.stdout);
-            if let Some(expected) = sums.lines().find_map(|line| {
+        s_args.extend([
+            "--proto".into(),
+            "=https".into(),
+            "--proto-redir".into(),
+            "=https".into(),
+            "--max-time".into(),
+            "30".into(),
+            "--".into(),
+            state.sha256_url.clone(),
+        ]);
+        let s_out = Command::new(curl).args(&s_args).output().map_err(|e| {
+            let _ = fs::remove_file(&part_path);
+            state.status = "ERROR: failed to download SHA256SUMS".into();
+            state.state = 1;
+            on_progress(state);
+            format!("failed to download SHA256SUMS: {e}")
+        })?;
+        if !s_out.status.success() {
+            let _ = fs::remove_file(&part_path);
+            state.status = "ERROR: SHA256SUMS download failed".into();
+            state.state = 1;
+            on_progress(state);
+            return Err("SHA256SUMS download failed (fail-closed)".into());
+        }
+        let sums = String::from_utf8_lossy(&s_out.stdout);
+        let expected = sums
+            .lines()
+            .find_map(|line| {
                 let mut cols = line.split_whitespace();
                 let hash = cols.next()?;
                 let fname = cols.next()?.trim_start_matches('*');
@@ -1206,24 +1234,29 @@ pub fn download_update_with_progress(
                 } else {
                     None
                 }
-            }) {
-                let actual = sha256_file_hex(&part_path).map_err(|e| {
-                    let _ = fs::remove_file(&part_path);
-                    state.status = "ERROR: SHA256 verification failed".into();
-                    state.state = 1;
-                    on_progress(state);
-                    format!("SHA256 verification failed for {asset_name}: {e}")
-                })?;
-                if actual != expected {
-                    let _ = fs::remove_file(&part_path);
-                    state.status = "ERROR: SHA256 checksum mismatch".into();
-                    state.state = 1;
-                    on_progress(state);
-                    return Err(format!(
-                        "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
-                    ));
-                }
-            }
+            })
+            .ok_or_else(|| {
+                let _ = fs::remove_file(&part_path);
+                state.status = "ERROR: asset missing from SHA256SUMS".into();
+                state.state = 1;
+                on_progress(state);
+                format!("asset '{asset_name}' not found in SHA256SUMS (fail-closed)")
+            })?;
+        let actual = sha256_file_hex(&part_path).map_err(|e| {
+            let _ = fs::remove_file(&part_path);
+            state.status = "ERROR: SHA256 verification failed".into();
+            state.state = 1;
+            on_progress(state);
+            format!("SHA256 verification failed for {asset_name}: {e}")
+        })?;
+        if actual != expected {
+            let _ = fs::remove_file(&part_path);
+            state.status = "ERROR: SHA256 checksum mismatch".into();
+            state.state = 1;
+            on_progress(state);
+            return Err(format!(
+                "SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
+            ));
         }
     }
 

@@ -62,12 +62,15 @@ impl ScriptVal {
     }
 }
 
+const MAX_EXPR_DEPTH: usize = 64;
+
 /// Persistent + local script execution environment.
 #[derive(Debug, Default)]
 pub struct ScriptVm {
     pub globals: BTreeMap<String, ScriptVal>,
     pub output: Vec<String>,
     steps: usize,
+    expr_depth: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +348,23 @@ impl ScriptVm {
     }
 
     fn eval_expr<B: SystemBackend>(
+        &mut self,
+        raw: &str,
+        locals: &mut BTreeMap<String, ScriptVal>,
+        engine: &mut Engine<B>,
+        actor: &str,
+    ) -> Result<ScriptVal, String> {
+        // OR-37: Bound expression recursion depth to prevent stack overflow from user input.
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            return Err("expression nesting depth limit exceeded".into());
+        }
+        self.expr_depth += 1;
+        let res = self.eval_expr_inner(raw, locals, engine, actor);
+        self.expr_depth -= 1;
+        res
+    }
+
+    fn eval_expr_inner<B: SystemBackend>(
         &mut self,
         raw: &str,
         locals: &mut BTreeMap<String, ScriptVal>,
@@ -668,6 +688,10 @@ impl ScriptVm {
                     }
                     i += 1;
                 }
+                // OR-37: Check balanced `]` before slicing so unterminated `[` never panics.
+                if depth != 0 || i <= start {
+                    return Err("unterminated '[' in command substitution".into());
+                }
                 let sub = &cmd[start..i - 1];
                 let val = self.eval_command_sub(sub, locals, engine, actor)?;
                 out.push_str(&val.as_str());
@@ -770,14 +794,8 @@ pub fn execute_cli_line<B: SystemBackend>(
             }
         }
         let raw_name = file_arg.ok_or("usage: /import <file.rsc> [dry-run=yes]")?;
-        let path = {
-            let p = std::path::PathBuf::from(&raw_name);
-            if p.is_absolute() && p.exists() {
-                p
-            } else {
-                engine.files_dir().join(&raw_name)
-            }
-        };
+        // OR-39: Strictly confine `/import` to `engine.files_dir()` (reject absolute paths & `..`).
+        let path = openros_engine::resolve_confined_file_path(engine.files_dir(), &raw_name)?;
         let source = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
         let saved_ctx = engine.context().to_vec();

@@ -453,6 +453,16 @@ def scan_sbom(sbom: dict[str, Any]) -> dict[str, Any]:
     high_count = sum(1 for f in findings if f["severity"] == "HIGH")
     rebuild_modes = sorted({f["rebuild_mode"] for f in findings})
 
+    upstream_failed = (not kev_meta.get("loaded", False)) or bool(osv_errors)
+    if kev_count > 0:
+        status = "ACTION_REQUIRED_KEV"
+    elif upstream_failed:
+        status = "UNKNOWN"
+    elif findings:
+        status = "REVIEW_CVE"
+    else:
+        status = "CLEAN"
+
     return {
         "scanned_at": utc_now_iso(),
         "openros_version": sbom.get("metadata", {}).get("component", {}).get("version", ""),
@@ -465,7 +475,7 @@ def scan_sbom(sbom: dict[str, Any]) -> dict[str, Any]:
             "critical_count": crit_count,
             "high_count": high_count,
             "recommended_rebuild_modes": rebuild_modes,
-            "status": "ACTION_REQUIRED_KEV" if kev_count > 0 else ("REVIEW_CVE" if findings else "CLEAN"),
+            "status": status,
         },
         "findings": findings,
     }
@@ -554,6 +564,9 @@ def main() -> int:
         )
         if args.fail_on_kev and s["kev_count"] > 0:
             return 2
+        if s["status"] == "UNKNOWN":
+            print("ERROR: upstream vulnerability feed failed (fail-closed)", file=sys.stderr)
+            return 3
 
     return 0
 

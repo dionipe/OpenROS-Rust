@@ -158,9 +158,18 @@ pub async fn serve_listener<B: SystemBackend + 'static>(
     creds: Arc<Mutex<WinboxCredentials>>,
 ) -> io::Result<()> {
     let local = listener.local_addr()?;
+    // OR-17: Cap concurrent WinBox connections and recover on transient accept errors (EMFILE/ENFILE).
+    let sem = Arc::new(tokio::sync::Semaphore::new(128));
     eprintln!("openros-winbox ({VERSION_BANNER}) listening on {local}");
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("openros-winbox accept error: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         let allowed = {
             let g = engine.lock().expect("engine mutex poisoned");
             let svcs = g.backend().list_generic("ip/service");
@@ -170,10 +179,15 @@ pub async fn serve_listener<B: SystemBackend + 'static>(
             drop(stream);
             continue;
         }
+        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+            drop(stream);
+            continue;
+        };
         let engine = Arc::clone(&engine);
         let auth = Arc::clone(&auth);
         let creds = Arc::clone(&creds);
         tokio::spawn(async move {
+            let _permit = permit;
             let _ = handle_client(stream, engine, auth, creds).await;
         });
     }
@@ -536,20 +550,49 @@ async fn handle_client<B: SystemBackend + 'static>(
     send_handshake_packet(&mut stream, &s0_reply).await?;
 
     // Stage 1: EC-SRP5 client confirmation -> derive AES-128-CBC + HMAC-SHA1 keys
-    let s1_body = match read_handshake_packet(&mut stream).await {
-        Ok(b) => b,
-        Err(e) => {
-            let note = format!("WinBox [{peer}] stage1 read failed: {e}");
-            eprintln!("openros-winbox: {note}");
-            if let Ok(mut g) = engine.lock() {
-                g.record_log("winbox,warning", note);
-            }
-            return Ok(());
+    let peer_ip = peer
+        .parse::<std::net::SocketAddr>()
+        .map(|s| s.ip().to_string())
+        .unwrap_or_else(|_| peer.clone());
+    // OR-30: Enforce unified per-IP brute-force lockout on WinBox login.
+    if let Some(rem) = auth
+        .lock()
+        .expect("auth mutex poisoned")
+        .is_ip_locked(&peer_ip)
+    {
+        let note = format!("WinBox [{peer}] login blocked: brute-force lockout ({rem}s remaining)");
+        eprintln!("openros-winbox: {note}");
+        if let Ok(mut g) = engine.lock() {
+            g.record_log("winbox,warning", note);
         }
-    };
+        return Ok(());
+    }
+    let s1_body =
+        match tokio::time::timeout(Duration::from_secs(15), read_handshake_packet(&mut stream))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                let note = format!("WinBox [{peer}] stage1 read failed: {e}");
+                eprintln!("openros-winbox: {note}");
+                if let Ok(mut g) = engine.lock() {
+                    g.record_log("winbox,warning", note);
+                }
+                return Ok(());
+            }
+            Err(_) => return Ok(()),
+        };
     let (server_cc, keys): ([u8; 32], StreamKeys) = match srp.stage1(&s1_body) {
-        Ok(v) => v,
+        Ok(v) => {
+            auth.lock()
+                .expect("auth mutex poisoned")
+                .record_login_success(&peer_ip);
+            v
+        }
         Err(e) => {
+            auth.lock()
+                .expect("auth mutex poisoned")
+                .record_login_failure(&peer_ip);
             let is_crypt_only = engine
                 .lock()
                 .ok()
@@ -1474,7 +1517,10 @@ fn dispatch_message<B: SystemBackend + 'static>(
         let allowed = {
             let guard = engine.lock().expect("engine mutex poisoned");
             let has_write = guard.actor_has_policy(&session.username, openros_auth::Policy::Write);
-            let needs_policy = matches!(to, [13, 1] | [13, 2]);
+            let needs_policy = matches!(
+                to,
+                [13, 1] | [13, 2] | [146] | [146, 1] | [146, 2] | [146, 3] | [146, 4] | [146, 5]
+            );
             has_write
                 && (!needs_policy
                     || guard.actor_has_policy(&session.username, openros_auth::Policy::Policy))
@@ -1597,10 +1643,18 @@ fn dispatch_message<B: SystemBackend + 'static>(
             vec![base_reply(msg)]
         }
         ([24, 1], STD_LIST) => vec![list_reply(msg, Vec::new())],
-        // WinBox 4 auxiliary item/list probe ([65])
-        ([65], STD_ITEM_GET | STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE) => {
-            vec![base_reply(msg)]
+        // WinBox 4 License (System -> License): return a valid license item so the
+        // startup "License Info" warning popup is not triggered.
+        ([65], STD_ITEM_GET | STD_GET) => {
+            let software_id = openros_engine::system_software_id();
+            let mut rep = base_reply(msg);
+            // Path [65] non-CHR schema: s1 Software ID, sc Serial Number, u4 Level.
+            rep.add_string(0x01, &software_id);
+            rep.add_string(0x0C, &software_id);
+            rep.add_u32(0x04, 6);
+            vec![rep]
         }
+        ([65], STD_SUBSCRIBE | STD_UNSUBSCRIBE) => vec![base_reply(msg)],
         ([65], STD_LIST) => vec![list_reply(msg, Vec::new())],
         // System Resources ([24, 2]): ITEM_GET = overview, LIST = CPU per-core table
         ([24, 2], STD_ITEM_GET) => vec![handle_resources(msg, engine)],
@@ -5315,16 +5369,29 @@ fn handle_terminal<B: SystemBackend + 'static>(
                             && let Some((program, args)) =
                                 openros_cli::parse_streaming_command(trimmed, &chan.ctx)
                         {
-                            // OR-21: Enforce RBAC before spawning terminal streaming commands.
+                            // OR-20 & OR-21: Enforce RBAC before spawning terminal streaming commands.
                             let allowed_stream = {
                                 let guard = engine.lock().expect("engine mutex poisoned");
-                                let needs_write = matches!(program.as_str(), "iperf3" | "openros-pkg");
-                                guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
-                                    && (!needs_write
+                                if program == "sh" {
+                                    guard.actor_has_policy(
+                                        &session.username,
+                                        openros_auth::Policy::Write,
+                                    ) && guard.actor_has_policy(
+                                        &session.username,
+                                        openros_auth::Policy::Policy,
+                                    )
+                                } else {
+                                    let needs_write =
+                                        matches!(program.as_str(), "iperf3" | "openros-pkg");
+                                    guard.actor_has_policy(
+                                        &session.username,
+                                        openros_auth::Policy::Read,
+                                    ) && (!needs_write
                                         || guard.actor_has_policy(
                                             &session.username,
                                             openros_auth::Policy::Write,
                                         ))
+                                }
                             };
                             if !allowed_stream {
                                 out_bytes.extend_from_slice(
@@ -5436,18 +5503,25 @@ fn handle_terminal<B: SystemBackend + 'static>(
                     }
                     c if (0x20..=0x7E).contains(&c) => {
                         utf8_buf.clear();
-                        chan.line_buf.push(c as char);
-                        let prompt = {
-                            let guard = engine.lock().expect("engine mutex poisoned");
-                            guard.prompt_for_context(&session.username, &chan.ctx)
-                        };
-                        redraw_line(&mut out_bytes, &prompt, &chan.line_buf, &chan.ctx);
+                        // OR-52: Cap line_buf to 4 KiB and out_bytes to 128 KiB to prevent O(N^2) frame amplification.
+                        if chan.line_buf.len() < 4096 {
+                            chan.line_buf.push(c as char);
+                        }
+                        if out_bytes.len() < 128 * 1024 {
+                            let prompt = {
+                                let guard = engine.lock().expect("engine mutex poisoned");
+                                guard.prompt_for_context(&session.username, &chan.ctx)
+                            };
+                            redraw_line(&mut out_bytes, &prompt, &chan.line_buf, &chan.ctx);
+                        }
                     }
                     c if c >= 0x80 => {
                         // [B-05] Accept multi-byte UTF-8 characters (e.g., Café, passwords, comments)
                         utf8_buf.push(c);
                         if let Ok(s) = std::str::from_utf8(&utf8_buf) {
-                            chan.line_buf.push_str(s);
+                            if chan.line_buf.len() + s.len() <= 4096 {
+                                chan.line_buf.push_str(s);
+                            }
                             utf8_buf.clear();
                             let prompt = {
                                 let guard = engine.lock().expect("engine mutex poisoned");
@@ -5729,7 +5803,11 @@ fn handle_gui_transfer<B: SystemBackend>(
                 (guard.files_dir().to_path_buf(), ok)
             };
             if !can_upload {
-                return error_reply(msg, ERR_FAILED, "not enough permissions (requires ftp and write)");
+                return error_reply(
+                    msg,
+                    ERR_FAILED,
+                    "not enough permissions (requires ftp and write)",
+                );
             }
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return error_reply(msg, ERR_FAILED, &format!("cannot create files dir: {e}"));
@@ -5975,6 +6053,31 @@ mod tests {
         }
         names.sort();
         assert_eq!(names, vec!["RTBH-IN".to_string(), "export-out".to_string()]);
+    }
+
+    #[test]
+    fn license_probe_returns_valid_license_item() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+        let mut get = M2Message::new();
+        get.add_u32_array(SYS_TO, vec![65]);
+        get.add_u32(SYS_CMD, STD_GET);
+        let rep = dispatch_message(&mut session, &get, &engine)
+            .pop()
+            .expect("license get reply");
+        assert!(rep.get_u32(SYS_ERRNO).is_none());
+        let sid = openros_engine::system_software_id();
+        assert_eq!(rep.get_text(0x01).as_deref(), Some(sid.as_str()));
+        assert_eq!(rep.get_text(0x0C).as_deref(), Some(sid.as_str()));
+        assert_eq!(rep.get_u32(0x04), Some(6));
+
+        let mut list = M2Message::new();
+        list.add_u32_array(SYS_TO, vec![65]);
+        list.add_u32(SYS_CMD, STD_LIST);
+        let list_rep = dispatch_message(&mut session, &list, &engine)
+            .pop()
+            .expect("license list reply");
+        assert_eq!(list_rep.get_u32(STD_COUNT), Some(0));
     }
 
     fn terminal_text(events: &[M2Message]) -> String {
@@ -9439,8 +9542,11 @@ mod tests {
         {
             let mut g = engine.lock().unwrap();
             g.set_files_dir(tmp.clone());
-            g.execute("/user add name=viewer group=read password=ViewerPass!1", "admin")
-                .unwrap();
+            g.execute(
+                "/user add name=viewer group=read password=ViewerPass!1",
+                "admin",
+            )
+            .unwrap();
         }
 
         // 1. Read user (lacks ftp & sensitive) must be denied downloading .backup via WinBox [2, 2] cmd=3

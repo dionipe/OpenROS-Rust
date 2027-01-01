@@ -71,9 +71,9 @@ Back up the `rw/` directory before upgrading or replacing the container.
 ## First login and security
 
 The container has no default password. `admin` starts with a blank password,
-and blank-password SSH login is disabled unless `OPENROS_SSH_ALLOW_BLANK=1` is
-set. On a trusted local network, bootstrap the admin password through WebFig
-(`http://<host>:80` or `https://<host>:443`), or interactively:
+but OpenROS rejects blank passwords on network protocols (WebFig, WinBox, API,
+SSH) and only accepts them on the local console. Bootstrap the password through
+the local CLI over the container's IPC socket:
 
 ```sh
 docker compose exec openros openrosd cli
@@ -82,15 +82,14 @@ docker compose exec openros openrosd cli
 
 After setting a password, use WebFig/WinBox or SSH as `admin`. Dropbear is
 started by the entrypoint and is reconciled by `openrosd` when `/ip service ssh`
-is changed. Root SSH login is always rejected (`-w`).
+is changed; its port is controlled by `/ip service ssh` (default `22`). Root
+SSH login is always rejected (`-w`).
 
 Environment options supported by `entrypoint.sh`:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `OPENROS_ENABLE_SSH` | `1` | Start Dropbear SSH inside the container |
-| `OPENROS_SSH_PORT` | `22` | Initial Dropbear port; `/ip service ssh` can change it at runtime |
-| `OPENROS_SSH_ALLOW_BLANK` | `0` | Allow blank-password SSH bootstrap; use only on a trusted network |
 
 Persistent state must be mounted at `/rw`; `openrosd` reads its config, keys,
 and marker files from that fixed path.

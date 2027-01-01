@@ -207,13 +207,19 @@ if [ -n "$DATA_DEV" ]; then
         rm -f /mnt/rw/upgrade/downgrade.flag
     fi
 
-    # 3c. Staged online upgrades (/mnt/rw/upgrade/*.orospkg) & offline drop-ins (/mnt/rw/files/*.orospkg)
+    # 3c. Staged online upgrades ONLY from root-owned /mnt/rw/upgrade/*.orospkg (OR-12: never auto-install untrusted /mnt/rw/files/*.orospkg)
     #     Extract onto persistent ext4 (/mnt/rw/upgrade/.stage) so large core packages never exhaust tmpfs RAM.
     STAGE_DIR="/mnt/rw/upgrade/.stage"
-    for pkg in /mnt/rw/upgrade/*.orospkg /mnt/rw/files/*.orospkg; do
+    for pkg in /mnt/rw/upgrade/*.orospkg; do
         [ -f "$pkg" ] || continue
         PFILE="$(basename "$pkg")"
         echo "OpenROS-Rust: processing package ${PFILE} (boot=${BOOT_DEV})..."
+        # OR-12: Inspect tar entries before extraction (reject leading /, .., or symlinks)
+        if tar -tvf "$pkg" 2>/dev/null | grep -Eq '(^l|(^|[[:space:]])/|\.\.)'; then
+            log_upgrade "ERROR: rejected unsafe tar entries in ${PFILE}"
+            mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+            continue
+        fi
         rm -rf "$STAGE_DIR"
         mkdir -p "$STAGE_DIR" 2>/dev/null || {
             log_upgrade "ERROR: failed to create staging dir for ${PFILE}"
@@ -225,13 +231,12 @@ if [ -n "$DATA_DEV" ]; then
             mv "$pkg" "${pkg}.failed" 2>/dev/null || true
             continue
         fi
-        if [ -f "$STAGE_DIR/SHA256SUMS" ]; then
-            if ! (cd "$STAGE_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
-                log_upgrade "ERROR: SHA256 verification failed for ${PFILE}"
-                rm -rf "$STAGE_DIR"
-                mv "$pkg" "${pkg}.failed" 2>/dev/null || true
-                continue
-            fi
+        # OR-12: Fail-closed SHA256SUMS verification (required inside every .orospkg)
+        if [ ! -f "$STAGE_DIR/SHA256SUMS" ] || ! (cd "$STAGE_DIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1); then
+            log_upgrade "ERROR: missing or invalid SHA256SUMS in ${PFILE}"
+            rm -rf "$STAGE_DIR"
+            mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+            continue
         fi
         # [Q-01] Parse manifest.env strictly as data (NEVER `source`/`.` it under PID 1)
         KIND=""
@@ -325,20 +330,7 @@ if [ -n "$DATA_DEV" ]; then
         rm -rf "$STAGE_DIR"
     done
 
-    # 3d. Raw system.sqfs drop-in convenience (/mnt/rw/files/system.sqfs)
-    if [ -f /mnt/rw/files/system.sqfs ]; then
-        if is_writable_boot_dev && remount_boot_rw; then
-            echo "OpenROS-Rust: applying raw system.sqfs upgrade on ${BOOT_DEV}..."
-            if apply_system_file /mnt/rw/files/system.sqfs "$ROOTFILE"; then
-                remount_boot_ro
-                rm -f /mnt/rw/files/system.sqfs
-                log_upgrade "Upgraded base system from raw system.sqfs"
-            else
-                remount_boot_ro
-                log_upgrade "ERROR: failed writing raw system.sqfs to ${BOOT_DEV}"
-            fi
-        fi
-    fi
+    # OR-12: Raw unverified /mnt/rw/files/system.sqfs auto-install has been removed for security.
 fi
 
 # 4. Mount base SquashFS with automatic rollback to .bak if corrupted

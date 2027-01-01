@@ -1122,7 +1122,15 @@ mod tests {
 
     #[test]
     fn or33_reserved_internal_usernames_are_rejected() {
-        for name in ["root", "system", "cli", "boot", "startup", "cloud-init", "scheduler"] {
+        for name in [
+            "root",
+            "system",
+            "cli",
+            "boot",
+            "startup",
+            "cloud-init",
+            "scheduler",
+        ] {
             assert!(
                 validate_username(name).is_err(),
                 "reserved username '{name}' must be rejected"
