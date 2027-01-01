@@ -1306,7 +1306,7 @@ impl<B: SystemBackend> Engine<B> {
                             "refused: DHCPv6 client (prefix delegation) daemon is not yet implemented".into(),
                         );
                     }
-                    // [D-09] Refuse unenforced PCQ per-client rate & burst-limit shaping parameters
+                    // [D-09] Refuse unenforced PCQ per-client rate shaping parameters
                     if menu_path == "queue/type"
                         && kv_chk.get("kind").map(String::as_str) == Some("pcq")
                         && kv_chk
@@ -1318,13 +1318,91 @@ impl<B: SystemBackend> Engine<B> {
                             "refused: PCQ per-client rate shaping is not yet implemented in Linux tc backend; use per-client simple queues or cake/fq_codel".into(),
                         );
                     }
-                    if matches!(menu_path.as_str(), "queue/simple" | "queue/tree") {
-                        for bk in ["burst-limit", "burst-threshold", "burst-time"] {
-                            if let Some(val) = kv_chk.get(bk) {
-                                let t = val.trim();
-                                if !t.is_empty() && !matches!(t, "0" | "0/0" | "0s" | "0s/0s") {
+                    // Queue burst (burst-limit/burst-threshold/burst-time) is
+                    // implemented in the tc backend (two-level HTB token bucket);
+                    // validate the merged row so `set burst-limit=...` on a
+                    // queue without burst-time/burst-threshold traps like
+                    // RouterOS instead of storing a half-configured burst.
+                    if matches!(v.as_str(), "add" | "set")
+                        && matches!(menu_path.as_str(), "queue/simple" | "queue/tree")
+                    {
+                        let (pos_burst, kv_burst) = parse_args(&args);
+                        let existing = self.backend.list_generic(&menu_path);
+                        let merged_rows: Vec<BTreeMap<String, String>> = if v == "add" {
+                            vec![kv_burst.clone()]
+                        } else {
+                            match self.resolve_targets(&pos_burst, &kv_burst, &existing, false) {
+                                Ok(targets) => existing
+                                    .iter()
+                                    // Targets may be .id values or name tokens.
+                                    .filter(|r| {
+                                        r.get(".id").is_some_and(|id| targets.contains(id))
+                                            || r.get("name").is_some_and(|n| targets.contains(n))
+                                    })
+                                    .map(|r| {
+                                        let mut m = r.clone();
+                                        for (k, val) in &kv_burst {
+                                            if k != "numbers" && k != ".id" {
+                                                m.insert(k.clone(), val.clone());
+                                            }
+                                        }
+                                        m
+                                    })
+                                    .collect(),
+                                // Unresolvable target: let the verb handler
+                                // produce its usual error.
+                                Err(_) => Vec::new(),
+                            }
+                        };
+                        for row in &merged_rows {
+                            let get = |k: &str| row.get(k).map(String::as_str).unwrap_or("");
+                            if menu_path == "queue/simple" {
+                                openros_qos::simple_queue_burst(
+                                    if get("max-limit").is_empty() {
+                                        "0/0"
+                                    } else {
+                                        get("max-limit")
+                                    },
+                                    get("burst-limit"),
+                                    get("burst-threshold"),
+                                    get("burst-time"),
+                                )?;
+                            } else {
+                                openros_qos::tree_queue_burst(
+                                    if get("max-limit").is_empty() {
+                                        "0"
+                                    } else {
+                                        get("max-limit")
+                                    },
+                                    get("burst-limit"),
+                                    get("burst-threshold"),
+                                    get("burst-time"),
+                                )?;
+                                // Burst needs a leaf qdisc for its token
+                                // bucket: refuse it on a parent queue and
+                                // refuse children under a burst parent.
+                                let name = get("name");
+                                let has_burst =
+                                    !matches!(get("burst-limit").trim(), "" | "0" | "0/0");
+                                if has_burst
+                                    && existing.iter().any(|r| {
+                                        r.get("parent").map(String::as_str) == Some(name)
+                                            && r.get("name").map(String::as_str) != Some(name)
+                                    })
+                                {
                                     return Err(format!(
-                                        "refused: '{bk}' burst shaping is not yet implemented in tc backend"
+                                        "tree queue '{name}': burst-limit on a queue with child queues is not supported; set burst on the leaf queues instead"
+                                    ));
+                                }
+                                if let Some(parent) = existing.iter().find(|r| {
+                                    r.get("name").map(String::as_str) == Some(get("parent"))
+                                }) && !matches!(
+                                    parent.get("burst-limit").map(|b| b.trim()).unwrap_or(""),
+                                    "" | "0" | "0/0"
+                                ) {
+                                    return Err(format!(
+                                        "tree queue '{}' has burst-limit set and cannot have child queues; set burst on the leaf queues instead",
+                                        get("parent")
                                     ));
                                 }
                             }
@@ -9078,6 +9156,15 @@ impl<B: SystemBackend> Engine<B> {
                     .entry("parent".into())
                     .or_insert_with(|| "none".into());
                 fields
+                    .entry("burst-limit".into())
+                    .or_insert_with(|| "0/0".into());
+                fields
+                    .entry("burst-threshold".into())
+                    .or_insert_with(|| "0/0".into());
+                fields
+                    .entry("burst-time".into())
+                    .or_insert_with(|| "0s/0s".into());
+                fields
                     .entry("disabled".into())
                     .or_insert_with(|| "no".into());
                 let id = self.backend.add_generic("queue/simple", fields)?;
@@ -9149,6 +9236,15 @@ impl<B: SystemBackend> Engine<B> {
                 fields
                     .entry("queue".into())
                     .or_insert_with(|| "default-small".into());
+                fields
+                    .entry("burst-limit".into())
+                    .or_insert_with(|| "0".into());
+                fields
+                    .entry("burst-threshold".into())
+                    .or_insert_with(|| "0".into());
+                fields
+                    .entry("burst-time".into())
+                    .or_insert_with(|| "0s".into());
                 fields
                     .entry("disabled".into())
                     .or_insert_with(|| "no".into());
@@ -13568,6 +13664,9 @@ pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), 
                         dst: r.get("dst").cloned().unwrap_or_default(),
                         max_limit: r.get("max-limit").cloned().unwrap_or_else(|| "0/0".into()),
                         limit_at: r.get("limit-at").cloned().unwrap_or_default(),
+                        burst_limit: r.get("burst-limit").cloned().unwrap_or_default(),
+                        burst_threshold: r.get("burst-threshold").cloned().unwrap_or_default(),
+                        burst_time: r.get("burst-time").cloned().unwrap_or_default(),
                         priority: prio,
                         queue_type: r
                             .get("queue")
@@ -13616,6 +13715,9 @@ pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), 
                     dst: String::new(),
                     max_limit,
                     limit_at: String::new(),
+                    burst_limit: String::new(),
+                    burst_threshold: String::new(),
+                    burst_time: String::new(),
                     priority: 8,
                     queue_type: "default-small".into(),
                     disabled: false,
@@ -13644,6 +13746,9 @@ pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), 
                             .unwrap_or_default(),
                         max_limit: r.get("max-limit").cloned().unwrap_or_else(|| "0".into()),
                         limit_at: r.get("limit-at").cloned().unwrap_or_default(),
+                        burst_limit: r.get("burst-limit").cloned().unwrap_or_default(),
+                        burst_threshold: r.get("burst-threshold").cloned().unwrap_or_default(),
+                        burst_time: r.get("burst-time").cloned().unwrap_or_default(),
                         priority: prio,
                         queue_type: r
                             .get("queue")
@@ -17053,6 +17158,122 @@ mod tests {
         engine
             .execute("/user set other group=read", "Mixradius")
             .unwrap();
+    }
+
+    #[test]
+    fn queue_burst_add_set_validation() {
+        let mut engine = Engine::new(MockBackend::new());
+        // Full RouterOS burst shape is accepted and stored.
+        engine
+            .execute(
+                "/queue simple add name=burstq target=192.168.88.0/24 max-limit=5M/5M burst-limit=8M/8M burst-threshold=4M/4M burst-time=10s/10s",
+                "admin",
+            )
+            .unwrap();
+        let rows = engine.backend().list_generic("queue/simple");
+        let row = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("burstq"))
+            .unwrap();
+        assert_eq!(row.get("burst-limit").map(String::as_str), Some("8M/8M"));
+        assert_eq!(row.get("burst-time").map(String::as_str), Some("10s/10s"));
+
+        // burst-limit without burst-time / burst-threshold traps.
+        assert!(engine
+            .execute(
+                "/queue simple add name=bad1 target=192.168.88.0/24 max-limit=5M/5M burst-limit=8M/8M burst-threshold=4M/4M",
+                "admin",
+            )
+            .is_err());
+        assert!(engine
+            .execute(
+                "/queue simple add name=bad2 target=192.168.88.0/24 max-limit=5M/5M burst-limit=8M/8M burst-time=10s/10s",
+                "admin",
+            )
+            .is_err());
+        // Threshold above max-limit and burst-limit not above max-limit trap.
+        assert!(engine
+            .execute(
+                "/queue simple add name=bad3 target=192.168.88.0/24 max-limit=5M/5M burst-limit=8M/8M burst-threshold=6M/6M burst-time=10s/10s",
+                "admin",
+            )
+            .is_err());
+        assert!(engine
+            .execute(
+                "/queue simple add name=bad4 target=192.168.88.0/24 max-limit=5M/5M burst-limit=5M/5M burst-threshold=4M/4M burst-time=10s/10s",
+                "admin",
+            )
+            .is_err());
+
+        // Plain queue gets RouterOS burst defaults; setting burst-limit
+        // alone on it traps (no burst-time yet), setting all three works,
+        // and lowering max-limit below the threshold traps.
+        engine
+            .execute(
+                "/queue simple add name=plain target=192.168.89.0/24 max-limit=2M/2M",
+                "admin",
+            )
+            .unwrap();
+        let rows = engine.backend().list_generic("queue/simple");
+        let plain = rows
+            .iter()
+            .find(|r| r.get("name").map(String::as_str) == Some("plain"))
+            .unwrap();
+        assert_eq!(plain.get("burst-limit").map(String::as_str), Some("0/0"));
+        assert_eq!(plain.get("burst-time").map(String::as_str), Some("0s/0s"));
+        assert!(
+            engine
+                .execute("/queue simple set plain burst-limit=8M/8M", "admin")
+                .is_err()
+        );
+        engine
+            .execute(
+                "/queue simple set plain burst-limit=8M/8M burst-threshold=2M/2M burst-time=8s/8s",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            engine
+                .execute("/queue simple set plain max-limit=1M/1M", "admin")
+                .is_err()
+        );
+
+        // Queue tree burst works on a leaf; a burst parent cannot gain
+        // children and a parent with children cannot gain burst.
+        engine
+            .execute(
+                "/queue tree add name=tleaf parent=global packet-mark=m1 max-limit=2M burst-limit=8M burst-threshold=1500k burst-time=8s",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            engine
+                .execute(
+                    "/queue tree add name=tchild parent=tleaf packet-mark=m2 max-limit=1M",
+                    "admin",
+                )
+                .is_err()
+        );
+        engine
+            .execute(
+                "/queue tree add name=tparent parent=global max-limit=10M",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/queue tree add name=tkid parent=tparent packet-mark=m3 max-limit=1M",
+                "admin",
+            )
+            .unwrap();
+        assert!(
+            engine
+                .execute(
+                    "/queue tree set tparent burst-limit=20M burst-threshold=10M burst-time=8s",
+                    "admin",
+                )
+                .is_err()
+        );
     }
 
     #[test]
