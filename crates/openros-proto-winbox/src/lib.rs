@@ -1597,10 +1597,18 @@ fn dispatch_message<B: SystemBackend + 'static>(
             vec![base_reply(msg)]
         }
         ([24, 1], STD_LIST) => vec![list_reply(msg, Vec::new())],
-        // WinBox 4 auxiliary item/list probe ([65])
-        ([65], STD_ITEM_GET | STD_GET | STD_SUBSCRIBE | STD_UNSUBSCRIBE) => {
-            vec![base_reply(msg)]
+        // WinBox 4 License (System -> License): return a valid license item so the
+        // startup "License Info" warning popup is not triggered.
+        ([65], STD_ITEM_GET | STD_GET) => {
+            let software_id = openros_engine::system_software_id();
+            let mut rep = base_reply(msg);
+            // Path [65] non-CHR schema: s1 Software ID, sc Serial Number, u4 Level.
+            rep.add_string(0x01, &software_id);
+            rep.add_string(0x0C, &software_id);
+            rep.add_u32(0x04, 6);
+            vec![rep]
         }
+        ([65], STD_SUBSCRIBE | STD_UNSUBSCRIBE) => vec![base_reply(msg)],
         ([65], STD_LIST) => vec![list_reply(msg, Vec::new())],
         // System Resources ([24, 2]): ITEM_GET = overview, LIST = CPU per-core table
         ([24, 2], STD_ITEM_GET) => vec![handle_resources(msg, engine)],
@@ -5318,8 +5326,10 @@ fn handle_terminal<B: SystemBackend + 'static>(
                             // OR-21: Enforce RBAC before spawning terminal streaming commands.
                             let allowed_stream = {
                                 let guard = engine.lock().expect("engine mutex poisoned");
-                                let needs_write = matches!(program.as_str(), "iperf3" | "openros-pkg");
-                                guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
+                                let needs_write =
+                                    matches!(program.as_str(), "iperf3" | "openros-pkg");
+                                guard
+                                    .actor_has_policy(&session.username, openros_auth::Policy::Read)
                                     && (!needs_write
                                         || guard.actor_has_policy(
                                             &session.username,
@@ -5729,7 +5739,11 @@ fn handle_gui_transfer<B: SystemBackend>(
                 (guard.files_dir().to_path_buf(), ok)
             };
             if !can_upload {
-                return error_reply(msg, ERR_FAILED, "not enough permissions (requires ftp and write)");
+                return error_reply(
+                    msg,
+                    ERR_FAILED,
+                    "not enough permissions (requires ftp and write)",
+                );
             }
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return error_reply(msg, ERR_FAILED, &format!("cannot create files dir: {e}"));
@@ -5975,6 +5989,31 @@ mod tests {
         }
         names.sort();
         assert_eq!(names, vec!["RTBH-IN".to_string(), "export-out".to_string()]);
+    }
+
+    #[test]
+    fn license_probe_returns_valid_license_item() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+        let mut get = M2Message::new();
+        get.add_u32_array(SYS_TO, vec![65]);
+        get.add_u32(SYS_CMD, STD_GET);
+        let rep = dispatch_message(&mut session, &get, &engine)
+            .pop()
+            .expect("license get reply");
+        assert!(rep.get_u32(SYS_ERRNO).is_none());
+        let sid = openros_engine::system_software_id();
+        assert_eq!(rep.get_text(0x01).as_deref(), Some(sid.as_str()));
+        assert_eq!(rep.get_text(0x0C).as_deref(), Some(sid.as_str()));
+        assert_eq!(rep.get_u32(0x04), Some(6));
+
+        let mut list = M2Message::new();
+        list.add_u32_array(SYS_TO, vec![65]);
+        list.add_u32(SYS_CMD, STD_LIST);
+        let list_rep = dispatch_message(&mut session, &list, &engine)
+            .pop()
+            .expect("license list reply");
+        assert_eq!(list_rep.get_u32(STD_COUNT), Some(0));
     }
 
     fn terminal_text(events: &[M2Message]) -> String {
@@ -9439,8 +9478,11 @@ mod tests {
         {
             let mut g = engine.lock().unwrap();
             g.set_files_dir(tmp.clone());
-            g.execute("/user add name=viewer group=read password=ViewerPass!1", "admin")
-                .unwrap();
+            g.execute(
+                "/user add name=viewer group=read password=ViewerPass!1",
+                "admin",
+            )
+            .unwrap();
         }
 
         // 1. Read user (lacks ftp & sensitive) must be denied downloading .backup via WinBox [2, 2] cmd=3

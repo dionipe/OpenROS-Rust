@@ -10492,10 +10492,7 @@ impl<B: SystemBackend> Engine<B> {
                 let mut fields = kv.clone();
                 if matches!(
                     path,
-                    "system/scheduler"
-                        | "system/script"
-                        | "tool/traffic-monitor"
-                        | "tool/netwatch"
+                    "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
                 ) {
                     fields.insert("owner".into(), actor.to_string());
                 }
@@ -10509,10 +10506,7 @@ impl<B: SystemBackend> Engine<B> {
                 updates.remove("numbers");
                 if matches!(
                     path,
-                    "system/scheduler"
-                        | "system/script"
-                        | "tool/traffic-monitor"
-                        | "tool/netwatch"
+                    "system/scheduler" | "system/script" | "tool/traffic-monitor" | "tool/netwatch"
                 ) {
                     updates.insert("owner".into(), actor.to_string());
                 }
@@ -15386,7 +15380,8 @@ pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, St
     }
 }
 
-fn system_software_id() -> String {
+/// Return the persistent installation software ID used by `/system license print`.
+pub fn system_software_id() -> String {
     const PERSIST_PATH: &str = "/rw/etc/openros/software-id";
     if let Ok(saved) = std::fs::read_to_string(PERSIST_PATH) {
         let trimmed = saved.trim();
@@ -16757,7 +16752,10 @@ mod tests {
 
         // Adding a second active full admin allows disabling the first, but not both
         engine
-            .execute("/user add name=ops group=full password=OpsSecret123!", "admin")
+            .execute(
+                "/user add name=ops group=full password=OpsSecret123!",
+                "admin",
+            )
             .unwrap();
         engine.execute("/user disable admin", "ops").unwrap();
         assert!(
@@ -16826,8 +16824,14 @@ mod tests {
             &dst.backend().list_generic("user/group"),
             &dst.backend().list_generic("user"),
         );
-        assert!(auth.authenticate("ops", "", openros_auth::Policy::RestApi).is_err());
-        assert!(auth.authenticate("ops", "", openros_auth::Policy::Local).is_err());
+        assert!(
+            auth.authenticate("ops", "", openros_auth::Policy::RestApi)
+                .is_err()
+        );
+        assert!(
+            auth.authenticate("ops", "", openros_auth::Policy::Local)
+                .is_err()
+        );
     }
 
     #[test]
@@ -16837,7 +16841,10 @@ mod tests {
             .execute("/user add name=noc group=write password=NocPass!1", "admin")
             .unwrap();
         engine
-            .execute("/user add name=tempfull group=full password=SecretOld99!", "admin")
+            .execute(
+                "/user add name=tempfull group=full password=SecretOld99!",
+                "admin",
+            )
             .unwrap();
         engine.execute("/user remove tempfull", "admin").unwrap();
 
@@ -16859,10 +16866,7 @@ mod tests {
 
     #[test]
     fn or06_backup_requires_policy_sensitive_and_uses_per_device_random_key() {
-        let tmp = std::env::temp_dir().join(format!(
-            "openros-or06-test-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("openros-or06-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -16873,9 +16877,15 @@ mod tests {
             .unwrap();
 
         // Write user lacks `sensitive` and `policy` -> denied
-        assert!(engine.execute("/system backup save name=t1", "noc").is_err());
+        assert!(
+            engine
+                .execute("/system backup save name=t1", "noc")
+                .is_err()
+        );
         // Admin succeeds
-        engine.execute("/system backup save name=t1", "admin").unwrap();
+        engine
+            .execute("/system backup save name=t1", "admin")
+            .unwrap();
         // Backup must NOT decrypt with the old hardcoded "openros-device-key"
         let backup_path = tmp.join("t1.backup");
         assert!(
@@ -16883,9 +16893,17 @@ mod tests {
             "OR-06: device backup must not use hardcoded openros-device-key"
         );
         // Admin verify & load succeed with per-device key; write user denied
-        engine.execute("/system backup verify name=t1.backup", "admin").unwrap();
-        assert!(engine.execute("/system backup load name=t1.backup", "noc").is_err());
-        engine.execute("/system backup load name=t1.backup", "admin").unwrap();
+        engine
+            .execute("/system backup verify name=t1.backup", "admin")
+            .unwrap();
+        assert!(
+            engine
+                .execute("/system backup load name=t1.backup", "noc")
+                .is_err()
+        );
+        engine
+            .execute("/system backup load name=t1.backup", "admin")
+            .unwrap();
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -16897,11 +16915,15 @@ mod tests {
             .execute("/user add name=noc group=write password=NocPass!1", "admin")
             .unwrap();
         assert!(
-            engine.execute("/system reset-configuration", "noc").is_err(),
+            engine
+                .execute("/system reset-configuration", "noc")
+                .is_err(),
             "OR-07: write user must not run /system reset-configuration"
         );
         assert!(
-            engine.execute("/system reset-configuration", "admin").is_ok(),
+            engine
+                .execute("/system reset-configuration", "admin")
+                .is_ok(),
             "full admin can run /system reset-configuration"
         );
     }
@@ -16910,7 +16932,10 @@ mod tests {
     fn or13_sensitive_policy_redacts_secrets_in_print_and_export() {
         let mut engine = Engine::new(MockBackend::new());
         engine
-            .execute("/user add name=viewer group=read password=ViewerPass!1", "admin")
+            .execute(
+                "/user add name=viewer group=read password=ViewerPass!1",
+                "admin",
+            )
             .unwrap();
         engine
             .execute(
@@ -16940,7 +16965,9 @@ mod tests {
         // Read user export must not contain WireGuard private-key
         let exp_read = engine.execute("/export", "viewer").unwrap();
         assert!(
-            !exp_read.text.contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            !exp_read
+                .text
+                .contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             "OR-13: read user /export must strip WireGuard private-key"
         );
     }

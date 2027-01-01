@@ -480,7 +480,11 @@ fn process_sentence<B: SystemBackend>(
     // OR-31 & OR-34: Re-verify user exists, is enabled, and holds required policy on EVERY command.
     let (has_required, has_sensitive) = {
         let guard = auth.lock().expect("auth mutex poisoned");
-        let req_pol = if is_write { Policy::Write } else { Policy::Read };
+        let req_pol = if is_write {
+            Policy::Write
+        } else {
+            Policy::Read
+        };
         (
             guard.has_policy(&state.actor, req_pol) && guard.has_policy(&state.actor, Policy::Api),
             guard.has_policy(&state.actor, Policy::Sensitive),
@@ -570,8 +574,7 @@ fn process_sentence<B: SystemBackend>(
                     let attrs: Vec<String> = row
                         .iter()
                         .filter(|(k, _)| {
-                            !is_secret_key(k)
-                                && proplist.as_ref().is_none_or(|p| p.contains(*k))
+                            !is_secret_key(k) && proplist.as_ref().is_none_or(|p| p.contains(*k))
                         })
                         .map(|(k, v)| format!("={k}={v}"))
                         .collect();
