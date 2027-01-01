@@ -1000,7 +1000,7 @@ impl<B: SystemBackend> Engine<B> {
                 self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
-                let safe_desc = redact_command_secrets(&desc);
+                let safe_desc = redact_command_secrets("", &desc);
                 return Ok(CommandOutput::message(format!("Undone: {safe_desc}\n")));
             }
             "/redo" | "redo" if tokens.len() == 1 => {
@@ -1027,7 +1027,7 @@ impl<B: SystemBackend> Engine<B> {
                 self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
-                let safe_desc = redact_command_secrets(&desc);
+                let safe_desc = redact_command_secrets("", &desc);
                 return Ok(CommandOutput::message(format!("Redone: {safe_desc}\n")));
             }
             "?" | "help" => {
@@ -1659,7 +1659,7 @@ impl<B: SystemBackend> Engine<B> {
                 if v == "print"
                     && let Some(w_idx) = args.iter().position(|t| t == "where")
                 {
-                    self.refuse_secret_filters(actor, &args[w_idx + 1..])?;
+                    self.refuse_secret_filters(actor, &menu_path, &args[w_idx + 1..])?;
                 }
                 let mut out = out;
                 self.mask_secret_rows(actor, &mut out.rows);
@@ -1864,11 +1864,14 @@ impl<B: SystemBackend> Engine<B> {
                     }
                     if let Some(snap) = before {
                         self.history
-                            .record_before(redact_command_secrets(line.trim()), snap);
+                            .record_before(redact_command_secrets(&menu_path, line.trim()), snap);
                     }
                     self.record_log(
                         "system,info,account",
-                        format!("{actor} executed: {}", redact_command_secrets(line.trim())),
+                        format!(
+                            "{actor} executed: {}",
+                            redact_command_secrets(&menu_path, line.trim())
+                        ),
                     );
                     self.bump_revision();
                     self.persist_if_enabled()?;
@@ -2152,7 +2155,7 @@ impl<B: SystemBackend> Engine<B> {
                     };
                     if !has_sensitive {
                         r.retain(|k, _| {
-                            !is_secret_param_key(k)
+                            !is_secret_column(path, k)
                                 && k.as_str() != "winbox-verifier"
                                 && k.as_str() != "ssh-hash"
                         });
@@ -2728,14 +2731,19 @@ impl<B: SystemBackend> Engine<B> {
 
     /// A masked column reads as empty, so `password=""` or `password!=x` would match every
     /// row. Refusing by name alone tells nothing about the stored values.
-    fn refuse_secret_filters(&self, actor: &str, filters: &[String]) -> Result<(), String> {
+    fn refuse_secret_filters(
+        &self,
+        actor: &str,
+        path: &str,
+        filters: &[String],
+    ) -> Result<(), String> {
         if self.actor_has_policy(actor, openros_auth::Policy::Sensitive) {
             return Ok(());
         }
         for filter in filters {
             let key = filter.split(['=', '~']).next().unwrap_or_default();
             let key = key.trim_matches('!');
-            if is_secret_param_key(key) || key == "winbox-verifier" || key == "ssh-hash" {
+            if is_secret_column(path, key) || key == "winbox-verifier" || key == "ssh-hash" {
                 return Err(format!("not enough permissions to filter on '{key}'"));
             }
         }
@@ -2748,7 +2756,7 @@ impl<B: SystemBackend> Engine<B> {
         args: &[String],
         actor: &str,
     ) -> Result<Vec<String>, String> {
-        self.refuse_secret_filters(actor, args)?;
+        self.refuse_secret_filters(actor, menu.path, args)?;
         let mut printed = self.dispatch(menu, "print", &[], actor)?;
         self.mask_secret_rows(actor, &mut printed.rows);
         let filtered_args: Vec<&str> = args
@@ -11729,7 +11737,7 @@ impl<B: SystemBackend> Engine<B> {
                     .filter(|(k, v)| {
                         !k.starts_with('.')
                             && !v.is_empty()
-                            && (include_sensitive || !is_secret_param_key(k))
+                            && (include_sensitive || !is_secret_column(tbl, k))
                     })
                     .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                     .collect();
@@ -16497,6 +16505,12 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
     Ok(())
 }
 
+/// Columns that hold secrets only in one menu, so their name alone does not tell.
+/// Container environment values are where images expect passwords and tokens.
+pub fn is_secret_column(path: &str, key: &str) -> bool {
+    is_secret_param_key(key) || (path == "container/envs" && key == "value")
+}
+
 /// Returns true if `key` names a credential-shaped field (password, PSK, private key, API
 /// token, etc.) that must never be echoed back in a read response -- only ever written.
 pub fn is_secret_param_key(key: &str) -> bool {
@@ -16557,7 +16571,7 @@ fn redact_embedded_secrets(value: &str) -> String {
 /// an executed CLI line in `/log` so read-only users and remote syslog cannot recover secrets.
 /// Also masks embedded secrets inside quoted script parameters (`on-event=...`, `up-script=...`,
 /// `down-script=...`, `source=...`).
-fn redact_command_secrets(line: &str) -> String {
+fn redact_command_secrets(menu_path: &str, line: &str) -> String {
     let Ok(tokens) = tokenize(line) else {
         // Fallback line-level scan if quotes are malformed
         return redact_embedded_secrets(line);
@@ -16566,7 +16580,7 @@ fn redact_command_secrets(line: &str) -> String {
         .into_iter()
         .map(|tok| {
             if let Some((k, v)) = tok.split_once('=') {
-                if is_secret_param_key(k) {
+                if is_secret_column(menu_path, k) {
                     format!("{k}=***")
                 } else {
                     let clean_v = if v.contains('=') {
@@ -18274,7 +18288,7 @@ mod tests {
     #[test]
     fn redact_command_secrets_masks_embedded_on_event_passwords() {
         let cmd = r#"/tool traffic-monitor add name=tes-full-1 interface=ether1 threshold=1 trigger=above on-event="/user add name=tes-lagi group=full password=SANDI_KUAT123""#;
-        let redacted = redact_command_secrets(cmd);
+        let redacted = redact_command_secrets("", cmd);
         assert!(
             !redacted.contains("SANDI_KUAT123"),
             "embedded password leaked in redacted log line: {redacted}"
@@ -18745,6 +18759,66 @@ mod tests {
                 .contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             "OR-13: read user /export must strip WireGuard private-key"
         );
+    }
+
+    #[test]
+    fn container_env_values_need_the_sensitive_policy() {
+        let mut engine = Engine::new(MockBackend::new());
+        for line in [
+            "/user group add name=ops policy=read,write,policy",
+            "/user add name=ops1 group=ops password=OpsPass!1",
+            "/user add name=viewer group=read password=ViewPass!1",
+            "/container envs add name=app key=DB_PASSWORD value=EnvSecret!42",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+
+        for user in ["viewer", "ops1"] {
+            for line in [
+                "/container envs print",
+                "/container envs print where name=app",
+                "/export",
+                "/log print",
+            ] {
+                let out = engine.execute(line, user).unwrap();
+                assert!(
+                    !format!("{}{:?}", out.text, out.rows).contains("EnvSecret!42"),
+                    "{user}: {line}"
+                );
+            }
+        }
+        for line in [
+            "/container envs print where value~Env",
+            "/container envs print where value!=x",
+            "/container envs print where value=\"\"",
+        ] {
+            let err = engine.execute(line, "ops1").unwrap_err();
+            assert!(err.contains("filter on 'value'"), "{line}: {err}");
+        }
+
+        // The menu may be in the path, abbreviated, or left over from an earlier line.
+        for line in [
+            "/container/envs/add name=a key=A value=LogSlash!1",
+            "/container env add name=b key=B value=LogShort!2",
+            "/container envs",
+            "add name=c key=C value=LogContext!3",
+            "set c value=LogContextSet!4",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+        engine.set_context(Vec::new());
+        let log = engine.execute("/log print", "viewer").unwrap();
+        assert!(log.text.contains("name=c"), "{}", log.text);
+        assert!(
+            !format!("{}{:?}", log.text, log.rows).contains("Log"),
+            "{}",
+            log.text
+        );
+
+        for line in ["/container envs print", "/export"] {
+            let out = engine.execute(line, "admin").unwrap();
+            assert!(out.text.contains("EnvSecret!42"), "admin: {line}");
+        }
     }
 
     #[test]
