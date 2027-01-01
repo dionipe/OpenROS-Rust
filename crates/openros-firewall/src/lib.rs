@@ -1340,10 +1340,39 @@ fn render_nftables_inner(
                 "filter",
                 -300,
             ),
+            ("ipv6/firewall/raw", "output", "raw_output", "filter", -300),
             (
                 "ipv6/firewall/mangle",
                 "prerouting",
                 "mangle_prerouting",
+                "filter",
+                -150,
+            ),
+            (
+                "ipv6/firewall/mangle",
+                "input",
+                "mangle_input",
+                "filter",
+                -150,
+            ),
+            (
+                "ipv6/firewall/mangle",
+                "forward",
+                "mangle_forward",
+                "filter",
+                -150,
+            ),
+            (
+                "ipv6/firewall/mangle",
+                "output",
+                "mangle_output",
+                "filter",
+                -150,
+            ),
+            (
+                "ipv6/firewall/mangle",
+                "postrouting",
+                "mangle_postrouting",
                 "filter",
                 -150,
             ),
@@ -1525,6 +1554,37 @@ fn render_nftables_inner(
             }
             out.push_str("  }\n");
         }
+        // Rules in chains we do not render (custom chains) must fail loudly
+        // instead of silently disappearing from the ruleset.
+        for tbl_key in [
+            "ipv6/firewall/raw",
+            "ipv6/firewall/mangle",
+            "ipv6/firewall/filter",
+            "ipv6/firewall/nat",
+        ] {
+            if let Some(rows) = state.generic_tables.get(tbl_key) {
+                for r in rows {
+                    if matches!(r.get("disabled").map(String::as_str), Some("yes" | "true")) {
+                        continue;
+                    }
+                    let chain = r.get("chain").map(String::as_str).unwrap_or("");
+                    if !v6_chains
+                        .iter()
+                        .any(|&(t, ros_ch, ..)| t == tbl_key && ros_ch == chain)
+                    {
+                        let id = r.get(".id").map(String::as_str).unwrap_or("?");
+                        let e = format!(
+                            "unsupported IPv6 firewall chain '{chain}' in {tbl_key} rule '{id}'"
+                        );
+                        if skip_invalid {
+                            warnings.push(format!("skipped {e}"));
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
         out.push_str("}\n");
     }
 
@@ -1624,6 +1684,23 @@ fn render_nftables_inner(
                 }
             }
             out.push_str("  }\n");
+        }
+        // Bridge NAT is not rendered yet; its rules must fail loudly
+        // instead of silently disappearing from the ruleset.
+        if let Some(rows) = state.generic_tables.get("interface/bridge/nat") {
+            for r in rows {
+                if matches!(r.get("disabled").map(String::as_str), Some("yes" | "true")) {
+                    continue;
+                }
+                let id = r.get(".id").map(String::as_str).unwrap_or("?");
+                let chain = r.get("chain").map(String::as_str).unwrap_or("");
+                let e = format!("unsupported bridge nat chain '{chain}' rule '{id}'");
+                if skip_invalid {
+                    warnings.push(format!("skipped {e}"));
+                } else {
+                    return Err(e);
+                }
+            }
         }
         out.push_str("}\n");
     }
@@ -2010,28 +2087,55 @@ const LAST_GOOD_NFT_PATH: &str = "/run/openros-nft-last-good.nft";
 
 /// Minimal fail-closed emergency ruleset applied only if both current and last-good rulesets fail (OR-19).
 pub fn emergency_fail_closed_ruleset() -> &'static str {
-    "table inet openros\ndelete table inet openros\ntable inet openros {\n  chain input {\n    type filter hook input priority 0; policy drop;\n    iifname \"lo\" accept\n    ct state established,related accept\n  }\n}\n"
+    "table inet openros\ndelete table inet openros\ntable inet openros {\n  chain input {\n    type filter hook input priority 0; policy drop;\n    iifname \"lo\" accept\n    ct state established,related accept\n  }\n  chain forward {\n    type filter hook forward priority 0; policy drop;\n    ct state established,related accept\n  }\n}\n"
 }
 
 /// Atomically apply the `nftables` script resiliently, skipping invalid individual rules
 /// instead of leaving the router with no firewall. Falls back to last-known-good or an
-/// emergency fail-closed ruleset if `nft` rejects the generated script (OR-19).
+/// emergency fail-closed ruleset if the script cannot be rendered or `nft` rejects it (OR-19).
 pub fn apply_nftables_resilient(state: &StateSnapshot) -> Result<(String, Vec<String>), String> {
-    let (script, mut warnings) = render_nftables_resilient(state)?;
-    if let Err(err) = run_nft_script(&script) {
-        warnings.push(format!("primary firewall apply failed: {err}"));
-        if let Ok(last_good) = std::fs::read_to_string(LAST_GOOD_NFT_PATH)
-            && !last_good.trim().is_empty()
-            && run_nft_script(&last_good).is_ok()
-        {
-            warnings.push("restored last-known-good firewall ruleset".into());
-            return Ok((last_good, warnings));
-        }
-        let _ = run_nft_script(emergency_fail_closed_ruleset());
-        return Err(err);
-    }
-    let _ = std::fs::write(LAST_GOOD_NFT_PATH, &script);
+    apply_with_fallback(state, LAST_GOOD_NFT_PATH, run_nft_script)
+}
+
+/// Like [`apply_nftables_resilient`], but leaves the loaded ruleset alone when it fails.
+pub fn apply_nftables_skipping_invalid(
+    state: &StateSnapshot,
+) -> Result<(String, Vec<String>), String> {
+    apply_skipping_invalid(state, LAST_GOOD_NFT_PATH, run_nft_script)
+}
+
+fn apply_skipping_invalid(
+    state: &StateSnapshot,
+    last_good_path: &str,
+    run: impl Fn(&str) -> Result<(), String>,
+) -> Result<(String, Vec<String>), String> {
+    let (script, warnings) = render_nftables_resilient(state)?;
+    run(&script)?;
+    let _ = std::fs::write(last_good_path, &script);
     Ok((script, warnings))
+}
+
+fn apply_with_fallback(
+    state: &StateSnapshot,
+    last_good_path: &str,
+    run: impl Fn(&str) -> Result<(), String>,
+) -> Result<(String, Vec<String>), String> {
+    let err = match apply_skipping_invalid(state, last_good_path, &run) {
+        Ok(applied) => return Ok(applied),
+        Err(err) => err,
+    };
+    if let Ok(last_good) = std::fs::read_to_string(last_good_path)
+        && !last_good.trim().is_empty()
+        && run(&last_good).is_ok()
+    {
+        let warnings = vec![
+            format!("primary firewall apply failed: {err}"),
+            "restored last-known-good firewall ruleset".into(),
+        ];
+        return Ok((last_good, warnings));
+    }
+    let _ = run(emergency_fail_closed_ruleset());
+    Err(err)
 }
 
 fn run_nft_script(script: &str) -> Result<(), String> {
@@ -2670,6 +2774,41 @@ mod tests {
     }
 
     #[test]
+    fn unrenderable_configuration_falls_back() {
+        let mut state = MockBackend::new().snapshot();
+        let entry = BTreeMap::from([
+            ("list".to_string(), "x".repeat(65)),
+            ("address".to_string(), "2001:db8::1".to_string()),
+        ]);
+        state
+            .generic_tables
+            .insert("ipv6/firewall/address-list".into(), vec![entry]);
+        assert!(render_nftables_resilient(&state).is_err());
+
+        let path = std::env::temp_dir().join(format!("openros-nft-test-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let loaded = std::cell::RefCell::new(Vec::new());
+        let run = |script: &str| {
+            loaded.borrow_mut().push(script.to_string());
+            Ok(())
+        };
+
+        let _ = std::fs::remove_file(path);
+        assert!(apply_with_fallback(&state, path, run).is_err());
+        assert_eq!(*loaded.borrow(), [emergency_fail_closed_ruleset()]);
+
+        loaded.borrow_mut().clear();
+        std::fs::write(path, "saved ruleset").unwrap();
+        assert!(apply_with_fallback(&state, path, run).is_ok());
+        assert_eq!(*loaded.borrow(), ["saved ruleset"]);
+
+        loaded.borrow_mut().clear();
+        assert!(apply_skipping_invalid(&state, path, run).is_err());
+        assert!(loaded.borrow().is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn or19_or24_or25_or26_or41_or73_fail_closed_firewall_hardening() {
         let mut backend = MockBackend::new();
         backend
@@ -2691,6 +2830,8 @@ mod tests {
 
         // OR-19: Emergency fail-closed ruleset drops unsolicited input
         assert!(emergency_fail_closed_ruleset().contains("policy drop;"));
+        // Forwarding is already enabled at boot, so it must be closed here too.
+        assert!(emergency_fail_closed_ruleset().contains("hook forward priority 0; policy drop;"));
 
         // OR-24: Bridge filter honors src-mac-address & rejects unknown actions
         let mut br_bad = BTreeMap::new();
@@ -2732,5 +2873,70 @@ mod tests {
             hs_nft.contains("iifname \"ether2\" meta nfproto ipv6 counter drop"),
             "OR-41: hotspot must block unauthenticated IPv6 guests"
         );
+    }
+
+    #[test]
+    fn ipv6_mangle_and_raw_chains_are_rendered_not_dropped() {
+        let backend = MockBackend::new();
+        let mut state = backend.snapshot();
+        let rule = |id: &str, chain: &str| {
+            let mut r = BTreeMap::new();
+            r.insert(".id".into(), id.into());
+            r.insert("chain".into(), chain.into());
+            r.insert("action".into(), "drop".into());
+            let iface_key = if matches!(chain, "output" | "postrouting") {
+                "out-interface"
+            } else {
+                "in-interface"
+            };
+            r.insert(iface_key.into(), "ether1".into());
+            r
+        };
+        state.generic_tables.insert(
+            "ipv6/firewall/mangle".into(),
+            vec![
+                rule("*1", "forward"),
+                rule("*2", "input"),
+                rule("*3", "output"),
+                rule("*4", "postrouting"),
+            ],
+        );
+        state
+            .generic_tables
+            .insert("ipv6/firewall/raw".into(), vec![rule("*5", "output")]);
+        let nft = render_nftables(&state).unwrap();
+        for chain in [
+            "chain mangle_forward {",
+            "chain mangle_input {",
+            "chain mangle_output {",
+            "chain mangle_postrouting {",
+            "chain raw_output {",
+        ] {
+            assert!(nft.contains(chain), "missing {chain}:\n{nft}");
+        }
+        assert_eq!(nft.matches("iifname \"ether1\" counter drop").count(), 2);
+        assert_eq!(
+            nft.matches("oifname \"ether1\" counter drop").count(),
+            3,
+            "every mangle/raw rule must render:\n{nft}"
+        );
+
+        // A rule in a chain we cannot render must fail loudly, not vanish.
+        state
+            .generic_tables
+            .insert("ipv6/firewall/filter".into(), vec![rule("*6", "custom")]);
+        assert!(render_nftables(&state).is_err());
+        let (_, warnings) = render_nftables_resilient(&state).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("custom")),
+            "{warnings:?}"
+        );
+
+        // Bridge NAT rules are not rendered yet; they must not vanish either.
+        let mut state2 = backend.snapshot();
+        state2
+            .generic_tables
+            .insert("interface/bridge/nat".into(), vec![rule("*7", "srcnat")]);
+        assert!(render_nftables(&state2).is_err());
     }
 }

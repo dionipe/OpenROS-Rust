@@ -165,6 +165,9 @@ pub struct TcClassStats {
     pub packets: u64,
     pub dropped: u64,
     pub rate_bps: u64,
+    pub packet_rate: u64,
+    pub queued_bytes: u64,
+    pub queued_packets: u64,
 }
 
 fn default_prio() -> u8 {
@@ -711,6 +714,62 @@ pub fn apply_tc_qos(
     Ok(())
 }
 
+/// Parse one `tc -s class show dev <iface>` output into `totals`, summing per HTB minor ID.
+/// Handles the `Sent ... (dropped ...)` line and the `backlog <bytes>b <pkts>p` line that
+/// reports packets currently queued in the class (RouterOS `queued-bytes`/`queued-packets`).
+pub fn parse_tc_class_stats_text(text: &str, totals: &mut BTreeMap<u16, TcClassStats>) {
+    let mut cur_minor: Option<u16> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("class htb 7100:") {
+            let cid_tok = trimmed.split_whitespace().nth(2).unwrap_or("");
+            cur_minor = cid_tok
+                .strip_prefix("7100:")
+                .and_then(|h| u16::from_str_radix(h, 16).ok());
+        } else if let Some(minor) = cur_minor {
+            if let Some(rest) = trimmed.strip_prefix("Sent ") {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                let bytes = toks
+                    .first()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let pkts = toks.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                let dropped = rest
+                    .split("dropped ")
+                    .nth(1)
+                    .and_then(|s| s.split([',', ')']).next())
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                let e = totals.entry(minor).or_default();
+                e.bytes = e.bytes.saturating_add(bytes);
+                e.packets = e.packets.saturating_add(pkts);
+                e.dropped = e.dropped.saturating_add(dropped);
+            } else if let Some(rest) = trimmed.strip_prefix("backlog ") {
+                let toks: Vec<&str> = rest.split_whitespace().collect();
+                let qb = toks
+                    .first()
+                    .and_then(|t| t.strip_suffix('b'))
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let qp = toks
+                    .get(1)
+                    .and_then(|t| t.strip_suffix('p'))
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let e = totals.entry(minor).or_default();
+                e.queued_bytes = e.queued_bytes.saturating_add(qb);
+                e.queued_packets = e.queued_packets.saturating_add(qp);
+            } else if let Some(rest) = trimmed.strip_prefix("rate ")
+                && let Some(rate_tok) = rest.split_whitespace().next()
+            {
+                let bps = parse_tc_rate_token(rate_tok);
+                let e = totals.entry(minor).or_default();
+                e.rate_bps = e.rate_bps.saturating_add(bps);
+            }
+        }
+    }
+}
+
 /// Read live Linux `tc -s class show` statistics summed across interfaces per HTB minor ID.
 ///
 /// Simple-queue upload classes are overridden with the per-queue nft counter from the
@@ -740,42 +799,7 @@ pub fn read_tc_class_stats(ifaces: &[String]) -> BTreeMap<u16, TcClassStats> {
         if !out.status.success() {
             continue;
         }
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut cur_minor: Option<u16> = None;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with("class htb 7100:") {
-                let cid_tok = trimmed.split_whitespace().nth(2).unwrap_or("");
-                cur_minor = cid_tok
-                    .strip_prefix("7100:")
-                    .and_then(|h| u16::from_str_radix(h, 16).ok());
-            } else if let Some(minor) = cur_minor {
-                if let Some(rest) = trimmed.strip_prefix("Sent ") {
-                    let toks: Vec<&str> = rest.split_whitespace().collect();
-                    let bytes = toks
-                        .first()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let pkts = toks.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-                    let dropped = rest
-                        .split("dropped ")
-                        .nth(1)
-                        .and_then(|s| s.split([',', ')']).next())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                        .unwrap_or(0);
-                    let e = totals.entry(minor).or_default();
-                    e.bytes = e.bytes.saturating_add(bytes);
-                    e.packets = e.packets.saturating_add(pkts);
-                    e.dropped = e.dropped.saturating_add(dropped);
-                } else if let Some(rest) = trimmed.strip_prefix("rate ")
-                    && let Some(rate_tok) = rest.split_whitespace().next()
-                {
-                    let bps = parse_tc_rate_token(rate_tok);
-                    let e = totals.entry(minor).or_default();
-                    e.rate_bps = e.rate_bps.saturating_add(bps);
-                }
-            }
-        }
+        parse_tc_class_stats_text(&String::from_utf8_lossy(&out.stdout), &mut totals);
     }
     let (up, down) = read_nft_queue_counters();
     for (cid, (bytes, pkts)) in up {
@@ -891,7 +915,9 @@ struct ClassSample {
     last_raw_bytes: u64,
     last_raw_packets: u64,
     last_total_bytes: u64,
+    last_total_packets: u64,
     last_rate: u64,
+    last_packet_rate: u64,
     at: Instant,
 }
 
@@ -917,6 +943,7 @@ fn apply_rate_samples(totals: &mut BTreeMap<u16, TcClassStats>) {
         match samples.get(cid).copied() {
             None => {
                 st.rate_bps = 0;
+                st.packet_rate = 0;
                 samples.insert(
                     *cid,
                     ClassSample {
@@ -925,7 +952,9 @@ fn apply_rate_samples(totals: &mut BTreeMap<u16, TcClassStats>) {
                         last_raw_bytes: raw_b,
                         last_raw_packets: raw_p,
                         last_total_bytes: raw_b,
+                        last_total_packets: raw_p,
                         last_rate: 0,
+                        last_packet_rate: 0,
                         at: now,
                     },
                 );
@@ -947,13 +976,19 @@ fn apply_rate_samples(totals: &mut BTreeMap<u16, TcClassStats>) {
                     let rate = ((delta as f64) * 8.0 / elapsed) as u64;
                     st.rate_bps = rate;
                     e.last_rate = rate;
+                    let delta_p = total_p.saturating_sub(e.last_total_packets);
+                    let packet_rate = ((delta_p as f64) / elapsed) as u64;
+                    st.packet_rate = packet_rate;
+                    e.last_packet_rate = packet_rate;
                     e.at = now;
                 } else {
                     st.rate_bps = e.last_rate;
+                    st.packet_rate = e.last_packet_rate;
                 }
                 e.last_raw_bytes = raw_b;
                 e.last_raw_packets = raw_p;
                 e.last_total_bytes = total_b;
+                e.last_total_packets = total_p;
                 samples.insert(*cid, e);
             }
         }
@@ -1063,6 +1098,7 @@ table inet openros {
                 packets: 1,
                 dropped: 0,
                 rate_bps: 0,
+                ..Default::default()
             },
         );
         apply_rate_samples(&mut first);
@@ -1077,15 +1113,21 @@ table inet openros {
             cid,
             TcClassStats {
                 bytes: 3_000,
-                packets: 3,
+                packets: 5,
                 dropped: 0,
                 rate_bps: 0,
+                ..Default::default()
             },
         );
         apply_rate_samples(&mut second);
         let r = second[&cid].rate_bps;
         assert!((6_000..=12_000).contains(&r), "unexpected rate {r}");
         assert_eq!(second[&cid].bytes, 3_000);
+        assert!(
+            (1..=2).contains(&second[&cid].packet_rate),
+            "4 packets over ~2s, got {}",
+            second[&cid].packet_rate
+        );
         // Counters reset to a small value after a rule/qdisc rebuild: cumulative total must not
         // drop, and the new raw bytes are added to the offset.
         {
@@ -1101,11 +1143,28 @@ table inet openros {
                 packets: 1,
                 dropped: 0,
                 rate_bps: 0,
+                ..Default::default()
             },
         );
         apply_rate_samples(&mut third);
         assert_eq!(third[&cid].bytes, 3_100);
-        assert_eq!(third[&cid].packets, 4);
+        assert_eq!(third[&cid].packets, 6);
+    }
+
+    #[test]
+    fn parses_tc_class_sent_and_backlog_counters() {
+        let text = "class htb 7100:10 parent 7100:1 leaf 10: prio 8 rate 2Mbit ceil 2Mbit burst 1600b cburst 1600b\n Sent 123456 bytes 90 pkt (dropped 3, overlimits 40 requeues 0)\n backlog 4500b 3p requeues 0\nclass htb 7100:11 parent 7100:1 leaf 11: prio 8 rate 2Mbit ceil 2Mbit\n Sent 789 bytes 5 pkt (dropped 0, overlimits 0 requeues 0)\n backlog 0b 0p requeues 0\n";
+        let mut totals = BTreeMap::new();
+        parse_tc_class_stats_text(text, &mut totals);
+        // Summed again (second interface) must accumulate, not replace.
+        parse_tc_class_stats_text(text, &mut totals);
+        assert_eq!(totals[&0x10].bytes, 246_912);
+        assert_eq!(totals[&0x10].packets, 180);
+        assert_eq!(totals[&0x10].dropped, 6);
+        assert_eq!(totals[&0x10].queued_bytes, 9_000);
+        assert_eq!(totals[&0x10].queued_packets, 6);
+        assert_eq!(totals[&0x11].bytes, 1_578);
+        assert_eq!(totals[&0x11].queued_bytes, 0);
     }
 
     #[test]
