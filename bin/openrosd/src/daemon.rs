@@ -1095,6 +1095,41 @@ fn script_touches_user_mgmt(script: &str) -> bool {
     false
 }
 
+/// Highest SSH uid handed out since boot (cleared on reboot).
+const SSH_UID_MARK: &str = "/run/openros-ssh.next-uid";
+
+/// SSH uids for `names`. The IPC socket identifies a session by its uid, so an
+/// account keeps the uid it already has in `passwd`, and a uid is never handed to
+/// another account while sessions of its former owner may still be running.
+fn assign_ssh_uids(passwd: &str, mark: u32, names: &[&str]) -> (BTreeMap<String, u32>, u32) {
+    let current: BTreeMap<&str, u32> = passwd
+        .lines()
+        .filter(|line| line.ends_with(":/bin/openrosd-ssh-shell"))
+        .filter_map(|line| {
+            let mut fields = line.split(':');
+            let name = fields.next()?;
+            let uid = fields.nth(1)?.parse().ok()?;
+            Some((name, uid))
+        })
+        .collect();
+    let mut last = current.values().copied().fold(mark.max(1000), u32::max);
+    let uids = names
+        .iter()
+        .map(|&name| {
+            let uid = if name == "admin" {
+                1000
+            } else if let Some(&uid) = current.get(name).filter(|&&uid| uid > 1000) {
+                uid
+            } else {
+                last = last.saturating_add(1);
+                last
+            };
+            (name.to_string(), uid)
+        })
+        .collect();
+    (uids, last)
+}
+
 fn sync_ssh_passwd(
     user_rows: &[BTreeMap<String, String>],
     ssh_key_rows: &[BTreeMap<String, String>],
@@ -1142,7 +1177,19 @@ fn sync_ssh_passwd(
             std::fs::set_permissions("/run/openros-ssh", std::fs::Permissions::from_mode(0o755));
     }
 
-    let mut next_uid = 1001u32;
+    let names: Vec<&str> = user_rows
+        .iter()
+        .filter(|u| u.get("disabled").map(String::as_str) != Some("yes"))
+        .filter_map(|u| u.get("name").map(String::as_str))
+        .filter(|name| *name != "root" && !name.trim().is_empty())
+        .collect();
+    let mark = std::fs::read_to_string(SSH_UID_MARK)
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .unwrap_or(1000);
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let (uids, last_uid) = assign_ssh_uids(&passwd, mark, &names);
+    let _ = std::fs::write(SSH_UID_MARK, format!("{last_uid}\n"));
     let mut added_any = false;
     for u in user_rows {
         if u.get("disabled").map(String::as_str) == Some("yes") {
@@ -1157,13 +1204,7 @@ fn sync_ssh_passwd(
         added_any = true;
         // Assign non-zero UIDs (admin=1000, others=1001+) so Dropbear `-w` blocks root (UID 0)
         // while allowing all RouterOS users to log in via SSH (password or public key).
-        let uid = if name == "admin" {
-            1000u32
-        } else {
-            let cur = next_uid;
-            next_uid = next_uid.saturating_add(1);
-            cur
-        };
+        let uid = uids[name.as_str()];
 
         let mut user_keys = global_keys.clone();
         for kr in ssh_key_rows {
@@ -3284,6 +3325,22 @@ impl CliSession for IpcCliSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_uids_are_stable_and_never_reused() {
+        let line =
+            |name: &str, uid: u32| format!("{name}:x:{uid}:1000:u:/h:/bin/openrosd-ssh-shell\n");
+        let passwd = line("admin", 1000)
+            + &line("a", 1001)
+            + &line("b", 1002)
+            + "nobody:x:65534:65534::/:/usr/sbin/nologin\n";
+        // "a" removed, "c" added: "b" keeps its uid and "c" does not get 1001.
+        let (uids, mark) = assign_ssh_uids(&passwd, 1002, &["admin", "b", "c"]);
+        assert_eq!((uids["admin"], uids["b"], uids["c"]), (1000, 1002, 1003));
+        // The highest account was removed: its uid stays retired.
+        let (uids, _) = assign_ssh_uids(&line("admin", 1000), mark, &["admin", "d"]);
+        assert_eq!(uids["d"], 1004);
+    }
 
     #[test]
     fn ssh_passwd_hash_never_double_hashes_pbkdf2() {

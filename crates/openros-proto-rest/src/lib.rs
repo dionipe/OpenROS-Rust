@@ -1202,11 +1202,27 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
             );
         }
         let dst = dir.join(base);
-        if let Err(e) = std::fs::write(&dst, &req.body) {
+        // OR-51: Write to a temporary file first and atomically rename into place so a failed
+        // or interrupted write never leaves a truncated/corrupt file at the destination path.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = dir.join(format!(".{base}.{}.{nonce}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&tmp, &req.body) {
+            let _ = std::fs::remove_file(&tmp);
             return HttpResponse::json(
                 500,
                 "Internal Server Error",
                 &json!({"error": 500, "message": format!("write failed: {e}")}),
+            );
+        }
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return HttpResponse::json(
+                500,
+                "Internal Server Error",
+                &json!({"error": 500, "message": format!("atomic rename failed: {e}")}),
             );
         }
         {
@@ -3391,13 +3407,38 @@ where
             if head.starts_with("POST /rest/files/upload") {
                 max_bytes = MAX_UPLOAD_BYTES;
             }
-            expected_total = Some(hdr_end + 4 + clen);
+            let total = hdr_end + 4 + clen;
+            // OR-51: Reject oversized payloads upfront with 413 instead of silently truncating.
+            if total > max_bytes {
+                let resp = HttpResponse::json(
+                    413,
+                    "Payload Too Large",
+                    &json!({"error": 413, "message": format!("payload exceeds {} byte limit", max_bytes)}),
+                );
+                let _ = stream.write_all(&resp.to_wire_bytes()).await;
+                let _ = stream.flush().await;
+                return Ok(());
+            }
+            expected_total = Some(total);
         }
         if let Some(total) = expected_total
             && raw.len() >= total
         {
             break;
         }
+    }
+    // OR-51: Never process a truncated request body if the client disconnected early.
+    if let Some(total) = expected_total
+        && raw.len() < total
+    {
+        let resp = HttpResponse::json(
+            400,
+            "Bad Request",
+            &json!({"error": 400, "message": "incomplete request body (connection closed before Content-Length bytes received)"}),
+        );
+        let _ = stream.write_all(&resp.to_wire_bytes()).await;
+        let _ = stream.flush().await;
+        return Ok(());
     }
     if raw.is_empty() {
         return Ok(());
@@ -3700,6 +3741,20 @@ pub async fn serve_async<B: SystemBackend + 'static>(
             drop(stream);
             continue;
         };
+        // Plaintext HTTP (www) on non-loopback is denied unless the operator opted in or
+        // scoped `/ip service www address=`; HTTPS (www-ssl) keeps its per-request ACL.
+        if acceptor.is_none() {
+            let allowed = {
+                let g = engine.lock().expect("engine mutex poisoned");
+                let svcs = g.backend().list_generic("ip/service");
+                openros_engine::service_allows_peer(&svcs, "www", peer.ip())
+                    && openros_engine::plaintext_lan_allowed(&svcs, "www", peer.ip())
+            };
+            if !allowed {
+                drop(stream);
+                continue;
+            }
+        }
         let peer_ip = peer.ip().to_string();
         let engine = Arc::clone(&engine);
         let auth = Arc::clone(&auth);
