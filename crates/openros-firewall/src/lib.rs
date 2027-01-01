@@ -763,16 +763,42 @@ fn compile_rule_expr(
             format!("ip dscp set {dscp}")
         }
         ("mangle", "change-ttl") => {
-            let ttl: u8 = rule
+            // RouterOS: new-ttl=set:64 | increment[:n] | decrement[:n].
+            // A bare number keeps working as set for existing configs.
+            let raw = rule
                 .params
                 .get("new-ttl")
                 .ok_or("change-ttl requires new-ttl")?
-                .parse()
-                .map_err(|_| "invalid new-ttl (expected 1..=255)".to_string())?;
-            if ttl == 0 {
-                return Err("new-ttl must be in 1..=255".into());
+                .trim();
+            let (mode, value) = match raw.split_once(':') {
+                Some((mode, value)) => (mode.trim(), Some(value.trim())),
+                None => (raw, None),
+            };
+            let parse_value = |value: Option<&str>, default: u8| -> Result<u8, String> {
+                let ttl: u8 = match value {
+                    Some(value) => value.parse().map_err(|_| {
+                        "invalid new-ttl (expected set:1..=255, increment[:n] or decrement[:n])"
+                            .to_string()
+                    })?,
+                    None => default,
+                };
+                if ttl == 0 {
+                    return Err("new-ttl must be in 1..=255".into());
+                }
+                Ok(ttl)
+            };
+            match mode {
+                "set" => format!("ip ttl set {}", parse_value(value, 0)?),
+                "increment" => format!("ip ttl set ip ttl + {}", parse_value(value, 1)?),
+                "decrement" => format!("ip ttl set ip ttl - {}", parse_value(value, 1)?),
+                _ if value.is_none() => format!("ip ttl set {}", parse_value(Some(mode), 0)?),
+                _ => {
+                    return Err(
+                        "invalid new-ttl (expected set:1..=255, increment[:n] or decrement[:n])"
+                            .into(),
+                    );
+                }
             }
-            format!("ip ttl set {ttl}")
         }
         ("nat", "masquerade") => {
             if let Some(tp) = rule.params.get("to-ports") {
@@ -4098,5 +4124,40 @@ mod tests {
             "{nft}"
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn change_ttl_accepts_routeros_set_increment_decrement() {
+        let backend = MockBackend::new();
+        let render = |value: &str| {
+            let mut params = BTreeMap::new();
+            params.insert("new-ttl".into(), value.into());
+            let rule = FirewallRuleRecord {
+                id: "*1".into(),
+                table: "mangle".into(),
+                chain: "postrouting".into(),
+                action: "change-ttl".into(),
+                params,
+                disabled: false,
+                comment: String::new(),
+            };
+            let mut state = backend.snapshot();
+            state.firewall_rules.push(rule);
+            render_nftables(&state)
+        };
+        for (value, expected) in [
+            ("set:64", "ip ttl set 64"),
+            ("increment:1", "ip ttl set ip ttl + 1"),
+            ("decrement:2", "ip ttl set ip ttl - 2"),
+            ("increment", "ip ttl set ip ttl + 1"),
+            ("decrement", "ip ttl set ip ttl - 1"),
+            ("65", "ip ttl set 65"),
+        ] {
+            let nft = render(value).unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert!(nft.contains(expected), "{value}:\n{nft}");
+        }
+        for value in ["set:0", "set:256", "increment:0", "banana", "set:"] {
+            assert!(render(value).is_err(), "{value} must be rejected");
+        }
     }
 }
