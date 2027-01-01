@@ -3036,6 +3036,33 @@ fn append_vpn_ppp_iface_fields(o: &mut M2Message, iface: &openros_sys::Interface
     }
 }
 
+/// Traffic counted between two samples of a kernel interface counter.
+/// A raw value below the previous sample means the interface was
+/// recreated (PPPoE/VLAN redial, driver reload) and counting restarted
+/// from zero, so everything in the new raw value arrived since the
+/// reset. A plain saturating subtraction reported a zero rate for one
+/// interval; a wrapping subtraction would report a near-u64::MAX spike.
+fn iface_counter_delta(prev: u64, raw: u64) -> u64 {
+    raw.checked_sub(prev).unwrap_or(raw)
+}
+
+/// `Reset Traffic Counters` offsets rebased after an interface
+/// recreation. An offset taken from the previous incarnation sits above
+/// the restarted raw counter and would pin the displayed total at zero
+/// until the new counter climbs past it, so such offsets drop to zero.
+/// A raw zero keeps its offset: an unreadable sysfs entry also reports
+/// zero, and the displayed total is zero either way until traffic
+/// appears, at which point the offset rebases.
+fn iface_counter_base_after_reset(raw: [u64; 8], base: [u64; 8]) -> [u64; 8] {
+    let mut out = base;
+    for i in 0..8 {
+        if raw[i] > 0 && raw[i] < base[i] {
+            out[i] = 0;
+        }
+    }
+    out
+}
+
 fn append_iface_traffic_stats(
     session: &mut SessionState,
     o: &mut M2Message,
@@ -3044,11 +3071,17 @@ fn append_iface_traffic_stats(
     now: Instant,
 ) {
     let raw = read_sys_net_stats(iface_name);
-    let base = session
+    let stored_base = session
         .iface_counter_offsets
         .get(iface_name)
         .copied()
         .unwrap_or([0; 8]);
+    let base = iface_counter_base_after_reset(raw, stored_base);
+    if base != stored_base {
+        session
+            .iface_counter_offsets
+            .insert(iface_name.to_string(), base);
+    }
     let rx_bytes = raw[0].saturating_sub(base[0]);
     let tx_bytes = raw[1].saturating_sub(base[1]);
     let rx_pkts = raw[2].saturating_sub(base[2]);
@@ -3062,10 +3095,12 @@ fn append_iface_traffic_stats(
         if let Some(&prev) = session.iface_prev_stats.get(iface_name) {
             let dt = now.duration_since(prev.ts).as_secs_f64();
             if dt >= 0.5 {
-                let new_rx_bps = ((raw[0].saturating_sub(prev.rx_bytes) as f64) * 8.0 / dt) as u64;
-                let new_tx_bps = ((raw[1].saturating_sub(prev.tx_bytes) as f64) * 8.0 / dt) as u64;
-                let new_rx_pps = ((raw[2].saturating_sub(prev.rx_pkts) as f64) / dt) as u32;
-                let new_tx_pps = ((raw[3].saturating_sub(prev.tx_pkts) as f64) / dt) as u32;
+                let new_rx_bps =
+                    ((iface_counter_delta(prev.rx_bytes, raw[0]) as f64) * 8.0 / dt) as u64;
+                let new_tx_bps =
+                    ((iface_counter_delta(prev.tx_bytes, raw[1]) as f64) * 8.0 / dt) as u64;
+                let new_rx_pps = ((iface_counter_delta(prev.rx_pkts, raw[2]) as f64) / dt) as u32;
+                let new_tx_pps = ((iface_counter_delta(prev.tx_pkts, raw[3]) as f64) / dt) as u32;
                 session.iface_prev_stats.insert(
                     iface_name.to_string(),
                     IfaceRateSample {
@@ -9677,5 +9712,38 @@ mod reserved_id_tests {
         assert!(id != 0 && id != u32::MAX);
         assert_eq!(stable_obj_id("*FFFFFFFE"), 0xFFFF_FFFE);
         assert_eq!(stable_obj_id("*2"), 2);
+    }
+}
+
+#[cfg(test)]
+mod iface_counter_reset_tests {
+    use super::*;
+
+    #[test]
+    fn rate_delta_counts_traffic_after_a_counter_reset() {
+        assert_eq!(iface_counter_delta(1_000, 1_500), 500);
+        assert_eq!(iface_counter_delta(1_000, 1_000), 0);
+        // Interface recreated (PPPoE/VLAN redial, driver reload): the raw
+        // counter restarted below the previous sample, so the traffic since
+        // the reset is the new raw value, not zero for one interval.
+        assert_eq!(iface_counter_delta(1_000_000, 25_000), 25_000);
+        assert_eq!(iface_counter_delta(1_000_000, 0), 0);
+        // A wrapped counter must not turn into a near-u64::MAX spike.
+        assert_eq!(iface_counter_delta(u64::MAX - 10, 5), 5);
+    }
+
+    #[test]
+    fn reset_offset_from_a_previous_incarnation_does_not_pin_totals_at_zero() {
+        let raw = [25_000, 900, 40, 0, 2, 0, 1, 0];
+        let base = [1_000_000, 500, 900, 10, 5, 0, 1, 0];
+        // Counters below their offset rebase to zero; counters still above
+        // it keep it. A raw zero keeps its offset: that is also what an
+        // unreadable sysfs entry reports, and the displayed total is zero
+        // either way until traffic appears.
+        assert_eq!(
+            iface_counter_base_after_reset(raw, base),
+            [0, 500, 0, 10, 0, 0, 1, 0]
+        );
+        assert_eq!(iface_counter_base_after_reset(base, base), base);
     }
 }
