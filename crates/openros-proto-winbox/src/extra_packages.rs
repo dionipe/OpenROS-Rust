@@ -422,6 +422,17 @@ pub fn render_nut_ups_conf(rows: &[BTreeMap<String, String>]) -> String {
             .map(String::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("ups1");
+        // A section name: anything else could close it or start another line.
+        let name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
         let port_id = parse_u32_field(r, "port-id", 100);
         let (driver, port) = if let Some(dev) = port_id_to_dev(port_id) {
             ("apcsmart", dev)
@@ -432,7 +443,15 @@ pub fn render_nut_ups_conf(rows: &[BTreeMap<String, String>]) -> String {
         out.push_str(&format!("  driver = {driver}\n"));
         out.push_str(&format!("  port = {port}\n"));
         if let Some(c) = r.get("comment").filter(|s| !s.is_empty()) {
-            out.push_str(&format!("  desc = \"{}\"\n", c.replace('"', "")));
+            // Comments may span lines; `desc` is one quoted line, and `\\` escapes in NUT.
+            // An unescaped `#` is a parse error even inside quotes.
+            let desc: String = c
+                .chars()
+                .map(|ch| if ch.is_control() { ' ' } else { ch })
+                .filter(|ch| !matches!(ch, '"' | '\\'))
+                .collect::<String>()
+                .replace('#', "\\#");
+            out.push_str(&format!("  desc = \"{desc}\"\n"));
         }
         out.push('\n');
     }
@@ -3693,5 +3712,32 @@ pub(crate) fn handle_ipv6_nd_settings<B: SystemBackend>(
             base_reply(msg)
         }
         _ => base_reply(msg),
+    }
+}
+
+#[cfg(test)]
+mod nut_conf_tests {
+    use super::*;
+
+    #[test]
+    fn values_cannot_add_lines_to_ups_conf() {
+        let row: BTreeMap<String, String> = [
+            ("name", "u1]\n[u2"),
+            ("comment", "rack \"A\" #1\\\n[evil]\n  driver = x\\"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let out = render_nut_ups_conf(&[row]);
+        assert_eq!(
+            out.lines().filter(|l| l.starts_with('[')).count(),
+            1,
+            "{out}"
+        );
+        assert!(out.contains("[u1---u2]\n"), "{out}");
+        assert!(
+            out.contains("  desc = \"rack A \\#1 [evil]   driver = x\"\n"),
+            "{out}"
+        );
     }
 }
