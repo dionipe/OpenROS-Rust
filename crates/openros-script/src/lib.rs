@@ -951,6 +951,9 @@ pub fn execute_cli_line<B: SystemBackend>(
         let Some(rec) = found else {
             return Err(format!("no such script '{target}'"));
         };
+        // Netwatch, traffic monitor and nested runs all come through here.
+        let actor = engine.script_run_actor(actor, rec.get("owner").map(String::as_str));
+        let actor = actor.as_str();
         let source = rec.get("source").cloned().unwrap_or_default();
         let prev_len = vm.output.len();
         let saved_ctx = engine.context().to_vec();
@@ -1452,5 +1455,45 @@ mod tests {
         assert!(import_rsc(&mut engine, rsc_bad, "admin").is_err());
         assert_ne!(engine.identity(), "partial-bad");
         assert!(engine.backend().list_firewall_rules("filter").is_empty());
+    }
+
+    #[test]
+    fn script_run_uses_no_more_rights_than_its_last_editor() {
+        let mut engine = Engine::new(openros_sys::MockBackend::new());
+        engine
+            .execute(
+                "/user add name=noc group=write password=Noc-pass-1",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/system script add name=job source=\":log info a\"",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/system script set job source=\"/user add name=extra group=full password=Extra-pass-1\"",
+                "noc",
+            )
+            .unwrap();
+        let mut vm = ScriptVm::new();
+        let mut ctx = Vec::new();
+        let run = execute_cli_line(
+            &mut vm,
+            &mut engine,
+            &mut ctx,
+            "/system script run job",
+            "admin",
+        );
+        assert!(run.is_err());
+        assert!(
+            !engine
+                .backend()
+                .list_generic("user")
+                .iter()
+                .any(|u| u.get("name").map(String::as_str) == Some("extra"))
+        );
     }
 }
