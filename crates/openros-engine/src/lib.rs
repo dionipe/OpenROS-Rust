@@ -1603,6 +1603,7 @@ impl<B: SystemBackend> Engine<B> {
                     out
                 };
 
+                let mut firewall_warning = None;
                 if is_mutation {
                     let is_live_backend = self.backend.backend_name() != "mock";
                     if is_firewall_related {
@@ -1638,10 +1639,40 @@ impl<B: SystemBackend> Engine<B> {
                             openros_firewall::render_nftables(&self.backend.snapshot())
                         };
                         if let Err(fw_err) = fw_res {
-                            if let Some(snap) = before {
-                                let _ = self.backend.restore(snap);
+                            // If the old ruleset was rejected as well, rolling back a removal
+                            // would keep two bad entries from ever being taken out.
+                            let keep = matches!(v.as_str(), "remove" | "disable")
+                                && before.as_ref().is_some_and(|old| {
+                                    if is_live_backend {
+                                        openros_firewall::apply_nftables(old).is_err()
+                                    } else {
+                                        openros_firewall::render_nftables(old).is_err()
+                                    }
+                                });
+                            if !keep {
+                                if let Some(snap) = before {
+                                    let _ = self.backend.restore(snap);
+                                }
+                                return Err(fw_err);
                             }
-                            return Err(fw_err);
+                            // Load the change without the bad entries, so that what was removed
+                            // also leaves the kernel.
+                            let now = self.backend.snapshot();
+                            let applied = if is_live_backend {
+                                openros_firewall::apply_nftables_skipping_invalid(&now)
+                            } else {
+                                openros_firewall::render_nftables_resilient(&now)
+                            };
+                            let warning = match applied {
+                                Ok(_) => format!(
+                                    "change applied, but invalid firewall entries are still skipped: {fw_err}"
+                                ),
+                                Err(err) => format!(
+                                    "change saved but the firewall is NOT applied yet: {err}"
+                                ),
+                            };
+                            self.record_log("system,warning", warning.clone());
+                            firewall_warning = Some(format!("warning: {warning}"));
                         }
                     }
                     if is_routing_related {
@@ -1731,6 +1762,9 @@ impl<B: SystemBackend> Engine<B> {
                     self.persist_if_enabled()?;
                 }
                 let mut out = out;
+                if let Some(warning) = firewall_warning {
+                    out.text.push_str(&format!("{warning}\n"));
+                }
                 // OR-13: Centrally redact secret-shaped fields for any actor lacking `Policy::Sensitive`.
                 if !self.actor_has_policy(actor, openros_auth::Policy::Sensitive) {
                     for row in &mut out.rows {
@@ -17879,6 +17913,81 @@ mod tests {
         }
         let (conf, _) = render(&engine);
         assert!(conf.contains("pools = rw-cfg"), "{conf}");
+    }
+
+    #[test]
+    fn two_bad_firewall_entries_can_be_removed_one_by_one() {
+        let mut engine = Engine::new(MockBackend::new());
+        let bad = BTreeMap::from([("src-address".to_string(), "bad".to_string())]);
+        for (table, chain) in [("filter", "forward"), ("nat", "srcnat")] {
+            engine
+                .backend_mut()
+                .add_firewall_rule(
+                    table,
+                    chain.into(),
+                    "accept".into(),
+                    bad.clone(),
+                    String::new(),
+                )
+                .unwrap();
+        }
+
+        let out = engine
+            .execute("/ip firewall filter remove numbers=0", "admin")
+            .unwrap();
+        assert!(out.text.contains("still skipped"), "{}", out.text);
+        let out = engine
+            .execute("/ip firewall nat remove numbers=0", "admin")
+            .unwrap();
+        assert!(!out.text.contains("warning"), "{}", out.text);
+        assert!(openros_firewall::render_nftables(&engine.backend().snapshot()).is_ok());
+
+        // A working ruleset still rejects a bad change.
+        assert!(
+            engine
+                .execute(
+                    "/ip firewall filter add chain=input src-address=bad",
+                    "admin"
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn removed_rule_leaves_the_ruleset_while_another_entry_is_invalid() {
+        let mut engine = Engine::new(MockBackend::new());
+        for (key, value) in [("src-address", "bad"), ("dst-port", "1111")] {
+            let params = BTreeMap::from([
+                ("protocol".to_string(), "tcp".to_string()),
+                (key.to_string(), value.to_string()),
+            ]);
+            engine
+                .backend_mut()
+                .add_firewall_rule(
+                    "filter",
+                    "input".into(),
+                    "accept".into(),
+                    params,
+                    String::new(),
+                )
+                .unwrap();
+        }
+        let ruleset = |engine: &Engine<MockBackend>| {
+            openros_firewall::render_nftables_resilient(&engine.backend().snapshot())
+                .unwrap()
+                .0
+        };
+        assert!(ruleset(&engine).contains("1111"));
+        let index = engine.backend().list_firewall_rules("filter").len() - 1;
+
+        let out = engine
+            .execute(
+                &format!("/ip firewall filter remove numbers={index}"),
+                "admin",
+            )
+            .unwrap();
+        assert!(out.text.contains("still skipped"), "{}", out.text);
+        assert!(!ruleset(&engine).contains("1111"));
     }
 
     #[test]
