@@ -103,20 +103,22 @@ pub fn parse_lease_time_strict(raw: &str) -> Result<u32, String> {
     }
     if s.contains(':') {
         let parts: Vec<&str> = s.split(':').collect();
+        // Canonical RouterOS form prefixes whole weeks/days to the clock
+        // part, e.g. `1w2d03:04:05`.
         if parts.len() == 3
-            && let (Ok(h), Ok(m), Ok(sec)) = (
-                parts[0].parse::<u32>(),
-                parts[1].parse::<u32>(),
-                parts[2].parse::<u32>(),
+            && let (Some((prefix, h)), Ok(m), Ok(sec)) = (
+                crate::scheduler::parse_clock_prefix(parts[0]),
+                parts[1].parse::<u64>(),
+                parts[2].parse::<u64>(),
             )
             && m < 60
             && sec < 60
         {
-            return Ok(h
-                .saturating_mul(3600)
+            let total = prefix
+                .saturating_add(h.saturating_mul(3600))
                 .saturating_add(m.saturating_mul(60))
-                .saturating_add(sec)
-                .max(60));
+                .saturating_add(sec);
+            return Ok(u32::try_from(total).unwrap_or(u32::MAX).max(60));
         }
         return Err(format!("invalid lease-time '{raw}'"));
     }
@@ -1380,6 +1382,10 @@ mod tests {
         assert_eq!(parse_lease_time_strict("1h30m").unwrap(), 5400);
         assert_eq!(parse_lease_time_strict("1w").unwrap(), 604_800);
         assert_eq!(parse_lease_time_strict("00:10:00").unwrap(), 600);
+        assert_eq!(parse_lease_time_strict("1d02:00:00").unwrap(), 93_600);
+        assert_eq!(parse_lease_time_strict("1w2d03:04:05").unwrap(), 788_645);
+        assert!(parse_lease_time_strict("1x02:00:00").is_err());
+        assert!(parse_lease_time_strict("1d02:75:00").is_err());
         assert!(parse_lease_time_strict("bogus").is_err());
         assert_eq!(parse_dhcp_option_value("1500").unwrap(), vec![0x05, 0xDC]);
         assert_eq!(parse_dhcp_option_value("'lan'").unwrap(), b"lan".to_vec());
