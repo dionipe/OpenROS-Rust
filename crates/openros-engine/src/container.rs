@@ -629,8 +629,9 @@ fn fetch_registry_token(
 ) -> Option<String> {
     // Probe /v2/ to discover WWW-Authenticate Bearer realm/service
     let probe_url = format!("https://{registry}/v2/");
-    let probe = Command::new(curl)
+    let probe = crate::downloader::command(curl)
         .args([
+            "-q",
             "-sSI",
             "--proto",
             "=https",
@@ -670,9 +671,12 @@ fn fetch_registry_token(
     } else {
         format!("{realm}?service={service}&scope=repository:{repo}:pull")
     };
-    let mut cmd = Command::new(curl);
+    let mut cmd = crate::downloader::command(curl);
     cmd.args([
+        "-q",
         "-fsSL",
+        "--max-filesize",
+        MAX_METADATA_BYTES,
         "--proto",
         "=https",
         "--proto-redir",
@@ -702,9 +706,16 @@ fn curl_get_json(
     token: Option<&str>,
     accept: &str,
 ) -> Result<JsonValue, String> {
-    let mut cmd = Command::new(curl);
+    let mut cmd = crate::downloader::command(curl);
     cmd.args([
+        "-q",
         "-fsSL",
+        "--max-filesize",
+        MAX_METADATA_BYTES,
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
         "--max-time",
         "30",
         "-H",
@@ -725,7 +736,29 @@ fn curl_get_json(
         .map_err(|e| format!("invalid JSON from registry ({url}): {e}"))
 }
 
-fn extract_tar_into(tar_path: &Path, rootfs: &Path) -> Result<(), String> {
+/// Largest single layer download and registry metadata reply, and the unpacked size of an image.
+const MAX_LAYER_BYTES: &str = "2147483648";
+const MAX_METADATA_BYTES: &str = "8388608";
+const MAX_IMAGE_BYTES: u64 = 4 << 30;
+
+fn escapes_root(path: &str) -> bool {
+    path.starts_with('/') || path.split('/').any(|c| c == "..")
+}
+
+/// Size of a `tar -tv` entry: the number in front of the date. The owner name is free text, so
+/// the largest candidate wins.
+fn listed_size(line: &str) -> u64 {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    words
+        .windows(2)
+        .filter(|w| w[1].len() == 10 && w[1].split('-').count() == 3)
+        .filter_map(|w| w[0].parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+}
+
+/// Unpack `tar_path` into `rootfs`, taking the unpacked size out of `budget`.
+fn extract_tar_into(tar_path: &Path, rootfs: &Path, budget: &mut u64) -> Result<(), String> {
     let mut magic = [0u8; 2];
     if let Ok(mut f) = fs::File::open(tar_path) {
         use std::io::Read;
@@ -755,33 +788,194 @@ fn extract_tar_into(tar_path: &Path, rootfs: &Path) -> Result<(), String> {
         if trimmed.starts_with('b') || trimmed.starts_with('c') {
             return Err(format!("tar contains forbidden device node: {trimmed}"));
         }
-        if let Some((_, target)) = trimmed.split_once(" -> ") {
-            let t = target.trim();
-            if t.starts_with('/') || t.split('/').any(|c| c == "..") {
-                return Err(format!("tar contains unsafe symlink target: {t}"));
+        // Symlinks may point anywhere: `merge_layer` confines them to the rootfs. Every other
+        // link is a hard link and must stay inside the archive. A name may itself contain the
+        // separator, so every possible target is checked.
+        if !trimmed.starts_with('l') {
+            if let Some(word) = trimmed.split_whitespace().last()
+                && escapes_root(word)
+            {
+                return Err(format!("tar contains unsafe path: {word}"));
+            }
+            for separator in [" -> ", " link to "] {
+                for (at, _) in line.match_indices(separator) {
+                    let target = &line[at + separator.len()..];
+                    if escapes_root(target) {
+                        return Err(format!("tar contains unsafe link target: {target}"));
+                    }
+                }
             }
         }
-        if let Some(entry_path) = trimmed.split_whitespace().last()
-            && (entry_path.starts_with('/') || entry_path.split('/').any(|c| c == ".."))
-        {
-            return Err(format!("tar contains unsafe path: {entry_path}"));
-        }
+        *budget = budget
+            .checked_sub(listed_size(trimmed))
+            .ok_or("image unpacks to more than the size limit")?;
     }
-    let out = Command::new("tar")
+    // Names are checked from the plain listing, where spaces cannot hide part of a path.
+    let names_out = Command::new("tar")
+        .args([list_flag.replace('v', "")])
+        .arg(tar_path)
+        .output()
+        .map_err(|e| format!("failed to inspect tar archive: {e}"))?;
+    if !names_out.status.success() {
+        return Err(format!("tar inspection failed ({})", tar_path.display()));
+    }
+    let names = String::from_utf8_lossy(&names_out.stdout);
+    // BusyBox tar prints a newline inside a link target as it is, which leaves the rest of the
+    // target on a line of its own where nothing above recognises it.
+    if names.lines().count() != listing.lines().count() {
+        return Err("tar contains a link target or owner name with a line break".into());
+    }
+    if let Some(name) = names.lines().find(|name| escapes_root(name)) {
+        return Err(format!("tar contains unsafe path: {name}"));
+    }
+    // Unpack into an empty directory, where tar has no earlier link to follow, then move the
+    // result into the rootfs without following links out of it.
+    let stage = rootfs.with_file_name(".layer");
+    let _ = fs::remove_dir_all(&stage);
+    fs::create_dir_all(&stage).map_err(|e| format!("mkdir {}: {e}", stage.display()))?;
+    let result = Command::new("tar")
         .args([extract_flag])
         .arg(tar_path)
         .arg("-C")
-        .arg(rootfs)
+        .arg(&stage)
         .output()
-        .map_err(|e| format!("failed to run tar: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        return Err(format!(
-            "tar extract failed ({}): {err}",
-            tar_path.display()
-        ));
+        .map_err(|e| format!("failed to run tar: {e}"))
+        .and_then(|out| {
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!(
+                    "tar extract failed ({}): {err}",
+                    tar_path.display()
+                ));
+            }
+            // BusyBox tar makes hard links last and follows a symlink in their target.
+            if links_outside(&stage).map_err(|e| format!("check layer: {e}"))? {
+                return Err("tar contains a hard link to a file outside the layer".into());
+            }
+            let root = fs::canonicalize(rootfs).map_err(|e| format!("resolve rootfs: {e}"))?;
+            merge_layer(&stage, &root, &root).map_err(|e| format!("merge layer: {e}"))
+        });
+    let _ = fs::remove_dir_all(&stage);
+    result
+}
+
+/// Whether a file under `dir` has more names than `dir` holds, so that one of them is elsewhere.
+#[cfg(unix)]
+fn links_outside(dir: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let mut unseen = BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                dirs.push(path);
+            } else if meta.nlink() > 1 {
+                *unseen
+                    .entry((meta.dev(), meta.ino()))
+                    .or_insert(meta.nlink()) -= 1;
+            }
+        }
+    }
+    Ok(unseen.values().any(|&names| names > 0))
+}
+
+#[cfg(not(unix))]
+fn links_outside(_dir: &Path) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+/// Move the unpacked layer at `src` into `dst`, a real directory inside the rootfs at `root`.
+#[cfg(unix)]
+fn merge_layer(src: &Path, dst: &Path, root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, lchown, symlink};
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let (from, to) = (entry.path(), dst.join(entry.file_name()));
+        let meta = fs::symlink_metadata(&from)?;
+        let old = fs::symlink_metadata(&to).ok();
+        if meta.is_dir() {
+            // A link to a directory is kept and merged into; it can only lead inside the rootfs.
+            let linked = old.as_ref().is_some_and(|m| m.is_symlink()) && to.is_dir();
+            if !linked {
+                if old.as_ref().is_none_or(|m| !m.is_dir()) {
+                    if old.is_some() {
+                        fs::remove_file(&to)?;
+                    }
+                    fs::create_dir(&to)?;
+                }
+                let _ = lchown(&to, Some(meta.uid()), Some(meta.gid()));
+                fs::set_permissions(&to, meta.permissions())?;
+            }
+            let real = fs::canonicalize(&to)?;
+            if !real.starts_with(root) {
+                return Err(std::io::Error::other("directory leaves the rootfs"));
+            }
+            merge_layer(&from, &real, root)?;
+            continue;
+        }
+        match old {
+            Some(m) if m.is_dir() => fs::remove_dir_all(&to)?,
+            Some(_) => fs::remove_file(&to)?,
+            None => {}
+        }
+        if meta.is_symlink() {
+            let parent = dst.strip_prefix(root).map_err(std::io::Error::other)?;
+            symlink(confined_target(&fs::read_link(&from)?, parent), &to)?;
+            let _ = lchown(&to, Some(meta.uid()), Some(meta.gid()));
+        } else {
+            fs::rename(&from, &to)?;
+        }
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn merge_layer(_src: &Path, _dst: &Path, _root: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("container images need a Unix host"))
+}
+
+/// Target for a symlink in directory `parent` (relative to the rootfs) that the host resolves the
+/// way the container does: relative, with `..` only in front and never above the rootfs.
+#[cfg(unix)]
+fn confined_target(target: &Path, parent: &Path) -> PathBuf {
+    use std::path::Component;
+    let depth = parent.components().count();
+    let ups = target
+        .components()
+        .take_while(|c| *c == Component::ParentDir)
+        .count();
+    if target.is_relative()
+        && ups <= depth
+        && target
+            .components()
+            .skip(ups)
+            .all(|c| c != Component::ParentDir)
+    {
+        return target.to_path_buf();
+    }
+    let mut inside: Vec<Component> = if target.is_absolute() {
+        Vec::new()
+    } else {
+        parent.components().collect()
+    };
+    for c in target.components() {
+        match c {
+            Component::ParentDir => {
+                inside.pop();
+            }
+            Component::Normal(_) => inside.push(c),
+            _ => {}
+        }
+    }
+    let mut out: PathBuf = std::iter::repeat_n(Component::ParentDir, depth)
+        .chain(inside)
+        .collect();
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
 }
 
 /// Pull an OCI / Docker image into `spec.root_dir/rootfs` and return `(entrypoint, cmd, env, workdir)`.
@@ -881,6 +1075,7 @@ fn pull_remote_image(
     let rootfs = spec.root_dir.join("rootfs");
     fs::create_dir_all(&rootfs).map_err(|e| format!("mkdir rootfs: {e}"))?;
 
+    let mut budget = MAX_IMAGE_BYTES;
     for (idx, layer) in layers.iter().enumerate() {
         let Some(digest) = layer.get("digest").and_then(|d| d.as_str()) else {
             continue;
@@ -900,24 +1095,25 @@ fn pull_remote_image(
             );
             let tmp_path = layer_path.with_extension("part");
             let blob_url = format!("https://{registry}/v2/{repo}/blobs/sha256:{expected_hex}");
-            let mut cmd = Command::new(curl);
+            let mut cmd = crate::downloader::command(curl);
             cmd.args([
+                "-q",
                 "-fsSL",
+                "--max-filesize",
+                MAX_LAYER_BYTES,
                 "--proto",
                 "=https",
                 "--proto-redir",
                 "=https",
                 "--max-time",
                 "300",
-                "-o",
             ]);
-            cmd.arg(&tmp_path);
             if let Some(t) = token.as_deref() {
                 cmd.args(["-H", &format!("Authorization: Bearer {t}")]);
             }
             cmd.args(["--", &blob_url]);
-            let out = cmd
-                .output()
+            let _ = fs::remove_file(&tmp_path);
+            let out = crate::downloader::save_stdout(&mut cmd, &tmp_path)
                 .map_err(|e| format!("failed to run curl for layer: {e}"))?;
             if !out.status.success() {
                 let _ = fs::remove_file(&tmp_path);
@@ -942,7 +1138,7 @@ fn pull_remote_image(
             &spec.root_dir,
             &format!("Extracting layer {}/{}...", idx + 1, layers.len()),
         );
-        extract_tar_into(&layer_path, &rootfs)?;
+        extract_tar_into(&layer_path, &rootfs, &mut budget)?;
     }
 
     append_container_log(
@@ -987,9 +1183,15 @@ pub fn prepare_bundle(spec: &ContainerSpec, force_repull: bool) -> Result<(), St
             }
             fs::create_dir_all(&rootfs).map_err(|e| format!("mkdir rootfs: {e}"))?;
             append_container_log(&spec.root_dir, &format!("Extracting {}...", src.display()));
-            extract_tar_into(&src, &rootfs)?;
+            let mut budget = MAX_IMAGE_BYTES;
+            extract_tar_into(&src, &rootfs, &mut budget).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&rootfs);
+            })?;
         } else if !spec.remote_image.trim().is_empty() {
-            let (ep, cmd, env, wd) = pull_remote_image(spec)?;
+            // A half unpacked image must not be taken for a complete one on the next start.
+            let (ep, cmd, env, wd) = pull_remote_image(spec).inspect_err(|_| {
+                let _ = fs::remove_dir_all(&rootfs);
+            })?;
             img_ep = ep;
             img_cmd = cmd;
             img_env = env;
@@ -1175,6 +1377,222 @@ pub fn repull_container(spec: ContainerSpec) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn image_links_are_kept_and_never_lead_out_of_rootfs() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("openros-links-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (host, root) = (dir.join("host"), dir.join("b/rootfs"));
+        fs::create_dir_all(&host).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(host.join("keep"), "host").unwrap();
+        let unpack = |name: &str, build: &dyn Fn(&Path)| {
+            let src = dir.join(name);
+            fs::create_dir_all(&src).unwrap();
+            build(&src);
+            let tar = dir.join(format!("{name}.tar"));
+            let status = Command::new("/usr/bin/tar")
+                .arg("-cf")
+                .arg(&tar)
+                .arg("-C")
+                .arg(&src)
+                .arg(".")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            extract_tar_into(&tar, &root, &mut (1 << 20))
+        };
+
+        // The usual Alpine layout, plus links that name a host directory.
+        unpack("one", &|s| {
+            fs::create_dir_all(s.join("bin")).unwrap();
+            fs::create_dir_all(s.join("usr/bin")).unwrap();
+            fs::write(s.join("bin/busybox"), "bb").unwrap();
+            symlink("/bin/busybox", s.join("bin/sh")).unwrap();
+            symlink("../../bin/busybox", s.join("usr/bin/env")).unwrap();
+            symlink(&host, s.join("abs")).unwrap();
+            symlink("../../../../../../../..", s.join("up")).unwrap();
+            fs::hard_link(s.join("bin/busybox"), s.join("bin/hard")).unwrap();
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("bin/sh")).unwrap(), "bb");
+        assert_eq!(fs::read_to_string(root.join("usr/bin/env")).unwrap(), "bb");
+        assert_eq!(fs::read_to_string(root.join("bin/hard")).unwrap(), "bb");
+        assert!(
+            fs::canonicalize(root.join("up"))
+                .unwrap()
+                .ends_with("b/rootfs")
+        );
+
+        // A later layer writes through those links and replaces one of them.
+        unpack("two", &|s| {
+            for sub in ["abs", "up/etc"] {
+                fs::create_dir_all(s.join(sub)).unwrap();
+            }
+            fs::write(s.join("abs/keep"), "layer").unwrap();
+            fs::write(s.join("up/etc/motd"), "layer").unwrap();
+            fs::write(s.join("bin-sh"), "x").unwrap();
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(host.join("keep")).unwrap(), "host");
+        assert_eq!(fs::read_dir(&host).unwrap().count(), 1);
+        assert_eq!(fs::read_to_string(root.join("etc/motd")).unwrap(), "layer");
+        assert!(!dir.join("b/.layer").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_through_a_symlink_does_not_reach_outside_the_layer() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = std::env::temp_dir().join(format!("openros-hard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (host, root, src) = (dir.join("host"), dir.join("b/rootfs"), dir.join("src"));
+        for d in [&host, &root, &src] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(host.join("f"), "host").unwrap();
+        // The archive holds the symlink `d` and `h`, a hard link to `d/f`.
+        symlink(&host, src.join("d")).unwrap();
+        fs::write(src.join("f"), "x").unwrap();
+        fs::hard_link(src.join("f"), src.join("h")).unwrap();
+        let tar = dir.join("layer.tar");
+        let gnu = |args: &[&str]| {
+            let status = Command::new("/usr/bin/tar")
+                .args(args)
+                .current_dir(&src)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+        let path = tar.to_str().unwrap();
+        gnu(&["-cf", path, "--transform=s,^f$,d/f,S", "d", "f", "h"]);
+        gnu(&["--delete", "-f", path, "d/f"]);
+
+        assert!(extract_tar_into(&tar, &root, &mut (1 << 20)).is_err());
+        assert!(!root.join("h").exists());
+        assert_eq!(fs::metadata(host.join("f")).unwrap().nlink(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn odd_names_and_link_targets_cannot_write_outside_rootfs() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("openros-odd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let odd = ["a\nb", "a b", "x -> y", "a\n-rw x", "t\n", "p link to q"];
+        let pack = |src: &Path, extra: &[&str]| {
+            let tar = src.with_extension("tar");
+            let status = Command::new("/usr/bin/tar")
+                .arg("-cf")
+                .arg(&tar)
+                .arg("-C")
+                .arg(src)
+                .args(extra)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            tar
+        };
+        let mut case = 0;
+        for name in odd {
+            for target_name in odd {
+                // `None`: the host path itself, or `..` from the rootfs. `Some`: a directory of the
+                // image with an odd name, followed by enough `..` to leave the rootfs.
+                let climbs = [None, Some("d\nz"), Some("d "), Some("d -> ")];
+                for (climb, relative) in climbs.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+                    if climb.is_some() && !relative {
+                        continue;
+                    }
+                    case += 1;
+                    let base = dir.join(case.to_string());
+                    let (root, host) = (base.join("b/rootfs"), base.join(target_name));
+                    let (one, two) = (base.join("one"), base.join("two"));
+                    for d in [&root, &host, &one, &two.join(name)] {
+                        fs::create_dir_all(d).unwrap();
+                    }
+                    fs::write(host.join("keep"), "host").unwrap();
+                    let target = match climb {
+                        Some(first) => {
+                            fs::create_dir_all(one.join(first)).unwrap();
+                            Path::new(first).join("../../..").join(target_name)
+                        }
+                        None if relative => Path::new("../..").join(target_name),
+                        None => host.clone(),
+                    };
+                    symlink(&target, one.join(name)).unwrap();
+                    fs::write(two.join(name).join("keep"), "layer").unwrap();
+                    // The second layer holds the file alone: a directory entry would make tar
+                    // replace the link instead of writing through it.
+                    let file = format!("{name}/keep");
+                    for (layer, member) in [(&one, "."), (&two, file.as_str())] {
+                        let _ = extract_tar_into(&pack(layer, &[member]), &root, &mut (1 << 20));
+                    }
+                    assert_eq!(
+                        fs::read_to_string(host.join("keep")).unwrap(),
+                        "host",
+                        "name {name:?} target {target:?}"
+                    );
+                    assert_eq!(fs::read_dir(&host).unwrap().count(), 1);
+                }
+            }
+        }
+
+        // A hard link that names a file outside the archive is refused.
+        let base = dir.join("hard");
+        let (root, src) = (base.join("rootfs"), base.join("src"));
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        let outside = base.join("outside");
+        fs::write(&outside, "host").unwrap();
+        fs::write(src.join("f"), "x").unwrap();
+        fs::hard_link(src.join("f"), src.join("g")).unwrap();
+        let rename = format!("--transform=s,^\\./[fg]$,{},RS", outside.display());
+        let tar = pack(&src, &["-P", &rename, "."]);
+        assert!(extract_tar_into(&tar, &root, &mut (1 << 20)).is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "host");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layer_extraction_stays_inside_rootfs_and_within_the_size_limit() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("openros-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (src, root) = (dir.join("src"), dir.join("root"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(src.join("f"), vec![7u8; 4096]).unwrap();
+        symlink("f", src.join("ok")).unwrap();
+        let pack = |name: &str, args: &[&str]| {
+            let tar = dir.join(name);
+            let status = Command::new("/usr/bin/tar")
+                .arg("-cf")
+                .arg(&tar)
+                .arg("-C")
+                .arg(&src)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            tar
+        };
+        let climbing = pack("climb.tar", &["-P", "--transform=s,^f$,../out side,", "f"]);
+        let good = pack("good.tar", &["f", "ok"]);
+
+        let mut budget = 1 << 20;
+        // GNU tar refuses such a name, BusyBox tar drops the leading `../`.
+        let _ = extract_tar_into(&climbing, &root, &mut budget);
+        assert!(!dir.join("out side").exists());
+        assert!(extract_tar_into(&good, &root, &mut 100).is_err());
+        extract_tar_into(&good, &root, &mut budget).unwrap();
+        assert_eq!(fs::read(root.join("ok")).unwrap().len(), 4096);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parses_docker_and_oci_image_refs_correctly() {
