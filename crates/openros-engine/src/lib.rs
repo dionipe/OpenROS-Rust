@@ -12182,6 +12182,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "to-ports",
             "reject-with",
             "log",
+            "passthrough",
             "log-prefix",
             "new-mss",
             "place-before",
@@ -12653,6 +12654,7 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "to-addresses",
             "to-ports",
             "log",
+            "passthrough",
             "log-prefix",
         ],
         "ipv6/firewall/address-list" => &["list", "address", "timeout"],
@@ -20173,6 +20175,41 @@ mod tests {
                 .is_err()
         );
         assert_eq!(engine.backend().list_firewall_rules("filter").len(), 1);
+    }
+
+    #[test]
+    fn mangle_passthrough_no_is_accepted_on_add_and_set() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/ip firewall mangle add chain=prerouting action=mark-connection new-connection-mark=voip passthrough=no",
+                "admin",
+            )
+            .unwrap();
+        let rules = engine.backend().list_firewall_rules("mangle");
+        assert_eq!(rules.len(), 1);
+        assert_eq!(
+            rules[0].params.get("passthrough").map(String::as_str),
+            Some("no")
+        );
+
+        engine
+            .execute("/ip firewall mangle set 0 passthrough=yes", "admin")
+            .unwrap();
+        let rules = engine.backend().list_firewall_rules("mangle");
+        assert_eq!(
+            rules[0].params.get("passthrough").map(String::as_str),
+            Some("yes")
+        );
+        assert!(
+            engine
+                .execute(
+                    "/ip firewall mangle add chain=prerouting action=mark-packet new-packet-mark=bulk passthrough=banana",
+                    "admin"
+                )
+                .is_err()
+        );
+        assert_eq!(engine.backend().list_firewall_rules("mangle").len(), 1);
     }
 
     #[test]

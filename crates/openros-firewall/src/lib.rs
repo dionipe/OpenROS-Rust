@@ -295,6 +295,11 @@ pub fn validate_firewall_params(params: &BTreeMap<String, String>) -> Result<(),
         if k == "log" && !matches!(v.trim(), "yes" | "no" | "true" | "false") {
             return Err(format!("invalid log value '{v}': expected yes or no"));
         }
+        if k == "passthrough" && !matches!(v.trim(), "yes" | "no" | "true" | "false") {
+            return Err(format!(
+                "invalid passthrough value '{v}': expected yes or no"
+            ));
+        }
     }
     Ok(())
 }
@@ -853,6 +858,21 @@ fn compile_rule_expr(
     if !action_expr.is_empty() {
         terms.push(action_expr);
     }
+    // RouterOS mangle `passthrough=no`: the packet is not passed to the next
+    // mangle rule. In nftables that is `return` from the chain (base chain:
+    // policy applies; jumped chain: resumes the caller). Terminal verdicts
+    // already stop the packet, so they need nothing appended.
+    if matches!(
+        rule.params.get("passthrough").map(|s| s.trim()),
+        Some("no" | "false")
+    ) {
+        if rule.table != "mangle" {
+            return Err("passthrough=no is only valid in mangle".into());
+        }
+        if !matches!(rule.action.as_str(), "accept" | "drop" | "return") {
+            terms.push("return".into());
+        }
+    }
 
     let safe_id = rule.id.replace('"', "");
     terms.push(format!("comment \"{safe_id}\""));
@@ -927,6 +947,7 @@ fn compile_ipv6_rule(r: &BTreeMap<String, String>, tbl_short: &str) -> Result<St
         "connection-state",
         "log",
         "log-prefix",
+        "passthrough",
         "jump-target",
         "disabled",
         "comment",
@@ -1044,6 +1065,25 @@ fn compile_ipv6_rule(r: &BTreeMap<String, String>, tbl_short: &str) -> Result<St
         }
         other => {
             return Err(format!("unsupported IPv6 firewall action '{other}'"));
+        }
+    }
+    match r.get("passthrough").map(|s| s.trim()) {
+        None | Some("" | "yes" | "true") => {}
+        Some("no" | "false") => {
+            if tbl_short != "mangle" {
+                return Err("passthrough=no is only valid in mangle".into());
+            }
+            if !matches!(
+                r.get("action").map(String::as_str),
+                Some("accept" | "drop" | "reject" | "masquerade" | "return")
+            ) {
+                terms.push("return".into());
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "invalid passthrough value '{other}': expected yes or no"
+            ));
         }
     }
     if let Some(id) = r.get(".id") {
@@ -3281,6 +3321,55 @@ mod tests {
             )),
             "{script}"
         );
+    }
+
+    #[test]
+    fn mangle_passthrough_no_stops_further_rules() {
+        let mut backend = MockBackend::new();
+        let mut stop = BTreeMap::new();
+        stop.insert("new-connection-mark".into(), "voip".into());
+        stop.insert("passthrough".into(), "no".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "prerouting".into(),
+                "mark-connection".into(),
+                stop,
+                String::new(),
+            )
+            .unwrap();
+        let mut pass = BTreeMap::new();
+        pass.insert("new-packet-mark".into(), "bulk".into());
+        pass.insert("passthrough".into(), "yes".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "prerouting".into(),
+                "mark-packet".into(),
+                pass,
+                String::new(),
+            )
+            .unwrap();
+
+        let script = render_nftables(&backend.snapshot()).unwrap();
+        assert!(
+            script.contains(&format!(
+                "counter ct mark set 0x{:08x} return",
+                mark_hash_u32("voip")
+            )),
+            "{script}"
+        );
+        assert!(
+            !script.contains(&format!(
+                "counter meta mark set 0x{:08x} return",
+                mark_hash_u32("bulk")
+            )),
+            "{script}"
+        );
+
+        let mut bad = BTreeMap::new();
+        bad.insert("passthrough".into(), "banana".into());
+        assert!(validate_firewall_params(&bad).is_err());
     }
 
     #[test]
