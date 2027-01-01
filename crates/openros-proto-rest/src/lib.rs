@@ -1065,6 +1065,194 @@ fn validate_host_and_origin<B: SystemBackend>(
     Ok(())
 }
 
+/// Host/Origin, login, permission and CSRF checks shared by every `/rest/` request.
+fn authorize_rest_access<B: SystemBackend>(
+    req: &HttpRequest,
+    engine: &Arc<Mutex<Engine<B>>>,
+    auth: &Arc<Mutex<AuthStore>>,
+) -> Result<String, HttpResponse> {
+    validate_host_and_origin(req, engine)?;
+    let is_write = !matches!(req.method.as_str(), "GET" | "HEAD");
+    let actor = authorize_rest_request(req, engine, auth, is_write)?;
+
+    // CSRF protection for browser requests carrying Origin or Cookie
+    if is_write
+        && (req.headers.contains_key("origin") || req.headers.contains_key("cookie"))
+        && req.headers.get("x-openros-request").map(String::as_str) != Some("1")
+    {
+        return Err(HttpResponse::json(
+            403,
+            "Forbidden",
+            &json!({"error": 403, "message": "missing X-OpenROS-Request: 1 CSRF header"}),
+        ));
+    }
+    Ok(actor)
+}
+
+/// `true` for the WebFig file upload path, which is streamed to disk.
+fn is_upload_path(path: &str) -> bool {
+    let path_only = path.split('?').next().unwrap_or(path);
+    path_only.starts_with("/rest/")
+        && path_only.trim_start_matches("/rest/").trim_end_matches('/') == "files/upload"
+}
+
+/// Destination of one upload. The temporary file is removed on drop unless committed.
+struct UploadTarget {
+    base: String,
+    tmp: std::path::PathBuf,
+    dst: std::path::PathBuf,
+}
+
+impl UploadTarget {
+    fn new<B: SystemBackend>(
+        req: &HttpRequest,
+        engine: &Arc<Mutex<Engine<B>>>,
+    ) -> Result<Self, HttpResponse> {
+        let Some(raw_name) = parse_query_param(&req.path, "name") else {
+            return Err(HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "missing ?name= query parameter"}),
+            ));
+        };
+        let safe_name = raw_name.trim().replace('\\', "/");
+        let base = safe_name.rsplit('/').next().unwrap_or("").trim();
+        if base.is_empty() || base == "." || base == ".." || base.contains('\0') {
+            return Err(HttpResponse::json(
+                400,
+                "Bad Request",
+                &json!({"error": 400, "message": "invalid file name"}),
+            ));
+        }
+        let dir = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            guard.files_dir().to_path_buf()
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return Err(HttpResponse::json(
+                500,
+                "Internal Server Error",
+                &json!({"error": 500, "message": format!("mkdir failed: {e}")}),
+            ));
+        }
+        // OR-51: Write to a temporary file first and atomically rename into place so a failed
+        // or interrupted write never leaves a truncated/corrupt file at the destination path.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        Ok(Self {
+            tmp: dir.join(format!(".{base}.{}.{nonce}.tmp", std::process::id())),
+            dst: dir.join(base),
+            base: base.to_string(),
+        })
+    }
+
+    fn commit<B: SystemBackend>(self, size: usize, engine: &Arc<Mutex<Engine<B>>>) -> HttpResponse {
+        if let Err(e) = std::fs::rename(&self.tmp, &self.dst) {
+            return HttpResponse::json(
+                500,
+                "Internal Server Error",
+                &json!({"error": 500, "message": format!("atomic rename failed: {e}")}),
+            );
+        }
+        let base = &self.base;
+        {
+            let mut guard = engine.lock().expect("engine mutex poisoned");
+            guard.record_log(
+                "webfig,info",
+                format!("uploaded file '{base}' ({size} bytes)"),
+            );
+        }
+        HttpResponse::json(200, "OK", &json!({"ok": true, "name": base, "size": size}))
+    }
+}
+
+impl Drop for UploadTarget {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+fn upload_write_failed(e: &io::Error) -> HttpResponse {
+    let full = matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded | io::ErrorKind::FileTooLarge
+    );
+    let (status, reason) = if full {
+        (507, "Insufficient Storage")
+    } else {
+        (500, "Internal Server Error")
+    };
+    HttpResponse::json(
+        status,
+        reason,
+        &json!({"error": status, "message": format!("write failed: {e}")}),
+    )
+}
+
+/// Authorize an upload from its headers, then copy the body to disk piece by piece.
+async fn receive_upload<S, B>(
+    stream: &mut S,
+    req: &HttpRequest,
+    early: &[u8],
+    length: Option<usize>,
+    engine: &Arc<Mutex<Engine<B>>>,
+    auth: &Arc<Mutex<AuthStore>>,
+) -> Result<HttpResponse, HttpResponse>
+where
+    S: AsyncRead + Unpin,
+    B: SystemBackend + 'static,
+{
+    use std::io::Write as _;
+
+    authorize_rest_access(req, engine, auth)?;
+    let Some(length) = length else {
+        return Err(HttpResponse::json(
+            411,
+            "Length Required",
+            &json!({"error": 411, "message": "Content-Length is required"}),
+        ));
+    };
+    if length > MAX_UPLOAD_BYTES {
+        return Err(HttpResponse::json(
+            413,
+            "Payload Too Large",
+            &json!({"error": 413, "message": format!("payload exceeds {MAX_UPLOAD_BYTES} byte limit")}),
+        ));
+    }
+    let upload = UploadTarget::new(req, engine)?;
+    let mut file = std::fs::File::create(&upload.tmp).map_err(|e| upload_write_failed(&e))?;
+
+    let mut received = early.len().min(length);
+    file.write_all(&early[..received])
+        .map_err(|e| upload_write_failed(&e))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    while received < length {
+        let want = buf.len().min(length - received);
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            stream.read(&mut buf[..want]),
+        )
+        .await;
+        let n = match read {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => {
+                return Err(HttpResponse::json(
+                    400,
+                    "Bad Request",
+                    &json!({"error": 400, "message": "incomplete request body (connection closed before Content-Length bytes received)"}),
+                ));
+            }
+        };
+        file.write_all(&buf[..n])
+            .map_err(|e| upload_write_failed(&e))?;
+        received += n;
+    }
+    drop(file);
+    Ok(upload.commit(received, engine))
+}
+
 /// Handle a single REST / WebFig HTTP request against `engine` and `auth`.
 pub fn handle_http_request<B: SystemBackend + 'static>(
     req: &HttpRequest,
@@ -1096,27 +1284,10 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
         );
     }
 
-    if let Err(resp) = validate_host_and_origin(req, engine) {
-        return resp;
-    }
-
-    let is_write = !matches!(req.method.as_str(), "GET" | "HEAD");
-    let actor = match authorize_rest_request(req, engine, auth, is_write) {
+    let actor = match authorize_rest_access(req, engine, auth) {
         Ok(a) => a,
         Err(resp) => return resp,
     };
-
-    // CSRF protection for browser requests carrying Origin or Cookie
-    if is_write
-        && (req.headers.contains_key("origin") || req.headers.contains_key("cookie"))
-        && req.headers.get("x-openros-request").map(String::as_str) != Some("1")
-    {
-        return HttpResponse::json(
-            403,
-            "Forbidden",
-            &json!({"error": 403, "message": "missing X-OpenROS-Request: 1 CSRF header"}),
-        );
-    }
 
     let menu_path = path_only.trim_start_matches("/rest/").trim_end_matches('/');
 
@@ -1175,69 +1346,14 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
 
     // Direct WebFig file upload to /rw/files: POST /rest/files/upload?name=<filename>
     if menu_path == "files/upload" && req.method == "POST" {
-        let Some(raw_name) = parse_query_param(&req.path, "name") else {
-            return HttpResponse::json(
-                400,
-                "Bad Request",
-                &json!({"error": 400, "message": "missing ?name= query parameter"}),
-            );
+        let upload = match UploadTarget::new(req, engine) {
+            Ok(u) => u,
+            Err(resp) => return resp,
         };
-        let safe_name = raw_name.trim().replace('\\', "/");
-        let base = safe_name.rsplit('/').next().unwrap_or("").trim();
-        if base.is_empty() || base == "." || base == ".." || base.contains('\0') {
-            return HttpResponse::json(
-                400,
-                "Bad Request",
-                &json!({"error": 400, "message": "invalid file name"}),
-            );
+        if let Err(e) = std::fs::write(&upload.tmp, &req.body) {
+            return upload_write_failed(&e);
         }
-        let dir = {
-            let guard = engine.lock().expect("engine mutex poisoned");
-            guard.files_dir().to_path_buf()
-        };
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            return HttpResponse::json(
-                500,
-                "Internal Server Error",
-                &json!({"error": 500, "message": format!("mkdir failed: {e}")}),
-            );
-        }
-        let dst = dir.join(base);
-        // OR-51: Write to a temporary file first and atomically rename into place so a failed
-        // or interrupted write never leaves a truncated/corrupt file at the destination path.
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp = dir.join(format!(".{base}.{}.{nonce}.tmp", std::process::id()));
-        if let Err(e) = std::fs::write(&tmp, &req.body) {
-            let _ = std::fs::remove_file(&tmp);
-            return HttpResponse::json(
-                500,
-                "Internal Server Error",
-                &json!({"error": 500, "message": format!("write failed: {e}")}),
-            );
-        }
-        if let Err(e) = std::fs::rename(&tmp, &dst) {
-            let _ = std::fs::remove_file(&tmp);
-            return HttpResponse::json(
-                500,
-                "Internal Server Error",
-                &json!({"error": 500, "message": format!("atomic rename failed: {e}")}),
-            );
-        }
-        {
-            let mut guard = engine.lock().expect("engine mutex poisoned");
-            guard.record_log(
-                "webfig,info",
-                format!("uploaded file '{base}' ({} bytes)", req.body.len()),
-            );
-        }
-        return HttpResponse::json(
-            200,
-            "OK",
-            &json!({"ok": true, "name": base, "size": req.body.len()}),
-        );
+        return upload.commit(req.body.len(), engine);
     }
 
     // Container Start/Stop/Restart/Repull action endpoint for WebFig
@@ -3329,14 +3445,13 @@ where
     let mut raw = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut expected_total: Option<usize> = None;
-    let mut max_bytes = MAX_HTTP_BYTES;
     const MAX_HEADER_BYTES: usize = 32 * 1024;
     const MAX_PREAUTH_BODY_BYTES: usize = 64 * 1024;
 
-    // Cleared only for a large upload whose credentials have been checked.
+    // Cleared only for a large body whose credentials have been checked.
     let mut deadline = Some(tokio::time::Instant::now() + PRE_AUTH_LIMIT);
 
-    while raw.len() < max_bytes {
+    while raw.len() < MAX_HTTP_BYTES {
         let mut wait = std::time::Duration::from_secs(15);
         if let Some(end) = deadline {
             wait = wait.min(end.saturating_duration_since(tokio::time::Instant::now()));
@@ -3370,16 +3485,41 @@ where
                 return handle_sstp_connection(stream, &trailing, peer_addr, engine).await;
             }
             let head = String::from_utf8_lossy(&raw[..hdr_end]);
-            let clen = head
-                .lines()
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.trim()
-                        .eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim().parse::<usize>().ok())
-                        .flatten()
-                })
-                .unwrap_or(0);
+            let declared_len = head.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            });
+            let mut request_line = head.lines().next().unwrap_or("").split_whitespace();
+            if request_line.next() == Some("POST")
+                && request_line.next().is_some_and(is_upload_path)
+            {
+                let Some(mut req) = parse_http_request(&raw[..hdr_end + 4]) else {
+                    break;
+                };
+                req.headers
+                    .insert("x-openros-peer-ip".into(), peer_addr.clone());
+                req.headers
+                    .insert("x-openros-service".into(), service_name.into());
+                let early = &raw[hdr_end + 4..];
+                let resp = receive_upload(&mut stream, &req, early, declared_len, &engine, &auth)
+                    .await
+                    .unwrap_or_else(|refusal| refusal);
+                send(&mut stream, &resp.to_wire_bytes()).await?;
+                if resp.status != 200 {
+                    // Closing with unread data resets the connection before the reply arrives.
+                    let _ = stream.shutdown().await;
+                    let mut sink = [0u8; 8192];
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                        while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
+                    })
+                    .await;
+                }
+                return Ok(());
+            }
+            let clen = declared_len.unwrap_or(0);
             // OR-18: Reject large unauthenticated /rest/ bodies BEFORE allocating or reading them.
             let is_rest_req = head
                 .lines()
@@ -3424,16 +3564,13 @@ where
                 }
                 deadline = None;
             }
-            if head.starts_with("POST /rest/files/upload") {
-                max_bytes = MAX_UPLOAD_BYTES;
-            }
             let total = hdr_end + 4 + clen;
             // OR-51: Reject oversized payloads upfront with 413 instead of silently truncating.
-            if total > max_bytes {
+            if total > MAX_HTTP_BYTES {
                 let resp = HttpResponse::json(
                     413,
                     "Payload Too Large",
-                    &json!({"error": 413, "message": format!("payload exceeds {} byte limit", max_bytes)}),
+                    &json!({"error": 413, "message": format!("payload exceeds {MAX_HTTP_BYTES} byte limit")}),
                 );
                 let _ = send(&mut stream, &resp.to_wire_bytes()).await;
                 return Ok(());
@@ -5105,6 +5242,58 @@ mod tests {
             0,
             "GET must never create firewall address-list entries"
         );
+    }
+
+    #[test]
+    fn upload_is_checked_first_and_streamed_to_disk() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("openros-upload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut mock = Engine::new(MockBackend::new());
+        mock.set_files_dir(dir.clone());
+        let engine = Arc::new(Mutex::new(mock));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("Upload-pass-1")));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let send = |password: &str, declared: usize, body: Vec<u8>| {
+            let head = format!(
+                "POST /rest/files/upload?name=big.bin HTTP/1.1\r\nAuthorization: {}\r\nContent-Length: {declared}\r\n\r\n",
+                basic_hdr("admin", password)
+            );
+            rt.block_on(async {
+                let (mut client, server) = tokio::io::duplex(1 << 16);
+                let task = tokio::spawn(handle_conn(
+                    server,
+                    "127.0.0.1".into(),
+                    "www",
+                    Arc::clone(&engine),
+                    Arc::clone(&auth),
+                ));
+                client.write_all(head.as_bytes()).await.unwrap();
+                client.write_all(&body).await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut reply = Vec::new();
+                client.read_to_end(&mut reply).await.unwrap();
+                let _ = task.await;
+                String::from_utf8_lossy(&reply).into_owned()
+            })
+        };
+
+        let body: Vec<u8> = (0..600_000u32).map(|i| i as u8).collect();
+        let reply = send("Upload-pass-1", body.len(), body.clone());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+        assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), body);
+
+        // Refused from the headers alone, and a cut-off upload keeps the old file.
+        let reply = send("wrong", 50_000_000, Vec::new());
+        assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+        let reply = send("Upload-pass-1", 1000, vec![0; 10]);
+        assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
+        assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), body);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
