@@ -17,7 +17,7 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 
 use crate::Engine;
-use openros_sys::SystemBackend;
+use openros_sys::{StateSnapshot, SystemBackend};
 
 const CLOUD_INIT_HASH_PATH: &str = "/rw/etc/openros/.cloud-init.sha256";
 const CLOUD_INIT_LOG_PATH: &str = "/run/openros-cloud-init.log";
@@ -1468,6 +1468,21 @@ pub fn apply_cloud_init_and_default_dhcp(
         }
     }
 
+    install_default_firewall(engine, &live_ifaces, wan_iface.as_ref(), &mut actions)?;
+
+    for a in &actions {
+        ci_log(a);
+    }
+    Ok(actions)
+}
+
+/// Install the default input firewall on a new or reset router that is still waiting for it.
+fn install_default_firewall<B: SystemBackend>(
+    engine: &mut Engine<B>,
+    live_ifaces: &[(String, String)],
+    wan_iface: Option<&String>,
+    actions: &mut Vec<String>,
+) -> Result<(), String> {
     // 3. OR-01: Default WAN-blocking input firewall on fresh installations (when no filter rules exist yet)
     // Only a new or reset router gets it, so an upgrade keeps the saved ruleset as it is and rules
     // removed by the administrator stay removed.
@@ -1554,11 +1569,25 @@ pub fn apply_cloud_init_and_default_dhcp(
             None => engine.finish_default_firewall()?,
         }
     }
+    Ok(())
+}
 
-    for a in &actions {
-        ci_log(a);
-    }
-    Ok(actions)
+/// The factory configuration of a reset router with its default firewall already in it, so that
+/// one restore loads both and the router is never without filtering. Without an `ether1` the
+/// port names are not the factory ones yet: the next boot installs the rules instead.
+pub(crate) fn with_default_firewall(fresh: StateSnapshot) -> Result<StateSnapshot, String> {
+    let ifaces: Vec<(String, String)> = fresh
+        .interfaces
+        .iter()
+        .map(|i| (i.name.clone(), i.mac.clone()))
+        .collect();
+    let Some((wan, _)) = ifaces.iter().find(|(n, _)| n == "ether1") else {
+        return Ok(fresh);
+    };
+    let mut staged = Engine::new(openros_sys::MockBackend::new());
+    staged.backend_mut().restore(fresh)?;
+    install_default_firewall(&mut staged, &ifaces, Some(wan), &mut Vec::new())?;
+    Ok(staged.backend().snapshot())
 }
 
 #[cfg(test)]
@@ -1888,8 +1917,28 @@ users:
         engine
             .execute("/system reset-configuration", "admin")
             .unwrap();
-        assert_eq!(filter_rules(&engine), 0);
-        assert_eq!(filter_rules(&boot(&store, 2)), 5);
+        assert_eq!(filter_rules(&engine), 5);
+        assert_eq!(filter6(&engine).len(), 6);
+        assert!(!engine.default_firewall_pending());
+        let rebooted = boot(&store, 2);
+        assert_eq!((filter_rules(&rebooted), filter6(&rebooted).len()), (5, 6));
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn a_reset_never_closes_the_only_wired_port() {
+        let store = temp_store("reset-one-port");
+        let mut engine = boot(&store, 1);
+        engine
+            .execute("/system reset-configuration", "admin")
+            .unwrap();
+        let rules = engine.backend().list_firewall_rules("filter");
+        assert_eq!(rules.len(), 4, "{rules:?}");
+        assert!(
+            rules.iter().all(|r| !r.comment.contains("LAN")),
+            "{rules:?}"
+        );
+        assert!(filter6(&engine).is_empty());
         let _ = std::fs::remove_file(&store);
     }
 

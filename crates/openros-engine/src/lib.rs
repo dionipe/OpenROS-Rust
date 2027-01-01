@@ -5230,6 +5230,7 @@ impl<B: SystemBackend> Engine<B> {
                 fresh.identity = "OpenROS".into();
                 fresh.default_firewall_pending = true;
                 fresh.interfaces = self.backend.list_interfaces();
+                let fresh = cloud_init::with_default_firewall(fresh)?;
                 self.backend.restore(fresh)?;
                 self.resync_all_services();
                 self.bump_revision();
