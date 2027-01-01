@@ -1130,6 +1130,47 @@ fn assign_ssh_uids(passwd: &str, mark: u32, names: &[&str]) -> (BTreeMap<String,
     (uids, last)
 }
 
+/// Public keys an account accepts: its `/user ssh-keys` rows and the saved cloud-init keys.
+/// A saved key is honoured only while a cloud-init row still holds it, so removing the row
+/// revokes it.
+fn ssh_user_keys(name: &str, saved: &[String], rows: &[BTreeMap<String, String>]) -> Vec<String> {
+    let field = |r: &BTreeMap<String, String>, f: &str| r.get(f).map(|s| s.trim().to_string());
+    let mut keys: Vec<String> = saved
+        .iter()
+        .filter(|k| {
+            rows.iter().any(|r| {
+                field(r, "comment").as_deref() == Some("cloud-init")
+                    && field(r, "key").as_ref() == Some(*k)
+            })
+        })
+        .cloned()
+        .collect();
+    for r in rows {
+        let owner = field(r, "user").unwrap_or_default();
+        if (owner.is_empty() || owner == name || (owner == "root" && name == "admin"))
+            && let Some(k) = field(r, "key").filter(|k| !k.is_empty())
+            && !keys.contains(&k)
+        {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
+/// Write an account's `authorized_keys`, or remove the file when it has no key left.
+fn write_authorized_keys(path: &Path, keys: &[String]) {
+    if keys.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let _ = std::fs::write(path, format!("{}\n", keys.join("\n")));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 fn sync_ssh_passwd(
     user_rows: &[BTreeMap<String, String>],
     ssh_key_rows: &[BTreeMap<String, String>],
@@ -1206,33 +1247,17 @@ fn sync_ssh_passwd(
         // while allowing all RouterOS users to log in via SSH (password or public key).
         let uid = uids[name.as_str()];
 
-        let mut user_keys = global_keys.clone();
-        for kr in ssh_key_rows {
-            let key_owner = kr.get("user").map(String::as_str).unwrap_or("").trim();
-            let matches_user = key_owner.is_empty()
-                || key_owner == name.as_str()
-                || (key_owner == "root" && name == "admin");
-            if matches_user
-                && let Some(k) = kr.get("key").map(|s| s.trim()).filter(|s| !s.is_empty())
-                && !user_keys.iter().any(|existing| existing == k)
-            {
-                user_keys.push(k.to_string());
-            }
-        }
+        let user_keys = ssh_user_keys(name, &global_keys, ssh_key_rows);
 
         let home_dir = format!("/run/openros-ssh/{name}");
         let ssh_dir = format!("{home_dir}/.ssh");
         let _ = std::fs::create_dir_all(&ssh_dir);
+        write_authorized_keys(Path::new(&format!("{ssh_dir}/authorized_keys")), &user_keys);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o755));
             let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
-            let ak = format!("{ssh_dir}/authorized_keys");
-            if !user_keys.is_empty() {
-                let _ = std::fs::write(&ak, format!("{}\n", user_keys.join("\n")));
-                let _ = std::fs::set_permissions(&ak, std::fs::Permissions::from_mode(0o600));
-            }
             let _ = std::process::Command::new("chown")
                 .args(["-R", &format!("{uid}:1000"), &home_dir])
                 .stdout(std::process::Stdio::null())
@@ -3339,6 +3364,37 @@ impl CliSession for IpcCliSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_ssh_keys_stop_being_accepted() {
+        let row = |user: &str, key: &str, comment: &str| {
+            BTreeMap::from([
+                ("user".to_string(), user.to_string()),
+                ("key".to_string(), key.to_string()),
+                ("comment".to_string(), comment.to_string()),
+            ])
+        };
+        let dir = std::env::temp_dir().join(format!("openros-ak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ak = dir.join("authorized_keys");
+        let saved = ["ssh-ed25519 CI".to_string()];
+        let rows = [
+            row("alice", "ssh-ed25519 A", ""),
+            row("bob", "ssh-ed25519 B", ""),
+            row("admin", "ssh-ed25519 CI", "cloud-init"),
+        ];
+        write_authorized_keys(&ak, &ssh_user_keys("alice", &saved, &rows));
+        assert_eq!(
+            std::fs::read_to_string(&ak).unwrap(),
+            "ssh-ed25519 CI\nssh-ed25519 A\n"
+        );
+        // Without the cloud-init row the saved key is gone for everyone, and bob keeps his.
+        assert_eq!(ssh_user_keys("bob", &saved, &rows[1..2]), ["ssh-ed25519 B"]);
+        // alice's last key is removed.
+        write_authorized_keys(&ak, &ssh_user_keys("alice", &saved, &rows[1..2]));
+        assert!(!ak.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ssh_uids_are_stable_and_never_reused() {
