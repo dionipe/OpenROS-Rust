@@ -736,9 +736,11 @@ pub(crate) fn stable_obj_id(raw: &str) -> u32 {
     if let Some(hex) = raw.strip_prefix('*')
         && let Ok(n) = u32::from_str_radix(hex, 16)
         && n > 0
+        && n < u32::MAX
     {
         return n;
     }
+    // `u32::MAX` means "no object" to WinBox, so a saved `*FFFFFFFF` is hashed like any other id.
     let h = Sha256::digest(raw.as_bytes());
     let n = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x7FFF_FFFF;
     if n == 0 { 1 } else { n }
@@ -9056,5 +9058,18 @@ mod tests {
                 "CLI enable must re-stamp owner to enabling actor"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reserved_id_tests {
+    use super::*;
+
+    #[test]
+    fn stable_obj_id_never_returns_the_no_object_values() {
+        let id = stable_obj_id("*FFFFFFFF");
+        assert!(id != 0 && id != u32::MAX);
+        assert_eq!(stable_obj_id("*FFFFFFFE"), 0xFFFF_FFFE);
+        assert_eq!(stable_obj_id("*2"), 2);
     }
 }
