@@ -1000,15 +1000,14 @@ impl<B: SystemBackend> Engine<B> {
                     return Err("not enough permissions".into());
                 }
                 let current = self.backend.snapshot();
-                if let Some(entry) = self.history.peek_undo() {
-                    if policy_tables_differ(&entry.snapshot, &current)
-                        && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
-                    {
-                        return Err(
+                if let Some(entry) = self.history.peek_undo()
+                    && policy_tables_differ(&entry.snapshot, &current)
+                    && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+                {
+                    return Err(
                             "not enough permissions (requires policy to undo user or container changes)"
                                 .into(),
                         );
-                    }
                 }
                 let Some((desc, prev)) = self.history.undo(current) else {
                     return Err("nothing to undo".into());
@@ -1025,15 +1024,14 @@ impl<B: SystemBackend> Engine<B> {
                     return Err("not enough permissions".into());
                 }
                 let current = self.backend.snapshot();
-                if let Some(entry) = self.history.peek_redo() {
-                    if policy_tables_differ(&entry.snapshot, &current)
-                        && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
-                    {
-                        return Err(
+                if let Some(entry) = self.history.peek_redo()
+                    && policy_tables_differ(&entry.snapshot, &current)
+                    && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+                {
+                    return Err(
                             "not enough permissions (requires policy to redo user or container changes)"
                                 .into(),
                         );
-                    }
                 }
                 let Some((desc, next)) = self.history.redo(current) else {
                     return Err("nothing to redo".into());
