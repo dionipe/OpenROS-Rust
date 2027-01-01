@@ -1703,6 +1703,24 @@ impl<B: SystemBackend> Engine<B> {
                 let mut firewall_warning = None;
                 if is_mutation {
                     let is_live_backend = self.backend.backend_name() != "mock";
+                    // The default WAN drop also covers what is stacked on the WAN port. A
+                    // rejected ruleset is logged and does not undo the interface change.
+                    if is_live_backend
+                        && matches!(
+                            menu_path.as_str(),
+                            "interface/vlan" | "interface/pppoe-client"
+                        )
+                    {
+                        let snap_now = self.backend.snapshot();
+                        if openros_firewall::has_default_wan_drop(&snap_now)
+                            && let Err(e) = openros_firewall::apply_nftables_resilient(&snap_now)
+                        {
+                            self.record_log(
+                                "firewall,error",
+                                format!("firewall reload after interface change failed: {e}"),
+                            );
+                        }
+                    }
                     if is_firewall_related {
                         // [D-19] Reject overlapping CGNAT PBA (public_ip, port_range) profiles
                         if menu_path == openros_firewall::cgnat::CGNAT_PBA_TABLE {

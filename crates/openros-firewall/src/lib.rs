@@ -474,6 +474,57 @@ fn clock_offset_minutes(state: &StateSnapshot) -> Option<i64> {
     Some(i64::from(secs) / 60)
 }
 
+/// Comment of the default rule that closes the router to its WAN port.
+const DEFAULT_WAN_DROP: &str = "defconf: drop all not coming from LAN";
+
+/// Whether the configuration still holds a default WAN drop rule.
+pub fn has_default_wan_drop(state: &StateSnapshot) -> bool {
+    state
+        .firewall_rules
+        .iter()
+        .any(|r| r.comment == DEFAULT_WAN_DROP)
+        || state
+            .generic_tables
+            .get("ipv6/firewall/filter")
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r.get("comment").is_some_and(|c| c == DEFAULT_WAN_DROP))
+            })
+}
+
+/// Match for the default WAN drop rule: the WAN port and every VLAN or PPPoE client stacked
+/// on it, which is where the traffic of such a connection arrives.
+fn default_wan_match(state: &StateSnapshot, wan: &str) -> String {
+    let mut names = vec![wan.to_string()];
+    let mut next = 0;
+    while next < names.len() {
+        let parent = names[next].clone();
+        let vlans = state
+            .vlans
+            .iter()
+            .filter(|v| v.interface == parent)
+            .map(|v| v.name.as_str());
+        let pppoe = state
+            .generic_tables
+            .get("interface/pppoe-client")
+            .into_iter()
+            .flatten()
+            .filter(|c| c.get("interface").is_some_and(|i| *i == parent))
+            .filter_map(|c| c.get("name").map(String::as_str));
+        for child in vlans.chain(pppoe) {
+            if validate_iface_name(child).is_ok() && !names.iter().any(|n| n == child) {
+                names.push(child.to_string());
+            }
+        }
+        next += 1;
+    }
+    let quoted: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+    match quoted.as_slice() {
+        [only] => format!("iifname {only}"),
+        _ => format!("iifname {{ {} }}", quoted.join(", ")),
+    }
+}
+
 fn compile_rule_expr(
     rule: &FirewallRuleRecord,
     state: &StateSnapshot,
@@ -508,8 +559,12 @@ fn compile_rule_expr(
     if let Some(in_if) = rule.params.get("in-interface") {
         let (neg, name) = split_negation(in_if);
         validate_iface_name(name)?;
-        let op = if neg { "!= " } else { "" };
-        terms.push(format!("iifname {op}\"{name}\""));
+        if !neg && rule.comment == DEFAULT_WAN_DROP && rule.action == "drop" {
+            terms.push(default_wan_match(state, name));
+        } else {
+            let op = if neg { "!= " } else { "" };
+            terms.push(format!("iifname {op}\"{name}\""));
+        }
     }
     if let Some(out_if) = rule.params.get("out-interface") {
         let (neg, name) = split_negation(out_if);
@@ -1444,7 +1499,15 @@ fn render_nftables_inner(
                         if let Some(in_if) = r.get("in-interface").filter(|s| !s.is_empty()) {
                             let (neg, n) = split_negation(in_if);
                             validate_iface_name(n)?;
-                            terms.push(format!("iifname {}\"{n}\"", if neg { "!= " } else { "" }));
+                            let default_drop =
+                                r.get("comment").is_some_and(|c| c == DEFAULT_WAN_DROP)
+                                    && r.get("action").is_some_and(|a| a == "drop");
+                            if !neg && default_drop {
+                                terms.push(default_wan_match(state, n));
+                            } else {
+                                let op = if neg { "!= " } else { "" };
+                                terms.push(format!("iifname {op}\"{n}\""));
+                            }
                         }
                         if let Some(out_if) = r.get("out-interface").filter(|s| !s.is_empty()) {
                             let (neg, n) = split_negation(out_if);
@@ -2404,6 +2467,64 @@ fn run_nft_script(script: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_wan_drop_covers_vlans_and_pppoe_clients_stacked_on_the_wan() {
+        let mut snap = MockBackend::new().snapshot();
+        snap.vlans.push(openros_sys::VlanRecord {
+            id: "*1".into(),
+            name: "wanvlan".into(),
+            interface: "ether1".into(),
+            vlan_id: 10,
+            mtu: 1500,
+            disabled: false,
+            comment: String::new(),
+        });
+        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        snap.generic_tables.insert(
+            "interface/pppoe-client".into(),
+            vec![
+                row(&[("name", "isp"), ("interface", "wanvlan")]),
+                row(&[("name", "other"), ("interface", "ether2")]),
+            ],
+        );
+        let drop = |id: &str, comment: &str| FirewallRuleRecord {
+            id: id.into(),
+            table: "filter".into(),
+            chain: "input".into(),
+            action: "drop".into(),
+            params: BTreeMap::from([("in-interface".to_string(), "ether1".to_string())]),
+            disabled: false,
+            comment: comment.into(),
+        };
+        snap.firewall_rules = vec![drop("*1", DEFAULT_WAN_DROP), drop("*2", "mine")];
+        snap.generic_tables.insert(
+            "ipv6/firewall/filter".into(),
+            vec![row(&[
+                (".id", "*1"),
+                ("chain", "input"),
+                ("action", "drop"),
+                ("in-interface", "ether1"),
+                ("comment", DEFAULT_WAN_DROP),
+            ])],
+        );
+
+        let (nft, warnings) = render_nftables_resilient(&snap).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let both = r#"iifname { "ether1", "wanvlan", "isp" } counter drop"#;
+        assert_eq!(nft.matches(both).count(), 2, "{nft}");
+        // A rule written by the administrator matches what it says.
+        assert_eq!(
+            nft.matches(r#"iifname "ether1" counter drop"#).count(),
+            1,
+            "{nft}"
+        );
+    }
+
     #[test]
     fn firewall_failures_are_described_for_status() {
         let ok = Ok((String::new(), vec!["skipped one entry".to_string()]));
