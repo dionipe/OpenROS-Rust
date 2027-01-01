@@ -773,6 +773,18 @@ fn main() -> ExitCode {
                 }
             }
         }
+        // Exit status only: the SSH login shell uses it to pick the SFTP access mode.
+        #[cfg(unix)]
+        "may-write" => {
+            let actor = std::env::var("USER").unwrap_or_default();
+            let allowed = daemon::IpcCliSession::connect(&daemon::ipc_socket_path(), &actor)
+                .is_ok_and(|mut session| session.may_write());
+            if allowed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         "version" | "--version" | "-V" => {
             println!(
                 "openrosd {} (target: Linux 7.3 LTS)",

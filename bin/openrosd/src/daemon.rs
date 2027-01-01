@@ -3128,6 +3128,21 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                     }
                 }
             }
+            // Asked by the SSH login shell before it starts the SFTP server.
+            "may-write" => IpcResponse {
+                ok: shared
+                    .auth
+                    .lock()
+                    .expect("auth mutex poisoned")
+                    .has_policy(&req.actor, openros_auth::Policy::Write),
+                text: String::new(),
+                error: String::new(),
+                prompt: String::new(),
+                backend: String::new(),
+                safe_mode: false,
+                context: Vec::new(),
+                interfaces: Vec::new(),
+            },
             _ => IpcResponse {
                 ok: false,
                 text: String::new(),
@@ -3223,6 +3238,17 @@ pub struct IpcCliSession {
 
 #[cfg(unix)]
 impl IpcCliSession {
+    /// Whether the daemon grants this caller the `write` policy.
+    pub fn may_write(&mut self) -> bool {
+        let req = IpcRequest {
+            op: "may-write".into(),
+            actor: self.actor.clone(),
+            line: String::new(),
+            peer_ip: String::new(),
+        };
+        self.roundtrip(&req).is_ok_and(|resp| resp.ok)
+    }
+
     pub fn connect(socket_path: &Path, actor: &str) -> Result<Self, String> {
         let stream = StdUnixStream::connect(socket_path)
             .map_err(|e| format!("cannot connect to '{}': {e}", socket_path.display()))?;
