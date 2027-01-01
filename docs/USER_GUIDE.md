@@ -19,6 +19,8 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 | **CAPsMAN (CAPWAP)** | `5246/udp`, `5247/udp` | Control & Data listener saat `CAPsMAN → Manager` aktif |
 | **Accel-PPP CoA/DM** | `3799/udp` | RADIUS Disconnect-Message / Change-of-Authorization untuk BRAS PPPoE |
 
+> **Gunakan HTTPS.** Pada router baru atau sesudah reset, HTTP polos (port 80) dan API polos ditolak dari jaringan. Buka `https://<IP-Router>`: sertifikatnya dibuat sendiri oleh router (self-signed), sehingga browser memberi peringatan pada kunjungan pertama; pastikan alamatnya benar router Anda sebelum menyetujuinya. Bila HTTP memang diperlukan, buka hanya untuk subnet tepercaya, mis. `/ip service set www address=192.168.88.0/24` (sandi lalu terkirim tanpa enkripsi). Router yang di-upgrade berperilaku seperti sebelumnya.
+
 - **Login default**: username `admin`, password kosong. Ubah segera dengan:
   ```text
   /user set admin password="password-baru"
@@ -52,7 +54,7 @@ OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.8.5-x86_64.qcow
      /user set <username> password=<password-anda>
      ```
      *(mendukung baik `/user set dionipe password=...` maupun `/user set name=dionipe password=...`)*, **atau**
-   - Login 1× lewat **WebFig** (`http://<IP-Router>`) menggunakan username & password Cloud-Init Anda.
+   - Login 1× lewat **WebFig** (`https://<IP-Router>`, setujui peringatan sertifikat; lihat catatan HTTPS di bawah) menggunakan username & password Cloud-Init Anda.
    - *(Opsional untuk template Cloud-Init kustom)*: jika template mengirimkan `plain_text_passwd`, WinBox 4 langsung dapat digunakan sejak boot pertama tanpa langkah tambahan.
 
 ---
@@ -281,33 +283,34 @@ Contoh **Proxy-LB (HAProxy)** via CLI:
 ## 10. REST API
 
 ```bash
+# Opsi -k melewati pemeriksaan sertifikat self-signed; pakai hanya di jaringan tepercaya.
 # GET IP Addresses
-curl -u admin: http://192.168.88.1/rest/ip/address
+curl -k -u admin: https://192.168.88.1/rest/ip/address
 
 # PUT (add)
-curl -X PUT -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+curl -k -X PUT -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"address":"10.0.0.1/24","interface":"ether2"}' \
-  http://192.168.88.1/rest/ip/address
+  https://192.168.88.1/rest/ip/address
 
 # PATCH (set)
-curl -X PATCH -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+curl -k -X PATCH -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"comment":"DMZ"}' \
-  http://192.168.88.1/rest/ip/address/*1
+  https://192.168.88.1/rest/ip/address/*1
 
 # POST /rest/exec (CLI command)
-curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+curl -k -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"command":"/system resource print"}' \
-  http://192.168.88.1/rest/exec
+  https://192.168.88.1/rest/exec
 
 # Hybrid Routing, Accel-PPP BRAS, CAPsMAN, User Manager & Security SBOM/CVE/KEV
-curl -u admin: http://192.168.88.1/rest/routing/bird/status
-curl -u admin: http://192.168.88.1/rest/routing/frr/status
-curl -u admin: http://192.168.88.1/rest/ppp/accel/status
-curl -u admin: http://192.168.88.1/rest/caps-man/status
-curl -u admin: http://192.168.88.1/rest/user-manager/status
-curl -u admin: http://192.168.88.1/rest/system/security/sbom
-curl -u admin: http://192.168.88.1/rest/system/security/cve-kev
-curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system/security/cve-kev/scan
+curl -k -u admin: https://192.168.88.1/rest/routing/bird/status
+curl -k -u admin: https://192.168.88.1/rest/routing/frr/status
+curl -k -u admin: https://192.168.88.1/rest/ppp/accel/status
+curl -k -u admin: https://192.168.88.1/rest/caps-man/status
+curl -k -u admin: https://192.168.88.1/rest/user-manager/status
+curl -k -u admin: https://192.168.88.1/rest/system/security/sbom
+curl -k -u admin: https://192.168.88.1/rest/system/security/cve-kev
+curl -k -X POST -u admin: -H "X-OpenROS-Request: 1" https://192.168.88.1/rest/system/security/cve-kev/scan
 ```
 
 ---
@@ -354,8 +357,8 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system
   - **Unified REST Security Guard (`v0.5.9`)**: brute-force lockout (5× gagal login → ban 300 detik / HTTP 429) dan CIDR whitelist enforcement `/ip service` diterapkan secara terpusat di seluruh endpoint `/rest/*` termasuk `POST /rest/exec/stream`, dengan pemisahan aturan per-service (`www` vs `www-ssl`) agar `0.0.0.0/0` pada `www-ssl` tidak meloloskan pembatasan `www` (serta `allow-address` pada `/graphs/`).
   - Kernel sysctl hardening otomatis saat boot (`tcp_syncookies=1`, `rp_filter=2`, no redirects/source-route).
 - **Portal Web Terintegrasi (Top Bar & Sidebar WebFig)**:
-  - **MRTG / Graphing**: `http://<router-ip>/graphs/` (alias `/graph`, `/mrtg`) & **Tools → Graphing (MRTG)** di WebFig / WinBox 4 (`[25, 1..=10]`).
-  - **User Manager**: `http://<router-ip>/userman` (alias `/um`) untuk Admin Management & Customer Self-Service.
+  - **MRTG / Graphing**: `https://<router-ip>/graphs/` (alias `/graph`, `/mrtg`) & **Tools → Graphing (MRTG)** di WebFig / WinBox 4 (`[25, 1..=10]`).
+  - **User Manager**: `https://<router-ip>/userman` (alias `/um`) untuk Admin Management & Customer Self-Service.
 - **WebFig Security & CVE/KEV**: Buka **System → Security & CVE/KEV** untuk melihat inventaris **CycloneDX 1.5 SBOM** (`/etc/openros/sbom.json`), menjalankan **Scan Live CVE / KEV** (OSV.dev + katalog resmi CISA KEV), mengekspor SBOM JSON, dan melihat rekomendasi fast-rebuild.
 - **CLI / Build Host**:
 ```bash

@@ -516,7 +516,7 @@
           Karena protokol <strong>WinBox 4 (EC-SRP5)</strong> tidak dapat memverifikasi password dari hash satu arah, lakukan salah satu langkah berikut sekali saja setelah boot pertama untuk membuka WinBox 4 secara permanen:
           <ul style="margin:8px 0 0 18px">
             <li>Jalankan melalui SSH/Console: <code>/user set &lt;username&gt; password=&lt;password-anda&gt;</code> (atau <code>/user set name=&lt;username&gt; password=&lt;password-anda&gt;</code>), <strong>atau</strong></li>
-            <li>Login 1× melalui <strong>WebFig</strong> (<code>http://&lt;IP-Router&gt;</code>) dengan user &amp; password Cloud-Init Anda.</li>
+            <li>Login 1× melalui <strong>WebFig</strong> (<code>https://&lt;IP-Router&gt;</code>, setujui peringatan sertifikat buatan router) dengan user &amp; password Cloud-Init Anda.</li>
           </ul>
         </div>
       </section>
@@ -537,7 +537,10 @@
 
         <h3>2. WebFig (Browser)</h3>
         <p>
-          Buka <code>http://&lt;IP-Router&gt;/webfig/</code> atau <code>https://&lt;IP-Router&gt;/webfig/</code> di browser.
+          Buka <code>https://&lt;IP-Router&gt;/webfig/</code> di browser. Sertifikatnya dibuat sendiri oleh router (self-signed),
+          sehingga browser memberi peringatan pada kunjungan pertama; pastikan alamatnya benar router Anda sebelum menyetujuinya.
+          Pada router baru atau sesudah reset, HTTP polos ditolak dari jaringan. Bila HTTP memang diperlukan, buka hanya untuk subnet tepercaya
+          (<code>/ip service set www address=192.168.88.0/24</code>; sandi lalu terkirim tanpa enkripsi).
           WebFig berjalan 100% offline dari dalam router, menyediakan tema terang &amp; gelap, live Tx/Rx pada header,
           tombol <strong>Undo/Redo</strong>, switch <strong>Safe Mode</strong>, <strong>Quick Set</strong>,
           <strong>Web Terminal</strong>, dan upload file langsung ke <code>/rw/files</code>.
@@ -1116,46 +1119,47 @@ sudo bash scripts/fast-security-rebuild.sh --kernel 7.3.2 --audit</code></pre>
         </p>
         <div class="code-wrap">
           <div class="code-hdr"><span>Shell (curl)</span><button class="copy-btn" onclick="copyBlock(this)">Salin</button></div>
-          <pre><code># Baca daftar IP Address
-curl -u admin: http://192.168.88.1/rest/ip/address
+          <pre><code># Opsi -k melewati pemeriksaan sertifikat self-signed; pakai hanya di jaringan tepercaya.
+# Baca daftar IP Address
+curl -k -u admin: https://192.168.88.1/rest/ip/address
 
 # Tambah IP Address (PUT = add)
-curl -X PUT -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+curl -k -X PUT -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"address":"10.0.0.1/24","interface":"ether2"}' \
-  http://192.168.88.1/rest/ip/address
+  https://192.168.88.1/rest/ip/address
 
 # Ubah komentar (PATCH = set)
-curl -X PATCH -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+curl -k -X PATCH -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"comment":"DMZ"}' \
-  http://192.168.88.1/rest/ip/address/*1
+  https://192.168.88.1/rest/ip/address/*1
 
 # Hapus item (DELETE = remove)
-curl -X DELETE -u admin: -H "X-OpenROS-Request: 1" \
-  http://192.168.88.1/rest/ip/address/*1
+curl -k -X DELETE -u admin: -H "X-OpenROS-Request: 1" \
+  https://192.168.88.1/rest/ip/address/*1
 
 # Jalankan perintah CLI langsung
-curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+curl -k -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"command":"/system resource print"}' \
-  http://192.168.88.1/rest/exec
+  https://192.168.88.1/rest/exec
 
 # Status live BIRD 3 (BGP sessions, versi, config) &amp; FRR (LDP/OSPF/MPLS FIB)
-curl -u admin: http://192.168.88.1/rest/routing/bird/status
-curl -u admin: "http://192.168.88.1/rest/routing/bird/routes?protocol=bgp_peer_isp"
-curl -u admin: http://192.168.88.1/rest/routing/frr/status
+curl -k -u admin: https://192.168.88.1/rest/routing/bird/status
+curl -k -u admin: "https://192.168.88.1/rest/routing/bird/routes?protocol=bgp_peer_isp"
+curl -k -u admin: https://192.168.88.1/rest/routing/frr/status
 
 # Reload BIRD 3 / FRR via REST API
-curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
-  -d '{"action":"configure"}' http://192.168.88.1/rest/routing/bird/action
-curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
-  -d '{"action":"reload"}' http://192.168.88.1/rest/routing/frr/action
+curl -k -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+  -d '{"action":"configure"}' https://192.168.88.1/rest/routing/bird/action
+curl -k -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+  -d '{"action":"reload"}' https://192.168.88.1/rest/routing/frr/action
 
 # Status live Accel-PPP (BRAS), CAPsMAN, User Manager &amp; Security SBOM/CVE/KEV
-curl -u admin: http://192.168.88.1/rest/ppp/accel/status
-curl -u admin: http://192.168.88.1/rest/caps-man/status
-curl -u admin: http://192.168.88.1/rest/user-manager/status
-curl -u admin: http://192.168.88.1/rest/system/security/sbom
-curl -u admin: http://192.168.88.1/rest/system/security/cve-kev
-curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system/security/cve-kev/scan</code></pre>
+curl -k -u admin: https://192.168.88.1/rest/ppp/accel/status
+curl -k -u admin: https://192.168.88.1/rest/caps-man/status
+curl -k -u admin: https://192.168.88.1/rest/user-manager/status
+curl -k -u admin: https://192.168.88.1/rest/system/security/sbom
+curl -k -u admin: https://192.168.88.1/rest/system/security/cve-kev
+curl -k -X POST -u admin: -H "X-OpenROS-Request: 1" https://192.168.88.1/rest/system/security/cve-kev/scan</code></pre>
         </div>
       </section>
 

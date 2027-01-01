@@ -3327,14 +3327,18 @@ where
     const MAX_FORM: usize = 8 * 1024;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 2048];
+    // The whole request has one limit: a client sending a byte at a time cannot keep the slot.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let request = loop {
-        let n =
-            match tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut chunk))
-                .await
-            {
-                Ok(Ok(n)) if n > 0 => n,
-                _ => return Ok(()),
-            };
+        let wait = std::time::Duration::from_secs(10)
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if wait.is_zero() {
+            return Ok(());
+        }
+        let n = match tokio::time::timeout(wait, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return Ok(()),
+        };
         raw.extend_from_slice(&chunk[..n]);
         if raw.len() > MAX_FORM {
             return Ok(());
@@ -3365,8 +3369,12 @@ where
             &json!({"error": 403, "message": "plain HTTP management is not accepted from the network; use https:// (www-ssl) instead"}),
         )
     });
-    stream.write_all(&reply.to_wire_bytes()).await?;
-    stream.flush().await
+    tokio::time::timeout_at(deadline, async {
+        stream.write_all(&reply.to_wire_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .unwrap_or(Ok(()))
 }
 
 async fn handle_conn<S, B>(
@@ -5375,5 +5383,28 @@ mod tests {
         // A query on a secret must not confirm a guessed value.
         let body = get("/rest/ip/ipsec/identity?secret=rahasia-uji-123");
         assert!(!body.contains("cabang"), "{body}");
+    }
+
+    #[test]
+    fn a_portal_connection_has_a_total_limit() {
+        use tokio::io::AsyncWriteExt as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+            let (mut client, server) = tokio::io::duplex(1024);
+            let conn = tokio::spawn(handle_hotspot_only(server, "192.0.2.1".into(), engine));
+            // A header that never ends, each byte well inside the per-read limit.
+            tokio::spawn(async move {
+                while client.write_all(b"x").await.is_ok() {
+                    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                }
+            });
+            let limit = std::time::Duration::from_secs(60);
+            assert!(tokio::time::timeout(limit, conn).await.is_ok());
+        });
     }
 }
