@@ -5971,7 +5971,7 @@ impl<B: SystemBackend> Engine<B> {
                 let mut rows = Vec::new();
                 let mut lines = vec![
                     "Flags: R - RUNNING; X - DISABLED".to_string(),
-                    " #    NAME      TYPE   MTU   MAC-ADDRESS        RX-BYTE     TX-BYTE     LINK"
+                    " #    NAME      TYPE   MTU   MAC-ADDRESS        RX-BYTE     TX-BYTE     RX-PACKET   TX-PACKET   RX-DROP     TX-DROP     RX-ERROR    TX-ERROR    LINK"
                         .to_string(),
                 ];
                 for (i, iface) in ifaces.iter().enumerate() {
@@ -5982,27 +5982,39 @@ impl<B: SystemBackend> Engine<B> {
                     if iface.disabled {
                         flags.push('X');
                     }
-                    let (rx_b, tx_b, link_info) = read_iface_runtime_stats(&iface.name);
+                    let stats = read_iface_runtime_stats(&iface.name);
                     lines.push(format!(
-                        " {:<2} {:<2} {:<9} {:<6} {:<5} {:<18} {:<11} {:<11} {}",
+                        " {:<2} {:<2} {:<9} {:<6} {:<5} {:<18} {:<11} {:<11} {:<11} {:<11} {:<11} {:<11} {:<11} {:<11} {}",
                         i,
                         flags,
                         iface.name,
                         iface.kind,
                         iface.mtu,
                         iface.mac,
-                        rx_b,
-                        tx_b,
-                        link_info
+                        stats.rx_byte,
+                        stats.tx_byte,
+                        stats.rx_packet,
+                        stats.tx_packet,
+                        stats.rx_drop,
+                        stats.tx_drop,
+                        stats.rx_error,
+                        stats.tx_error,
+                        stats.link
                     ));
                     let mut row = BTreeMap::new();
                     row.insert("name".into(), iface.name.clone());
                     row.insert("type".into(), iface.kind.clone());
                     row.insert("mtu".into(), iface.mtu.to_string());
                     row.insert("mac-address".into(), iface.mac.clone());
-                    row.insert("rx-byte".into(), rx_b.to_string());
-                    row.insert("tx-byte".into(), tx_b.to_string());
-                    row.insert("link".into(), link_info);
+                    row.insert("rx-byte".into(), stats.rx_byte.to_string());
+                    row.insert("tx-byte".into(), stats.tx_byte.to_string());
+                    row.insert("rx-packet".into(), stats.rx_packet.to_string());
+                    row.insert("tx-packet".into(), stats.tx_packet.to_string());
+                    row.insert("rx-drop".into(), stats.rx_drop.to_string());
+                    row.insert("tx-drop".into(), stats.tx_drop.to_string());
+                    row.insert("rx-error".into(), stats.rx_error.to_string());
+                    row.insert("tx-error".into(), stats.tx_error.to_string());
+                    row.insert("link".into(), stats.link);
                     row.insert(
                         "disabled".into(),
                         if iface.disabled { "yes" } else { "no" }.into(),
@@ -6040,7 +6052,7 @@ impl<B: SystemBackend> Engine<B> {
                 let mut blocks = Vec::new();
                 let mut rows = Vec::new();
                 for name in &targets {
-                    let (_, _, link_info) = read_iface_runtime_stats(name);
+                    let link_info = read_iface_runtime_stats(name).link;
                     let status = if link_info == "no-link" || link_info == "link-ok" {
                         link_info.clone()
                     } else {
@@ -15308,15 +15320,25 @@ pub fn apply_ip_and_ipv6_settings_from_snapshot(snap: &openros_sys::StateSnapsho
     }
 }
 
-fn read_iface_runtime_stats(iface: &str) -> (u64, u64, String) {
-    let read_u64 = |p: &str| -> u64 {
-        std::fs::read_to_string(p)
+struct IfaceRuntimeStats {
+    rx_byte: u64,
+    tx_byte: u64,
+    rx_packet: u64,
+    tx_packet: u64,
+    rx_drop: u64,
+    tx_drop: u64,
+    rx_error: u64,
+    tx_error: u64,
+    link: String,
+}
+
+fn read_iface_runtime_stats(iface: &str) -> IfaceRuntimeStats {
+    let read_stat = |name: &str| -> u64 {
+        std::fs::read_to_string(format!("/sys/class/net/{iface}/statistics/{name}"))
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(0)
     };
-    let rx = read_u64(&format!("/sys/class/net/{iface}/statistics/rx_bytes"));
-    let tx = read_u64(&format!("/sys/class/net/{iface}/statistics/tx_bytes"));
     let speed = std::fs::read_to_string(format!("/sys/class/net/{iface}/speed"))
         .ok()
         .and_then(|s| s.trim().parse::<i32>().ok())
@@ -15335,7 +15357,17 @@ fn read_iface_runtime_stats(iface: &str) -> (u64, u64, String) {
         (None, _, true) => "link-ok".into(),
         _ => "no-link".into(),
     };
-    (rx, tx, link)
+    IfaceRuntimeStats {
+        rx_byte: read_stat("rx_bytes"),
+        tx_byte: read_stat("tx_bytes"),
+        rx_packet: read_stat("rx_packets"),
+        tx_packet: read_stat("tx_packets"),
+        rx_drop: read_stat("rx_dropped"),
+        tx_drop: read_stat("tx_dropped"),
+        rx_error: read_stat("rx_errors"),
+        tx_error: read_stat("tx_errors"),
+        link,
+    }
 }
 
 fn read_kernel_conntrack() -> Vec<BTreeMap<String, String>> {
@@ -18473,6 +18505,42 @@ mod tests {
         let exported = engine.export_all();
         assert!(!exported.contains("queued-bytes"), "export leaked counters");
         assert!(!exported.contains("total-bytes"), "export leaked counters");
+    }
+
+    #[test]
+    fn interface_print_exposes_packet_drop_and_error_counters() {
+        let mut engine = Engine::new(MockBackend::new());
+        let out = engine.execute("/interface print", "admin").unwrap();
+        assert!(!out.rows.is_empty());
+        for row in &out.rows {
+            for key in [
+                "rx-byte",
+                "tx-byte",
+                "rx-packet",
+                "tx-packet",
+                "rx-drop",
+                "tx-drop",
+                "rx-error",
+                "tx-error",
+            ] {
+                let value = row.get(key).unwrap_or_else(|| panic!("missing {key}"));
+                assert!(value.parse::<u64>().is_ok(), "{key}={value}");
+            }
+        }
+        for header in [
+            "RX-PACKET",
+            "TX-PACKET",
+            "RX-DROP",
+            "TX-DROP",
+            "RX-ERROR",
+            "TX-ERROR",
+        ] {
+            assert!(
+                out.text.contains(header),
+                "text missing {header}: {}",
+                out.text
+            );
+        }
     }
 
     #[test]

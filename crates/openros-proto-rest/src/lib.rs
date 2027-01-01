@@ -190,24 +190,52 @@ fn decode_basic_auth(header: &str) -> Option<(String, String)> {
     Some((user.to_string(), pass.to_string()))
 }
 
-fn read_proc_net_dev() -> BTreeMap<String, (u64, u64, u64, u64)> {
+#[derive(Clone, Copy, Default)]
+struct ProcNetDevCounters {
+    rx_bytes: u64,
+    rx_packets: u64,
+    rx_errors: u64,
+    rx_drops: u64,
+    tx_bytes: u64,
+    tx_packets: u64,
+    tx_errors: u64,
+    tx_drops: u64,
+}
+
+fn read_proc_net_dev() -> BTreeMap<String, ProcNetDevCounters> {
+    match std::fs::read_to_string("/proc/net/dev") {
+        Ok(txt) => parse_proc_net_dev(&txt),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+fn parse_proc_net_dev(txt: &str) -> BTreeMap<String, ProcNetDevCounters> {
     let mut map = BTreeMap::new();
-    let Ok(txt) = std::fs::read_to_string("/proc/net/dev") else {
-        return map;
-    };
     for line in txt.lines().skip(2) {
         let Some((name_part, rest)) = line.split_once(':') else {
             continue;
         };
-        let cols: Vec<u64> = rest
-            .split_whitespace()
-            .filter_map(|s| s.parse::<u64>().ok())
-            .collect();
-        if cols.len() >= 10 {
-            map.insert(
-                name_part.trim().to_string(),
-                (cols[0], cols[1], cols[8], cols[9]),
-            );
+        // Parse positionally: filtering out a non-numeric column would
+        // shift every later column into the wrong counter.
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let parse = |idx: usize| cols[idx].parse::<u64>().ok();
+        let counters = (|| {
+            Some(ProcNetDevCounters {
+                rx_bytes: parse(0)?,
+                rx_packets: parse(1)?,
+                rx_errors: parse(2)?,
+                rx_drops: parse(3)?,
+                tx_bytes: parse(8)?,
+                tx_packets: parse(9)?,
+                tx_errors: parse(10)?,
+                tx_drops: parse(11)?,
+            })
+        })();
+        if let Some(counters) = counters {
+            map.insert(name_part.trim().to_string(), counters);
         }
     }
     map
@@ -1134,8 +1162,7 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
         let iface_json: Vec<JsonValue> = ifaces
             .into_iter()
             .map(|i| {
-                let (rx_b, rx_p, tx_b, tx_p) =
-                    counters.get(&i.name).copied().unwrap_or((0, 0, 0, 0));
+                let c = counters.get(&i.name).copied().unwrap_or_default();
                 json!({
                     "name": i.name,
                     "type": i.kind,
@@ -1144,10 +1171,14 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
                     "mac": i.mac,
                     "running": i.running,
                     "disabled": i.disabled,
-                    "rx_bytes": rx_b,
-                    "rx_packets": rx_p,
-                    "tx_bytes": tx_b,
-                    "tx_packets": tx_p,
+                    "rx_bytes": c.rx_bytes,
+                    "rx_packets": c.rx_packets,
+                    "rx_errors": c.rx_errors,
+                    "rx_drops": c.rx_drops,
+                    "tx_bytes": c.tx_bytes,
+                    "tx_packets": c.tx_packets,
+                    "tx_errors": c.tx_errors,
+                    "tx_drops": c.tx_drops,
                 })
             })
             .collect();
@@ -5270,6 +5301,37 @@ mod tests {
                 "POST {path} by write user must be rejected with 403 (requires policy)"
             );
         }
+    }
+
+    #[test]
+    fn proc_net_dev_parser_keeps_columns_aligned_and_reads_drops_errors() {
+        let txt = "Inter-|   Receive                                                |  Transmit\n\
+                     face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
+                       eth0: 1000 10 1 2 0 0 0 0 2000 20 3 4 0 0 0 0\n\
+                       eth1: 1000 xx 1 2 0 0 0 0 2000 20 3 4 0 0 0 0\n";
+        let map = parse_proc_net_dev(txt);
+        let eth0 = map.get("eth0").expect("eth0 counters");
+        assert_eq!(
+            (
+                eth0.rx_bytes,
+                eth0.rx_packets,
+                eth0.rx_errors,
+                eth0.rx_drops
+            ),
+            (1000, 10, 1, 2)
+        );
+        assert_eq!(
+            (
+                eth0.tx_bytes,
+                eth0.tx_packets,
+                eth0.tx_errors,
+                eth0.tx_drops
+            ),
+            (2000, 20, 3, 4)
+        );
+        // A non-numeric column must not shift the remaining columns into
+        // the wrong counters; the malformed line is skipped instead.
+        assert!(!map.contains_key("eth1"));
     }
 
     #[test]
