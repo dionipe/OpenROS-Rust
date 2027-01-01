@@ -849,6 +849,34 @@ fn has_flowtable_devices(state: &StateSnapshot) -> bool {
 
 /// Render a complete atomic `nftables` script managing only `inet openros` and `ip openros_nat`.
 /// Fails strictly on the first invalid rule or address-list entry.
+///
+/// Normalize a `/queue simple` target list into `(address-family, addr/prefix)` pairs,
+/// skipping catch-all targets and invalid entries. Shared by the upload mark rules and the
+/// download stats counters.
+fn simple_queue_target_addrs(target: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for raw_t in target.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_t == "0.0.0.0/0" || raw_t == "::/0" {
+            continue;
+        }
+        if let Some((ip_s, pfx_s)) = raw_t.split_once('/') {
+            if ip_s.parse::<std::net::Ipv4Addr>().is_ok()
+                && pfx_s.parse::<u8>().is_ok_and(|p| p <= 32)
+            {
+                out.push(("ip", raw_t.to_string()));
+            } else if ip_s.parse::<std::net::Ipv6Addr>().is_ok()
+                && pfx_s.parse::<u8>().is_ok_and(|p| p <= 128)
+            {
+                out.push(("ip6", raw_t.to_string()));
+            }
+        } else if raw_t.parse::<std::net::Ipv4Addr>().is_ok() {
+            out.push(("ip", format!("{raw_t}/32")));
+        } else if raw_t.parse::<std::net::Ipv6Addr>().is_ok() {
+            out.push(("ip6", format!("{raw_t}/128")));
+        }
+    }
+    out
+}
 pub fn render_nftables(state: &StateSnapshot) -> Result<String, String> {
     render_nftables_inner(state, false).map(|(script, _)| script)
 }
@@ -1073,39 +1101,51 @@ fn render_nftables_inner(
                     continue;
                 }
                 let target = q.get("target").map(String::as_str).unwrap_or("");
-                let cid_up = (0x0100u16 + (idx as u16) * 2 + 1) as u32;
+                // Must match openros_qos::simple_queue_class_ids(idx).1 (0x10 + idx*2 + 1);
+                // tc `fw` filters expect 0x71000011+ so upload lands in class 7100:11+.
+                let cid_up = (0x0010u16 + (idx as u16) * 2 + 1) as u32;
                 let fwmark = 0x7100_0000u32 | cid_up;
-                for raw_t in target.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    if raw_t == "0.0.0.0/0" || raw_t == "::/0" {
-                        continue;
-                    }
-                    if let Some((ip_s, pfx_s)) = raw_t.split_once('/') {
-                        if ip_s.parse::<std::net::Ipv4Addr>().is_ok()
-                            && pfx_s.parse::<u8>().is_ok_and(|p| p <= 32)
-                        {
-                            out.push_str(&format!(
-                                "    ip saddr {raw_t} meta mark set 0x{fwmark:08x}\n"
-                            ));
-                        } else if ip_s.parse::<std::net::Ipv6Addr>().is_ok()
-                            && pfx_s.parse::<u8>().is_ok_and(|p| p <= 128)
-                        {
-                            out.push_str(&format!(
-                                "    ip6 saddr {raw_t} meta mark set 0x{fwmark:08x}\n"
-                            ));
-                        }
-                    } else if raw_t.parse::<std::net::Ipv4Addr>().is_ok() {
-                        out.push_str(&format!(
-                            "    ip saddr {raw_t}/32 meta mark set 0x{fwmark:08x}\n"
-                        ));
-                    } else if raw_t.parse::<std::net::Ipv6Addr>().is_ok() {
-                        out.push_str(&format!(
-                            "    ip6 saddr {raw_t}/128 meta mark set 0x{fwmark:08x}\n"
-                        ));
-                    }
+                // [D-05] Upload mark for the tc fw filter plus nft counter for per-queue
+                // upload stats (tagged `sq-up-<hex cid>`).
+                for (fam, addr) in simple_queue_target_addrs(target) {
+                    out.push_str(&format!(
+                        "    {fam} saddr {addr} counter meta mark set 0x{fwmark:08x} comment \"sq-up-{cid_up:x}\"\n"
+                    ));
                 }
             }
         }
         out.push_str("  }\n");
+    }
+    // Simple-queue download stats. Dedicated forward hook (before user filter rules, so an
+    // earlier `accept` cannot skip it) sees post-DNAT destination addresses; a daddr counter
+    // does not depend on tc class priority either (download of one target can lose the
+    // single-class classification to another queue's upload mark).
+    if let Some(sq_rows) = state.generic_tables.get("queue/simple") {
+        let mut lines = String::new();
+        for (idx, q) in sq_rows.iter().enumerate() {
+            if q.get("disabled").map(String::as_str) == Some("yes") {
+                continue;
+            }
+            let max_lim = q.get("max-limit").map(String::as_str).unwrap_or("");
+            let up_part = max_lim.split('/').next().unwrap_or("").trim();
+            if up_part.is_empty() || up_part == "0" {
+                continue;
+            }
+            let target = q.get("target").map(String::as_str).unwrap_or("");
+            let cid_down = (0x0010u16 + (idx as u16) * 2) as u32;
+            for (fam, addr) in simple_queue_target_addrs(target) {
+                lines.push_str(&format!(
+                    "    {fam} daddr {addr} counter comment \"sq-down-{cid_down:x}\"\n"
+                ));
+            }
+        }
+        if !lines.is_empty() {
+            out.push_str(
+                "  chain sq_stats {\n    type filter hook forward priority -200; policy accept;\n",
+            );
+            out.push_str(&lines);
+            out.push_str("  }\n");
+        }
     }
     out.push_str("}\n\n");
 
@@ -2364,6 +2404,26 @@ mod tests {
         assert!(
             nat_table.contains("set addr_") && nat_table.contains("203.0.113.0/24"),
             "{nat_table}"
+        );
+    }
+
+    #[test]
+    fn simple_queue_upload_mark_matches_tc_class_id() {
+        let backend = MockBackend::new();
+        let mut row = BTreeMap::new();
+        row.insert("name".into(), "Home".into());
+        row.insert("target".into(), "192.168.44.2/32".into());
+        row.insert("max-limit".into(), "10000000/10000000".into());
+        let mut state = backend.snapshot();
+        state.generic_tables.entry("queue/simple".into()).or_default().push(row);
+        let out = render_nftables(&state).unwrap();
+        assert!(
+            out.contains("ip saddr 192.168.44.2/32 counter meta mark set 0x71000011 comment \"sq-up-11\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("chain sq_stats") && out.contains("ip daddr 192.168.44.2/32 counter comment \"sq-down-10\""),
+            "{out}"
         );
     }
 }

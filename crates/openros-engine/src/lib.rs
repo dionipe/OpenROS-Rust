@@ -16484,4 +16484,21 @@ mod tests {
             .execute("/user set other group=read", "Mixradius")
             .unwrap();
     }
+
+    #[test]
+    fn firewall_queue_upload_mark_matches_qos_fwmark_cross_crate() {
+        use openros_sys::SystemBackend;
+        let mut backend = MockBackend::new();
+        let mut row = BTreeMap::new();
+        row.insert("name".into(), "Home".into());
+        row.insert("target".into(), "192.168.44.2/32".into());
+        row.insert("max-limit".into(), "10000000/10000000".into());
+        backend.add_generic("queue/simple", row).unwrap();
+        let nft = openros_firewall::render_nftables(&backend.snapshot()).unwrap();
+        let expected = format!(
+            "meta mark set 0x{:08x}",
+            openros_qos::simple_queue_upload_fwmark(0)
+        );
+        assert!(nft.contains(&expected), "missing {expected} in nft output");
+    }
 }
