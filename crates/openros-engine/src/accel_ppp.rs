@@ -72,6 +72,29 @@ pub fn convert_ros_rate_to_accel_kbps(raw: &str) -> Option<String> {
     Some(format!("{down_kbps}/{up_kbps}"))
 }
 
+/// Why an account cannot be written to a PPP or RADIUS account file.
+pub(crate) fn account_problem(name: &str, password: &str) -> Option<&'static str> {
+    if password.is_empty() {
+        // Readers take the next column for the password, or accept any password at all.
+        Some("it has no password")
+    } else if name.chars().chain(password.chars()).any(char::is_control) {
+        Some("its name or password has a control character")
+    } else if name.len() + password.len() > 1024 {
+        Some("its name and password are too long")
+    } else {
+        None
+    }
+}
+
+/// A column of `accel-chap-secrets`, quoted the way accel-ppp reads it back when needed.
+fn chap_column(value: &str) -> String {
+    if crate::is_ppp_word(value) {
+        value.to_string()
+    } else {
+        crate::ppp_quote(value)
+    }
+}
+
 /// Render `/etc/ppp/accel-chap-secrets` for local `/ppp/secret` accounts with per-user IP & rate-limit.
 pub fn render_accel_chap_secrets(snap: &StateSnapshot) -> String {
     let tables = &snap.generic_tables;
@@ -93,6 +116,11 @@ pub fn render_accel_chap_secrets(snap: &StateSnapshot) -> String {
             continue;
         };
         let pass = s.get("password").map(String::as_str).unwrap_or("");
+        // The pppd account file warns about these.
+        if account_problem(user, pass).is_some() {
+            continue;
+        }
+        let (user, pass) = (chap_column(user), chap_column(pass));
         let remote_raw = s
             .get("remote-address")
             .map(String::as_str)
@@ -907,5 +935,40 @@ mod tests {
         assert_eq!(sessions[0].started_epoch, 100_000 - 3723);
         assert_eq!(sessions[1].name, "siti");
         assert_eq!(sessions[1].started_epoch, 100_000 - 86_410);
+    }
+
+    #[test]
+    fn accounts_without_a_usable_password_are_not_written_and_others_are_quoted() {
+        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let accounts = [
+            ("empty", ""),
+            ("line", "x\ny * z"),
+            ("my user", "p\"q \\r"),
+            ("plain", "secret"),
+        ];
+        let rows: Vec<_> = accounts
+            .iter()
+            .map(|(n, p)| row(&[("name", n), ("password", p)]))
+            .collect();
+        let mut snap = openros_sys::MockBackend::new().snapshot();
+        snap.generic_tables
+            .insert("ppp/secret".into(), rows.clone());
+
+        let chap = render_accel_chap_secrets(&snap);
+        let lines: Vec<_> = chap.lines().filter(|l| !l.starts_with('#')).collect();
+        assert_eq!(
+            lines,
+            ["\"my user\" * \"p\\\"q \\\\r\" *", "plain * secret *"]
+        );
+
+        let radius = crate::user_manager::render_freeradius_users(&rows, &[], &[], &[], &[]);
+        assert!(!radius.contains("empty"));
+        assert!(radius.contains("\"my user\" Cleartext-Password := \"p\\\"q \\\\r\""));
+        assert!(radius.contains("plain Cleartext-Password := \"secret\""));
     }
 }

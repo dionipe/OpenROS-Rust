@@ -14494,6 +14494,17 @@ fn ppp_secret_line(client: &str, server: &str, secret: &str, address: &str) -> S
     )
 }
 
+/// Add an account to `chap-secrets`, unless pppd would not ask for its password.
+fn push_ppp_account(out: &mut String, client: &str, server: &str, secret: &str, address: &str) {
+    match accel_ppp::account_problem(client, secret) {
+        None => out.push_str(&ppp_secret_line(client, server, secret, address)),
+        Some(why) => eprintln!(
+            "warning: PPP account '{}' not enabled: {why}",
+            client.escape_debug()
+        ),
+    }
+}
+
 /// Whether a PPPoE client's name and interface can be written to its peer file.
 fn pppoe_client_is_writable(client: &BTreeMap<String, String>) -> bool {
     is_ppp_word(
@@ -14585,7 +14596,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         let def_rt = c.get("add-default-route").map(String::as_str) != Some("no");
         let peer_dns = c.get("use-peer-dns").map(String::as_str) != Some("no");
         if !user.is_empty() {
-            chap.push_str(&ppp_secret_line(user, "*", pass, "*"));
+            push_ppp_account(&mut chap, user, "*", pass, "*");
         }
         let mut peer_cfg = pppoe_peer_header(c);
         if def_rt {
@@ -14643,7 +14654,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             } else {
                 "*"
             };
-            chap.push_str(&ppp_secret_line(u, server_col, p, ip_col));
+            push_ppp_account(&mut chap, u, server_col, p, ip_col);
         }
     }
     let _ = std::fs::write("/run/openros-chap-secrets", &chap);

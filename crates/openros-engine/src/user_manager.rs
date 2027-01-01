@@ -292,7 +292,16 @@ pub fn render_freeradius_users(
         let Some(user_token) = radius_user_token(uname) else {
             continue;
         };
-        let pass = radius_value(u.get("password").map(String::as_str).unwrap_or(""));
+        let pass = u.get("password").map(String::as_str).unwrap_or("");
+        // Control characters are dropped from the file, so such a password is empty too.
+        if pass.chars().all(char::is_control) {
+            eprintln!(
+                "warning: user-manager user '{}' not enabled: it has no password",
+                uname.escape_debug()
+            );
+            continue;
+        }
+        let pass = radius_value(pass);
         let shared = parse_u32_field(u, "shared-users", 1);
         let caller_id = u.get("caller-id").map(String::as_str).unwrap_or("").trim();
 
