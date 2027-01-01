@@ -14167,11 +14167,40 @@ fn parse_qos_from_snapshot(
 
 /// OR-45: Validate all QoS queues and types in a snapshot without touching kernel `tc`.
 pub fn validate_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
+    // Priority/kind are clamped or defaulted while parsing, so check the raw
+    // values here: an out-of-range priority or unknown kind must be rejected
+    // instead of silently shaping with a different value than configured.
+    let tables = &snap.generic_tables;
+    for (table, paired) in [("queue/simple", true), ("queue/tree", false)] {
+        for row in tables.get(table).into_iter().flatten() {
+            if let Some(priority) = row.get("priority") {
+                let parts: Vec<&str> = priority.split('/').collect();
+                let valid = (parts.len() == 1 || (paired && parts.len() == 2))
+                    && parts.iter().all(|p| {
+                        p.trim()
+                            .parse::<u8>()
+                            .map(|v| (1..=8).contains(&v))
+                            .unwrap_or(false)
+                    });
+                if !valid {
+                    return Err(format!("invalid queue priority '{priority}'"));
+                }
+            }
+        }
+    }
+    for row in tables.get("queue/type").into_iter().flatten() {
+        if let Some(kind) = row.get("kind")
+            && openros_qos::QueueKind::parse(kind).is_none()
+        {
+            return Err(format!("invalid queue kind '{kind}'"));
+        }
+    }
     let (simple, tree, types) = parse_qos_from_snapshot(snap);
     openros_qos::validate_qos_config(&simple, &tree, &types)
 }
 
 pub fn apply_qos_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<(), String> {
+    validate_qos_from_snapshot(snap)?;
     let ifaces: Vec<String> = snap
         .interfaces
         .iter()
@@ -18359,6 +18388,44 @@ mod tests {
             .unwrap();
         let rows = engine.backend().list_generic("ppp/secret");
         assert_eq!(rows[0].get("service").map(String::as_str), Some("l2tp"));
+    }
+
+    #[test]
+    fn queue_set_rejects_invalid_priority_and_kind() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/queue simple add name=q1 target=10.1.1.1/32 max-limit=5M/5M priority=3/3",
+                "admin",
+            )
+            .unwrap();
+        for bad in ["priority=99", "priority=banana", "priority=3/99"] {
+            assert!(
+                engine
+                    .execute(&format!("/queue simple set 0 {bad}"), "admin")
+                    .is_err(),
+                "invalid {bad} must be rejected on set"
+            );
+        }
+        let rows = engine.backend().list_generic("queue/simple");
+        assert_eq!(rows[0].get("priority").map(String::as_str), Some("3/3"));
+
+        engine
+            .execute("/queue type add name=t1 kind=pfifo", "admin")
+            .unwrap();
+        let types = engine.backend().list_generic("queue/type");
+        let idx = types
+            .iter()
+            .position(|r| r.get("name").map(String::as_str) == Some("t1"))
+            .unwrap();
+        assert!(
+            engine
+                .execute(&format!("/queue type set {idx} kind=banana"), "admin")
+                .is_err(),
+            "invalid queue kind must be rejected on set"
+        );
+        let types = engine.backend().list_generic("queue/type");
+        assert_eq!(types[idx].get("kind").map(String::as_str), Some("pfifo"));
     }
 
     #[test]
