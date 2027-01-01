@@ -1098,6 +1098,11 @@ fn script_touches_user_mgmt(script: &str) -> bool {
 /// Highest SSH uid handed out since boot (cleared on reboot).
 const SSH_UID_MARK: &str = "/run/openros-ssh.next-uid";
 
+/// A stored user name becomes a home directory and a field of `/etc/passwd`.
+fn ssh_account_name_ok(name: &str) -> bool {
+    openros_engine::is_plain_name(name) && !name.contains(|c: char| c == ':' || c.is_control())
+}
+
 /// SSH uids for `names`. The IPC socket identifies a session by its uid, so an
 /// account keeps the uid it already has in `passwd`, and a uid is never handed to
 /// another account while sessions of its former owner may still be running.
@@ -1181,7 +1186,7 @@ fn sync_ssh_passwd(
         .iter()
         .filter(|u| u.get("disabled").map(String::as_str) != Some("yes"))
         .filter_map(|u| u.get("name").map(String::as_str))
-        .filter(|name| *name != "root" && !name.trim().is_empty())
+        .filter(|name| *name != "root" && !name.trim().is_empty() && ssh_account_name_ok(name))
         .collect();
     let mark = std::fs::read_to_string(SSH_UID_MARK)
         .ok()
@@ -1198,7 +1203,7 @@ fn sync_ssh_passwd(
         let Some(name) = u.get("name") else {
             continue;
         };
-        if name == "root" || name.trim().is_empty() {
+        if name == "root" || name.trim().is_empty() || !ssh_account_name_ok(name) {
             continue;
         }
         added_any = true;
@@ -1509,6 +1514,8 @@ pub fn run_unified_daemon(
             format!("migrated {migrated_users} legacy plaintext user password(s) to PBKDF2 + EC-SRP5 verifier"),
         );
     }
+
+    engine.warn_unsafe_names();
 
     // Apply firewall rules, IP/IPv6 sysctl settings, QoS, IPsec, and VPN/PPP services on daemon startup
     {
