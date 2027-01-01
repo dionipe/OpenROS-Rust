@@ -2959,6 +2959,9 @@ pub mod native {
         fn set_default_firewall_pending(&mut self, pending: bool) {
             self.shadow.set_default_firewall_pending(pending);
         }
+        fn set_management_tls_only(&mut self, on: bool) {
+            self.shadow.set_management_tls_only(on);
+        }
 
         fn snapshot(&self) -> StateSnapshot {
             let mut snap = self.shadow.snapshot();

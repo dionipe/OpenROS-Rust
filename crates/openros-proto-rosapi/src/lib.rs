@@ -265,15 +265,32 @@ pub async fn serve_async<B: SystemBackend + 'static>(
                 continue;
             }
         };
-        let allowed = {
+        let (listed, allowed, tls_only) = {
             let g = engine.lock().expect("engine mutex poisoned");
             let svcs = g.backend().list_generic("ip/service");
-            openros_engine::service_allows_peer(&svcs, svc_name, peer.ip())
-                && (acceptor.is_some()
-                    || openros_engine::plaintext_lan_allowed(&svcs, svc_name, peer.ip()))
+            let tls_only = g.management_tls_only();
+            let listed = openros_engine::service_allows_peer(&svcs, svc_name, peer.ip());
+            let open = acceptor.is_some()
+                || openros_engine::plaintext_lan_allowed(&svcs, svc_name, peer.ip(), tls_only);
+            (listed, listed && open, tls_only)
         };
         if !allowed {
-            drop(stream);
+            if listed && tls_only {
+                // Say why before closing, without reading anything from the client.
+                let mut stream = stream;
+                tokio::spawn(async move {
+                    let mut reply = Vec::new();
+                    for word in [
+                        "!fatal",
+                        "plain API is not accepted from the network; use api-ssl",
+                    ] {
+                        reply.push(word.len() as u8);
+                        reply.extend_from_slice(word.as_bytes());
+                    }
+                    reply.push(0);
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &reply).await;
+                });
+            }
             continue;
         }
         let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {

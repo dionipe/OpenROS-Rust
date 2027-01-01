@@ -127,6 +127,7 @@ impl<B: SystemBackend> Engine<B> {
             revision: 1,
         };
         e.backend.set_default_firewall_pending(true);
+        e.backend.set_management_tls_only(true);
         e.record_log("system,info", "OpenROS-Rust engine initialized");
         e
     }
@@ -153,6 +154,7 @@ impl<B: SystemBackend> Engine<B> {
         };
         if !restored {
             e.backend.set_default_firewall_pending(true);
+            e.backend.set_management_tls_only(true);
         }
         if restored {
             e.record_log(
@@ -171,6 +173,32 @@ impl<B: SystemBackend> Engine<B> {
     /// Whether this is a new or reset router whose default firewall is not installed yet.
     pub fn default_firewall_pending(&self) -> bool {
         self.backend.snapshot().default_firewall_pending
+    }
+
+    /// Whether `www` and `api` refuse the network until a service address is set.
+    pub fn management_tls_only(&self) -> bool {
+        self.backend.snapshot().management_tls_only
+    }
+
+    /// Tell the log about plaintext management that an older configuration leaves open.
+    pub fn warn_open_plaintext_management(&mut self) {
+        if self.management_tls_only() {
+            return;
+        }
+        for row in self.backend.list_generic("ip/service") {
+            let name = row.get("name").map(String::as_str).unwrap_or("");
+            if matches!(name, "www" | "api")
+                && row.get("disabled").map(String::as_str) != Some("yes")
+                && row.get("address").is_some_and(|a| a.trim() == "0.0.0.0/0")
+            {
+                self.record_log(
+                    "system,warning",
+                    format!(
+                        "service {name} accepts unencrypted logins from any address; use {name}-ssl, or set /ip service {name} address="
+                    ),
+                );
+            }
+        }
     }
 
     /// Drop the marker so the default firewall is not installed again.
@@ -5229,6 +5257,7 @@ impl<B: SystemBackend> Engine<B> {
                 let mut fresh = openros_sys::MockBackend::new().snapshot();
                 fresh.identity = "OpenROS".into();
                 fresh.default_firewall_pending = true;
+                fresh.management_tls_only = true;
                 fresh.interfaces = self.backend.list_interfaces();
                 self.backend.restore(fresh)?;
                 self.resync_all_services();
@@ -16651,35 +16680,33 @@ pub fn service_allows_peer(
 }
 
 /// Operator opt-in for plaintext management listeners on non-loopback networks:
-/// `OPENROS_ALLOW_INSECURE_LAN=1`, the persistent `allow-insecure-lan` marker, or the
-/// one-boot `bootstrap-open` marker created by the init script while no config is saved yet.
-pub fn insecure_lan_allowed() -> bool {
+/// `OPENROS_ALLOW_INSECURE_LAN=1` or the persistent `allow-insecure-lan` marker. The one-boot
+/// `bootstrap-open` marker of the init script only counts for older configurations.
+pub fn insecure_lan_allowed(tls_only: bool) -> bool {
     std::env::var("OPENROS_ALLOW_INSECURE_LAN").as_deref() == Ok("1")
-        || [
-            "/rw/etc/openros/allow-insecure-lan",
-            "/rw/etc/openros/bootstrap-open",
-        ]
-        .iter()
-        .any(|p| std::path::Path::new(p).exists())
+        || std::path::Path::new("/rw/etc/openros/allow-insecure-lan").exists()
+        || (!tls_only && std::path::Path::new("/rw/etc/openros/bootstrap-open").exists())
 }
 
-/// Plaintext (non-TLS) management listener gate. Non-loopback peers are refused unless the
-/// operator opted in (`insecure_lan_allowed`) or explicitly scoped the service with a
-/// non-empty `/ip service <name> address=` whitelist (which `service_allows_peer` already matched).
+/// Gate for the unencrypted `www` and `api` listeners (WinBox encrypts its own sessions).
+/// Non-loopback peers need an opt-in or a `/ip service <name> address=` list, which
+/// `service_allows_peer` has already matched. With `tls_only` (new or reset router) the
+/// factory value `0.0.0.0/0` is not such a list.
 pub fn plaintext_lan_allowed(
     services: &[BTreeMap<String, String>],
     service_name: &str,
     peer: std::net::IpAddr,
+    tls_only: bool,
 ) -> bool {
-    if peer.is_loopback() || insecure_lan_allowed() {
+    if peer.is_loopback() || insecure_lan_allowed(tls_only) {
         return true;
     }
     services
         .iter()
         .find(|r| r.get("name").map(String::as_str) == Some(service_name))
         .and_then(|r| r.get("address"))
-        .map(|a| !a.trim().is_empty())
-        .unwrap_or(false)
+        .map(|a| a.trim())
+        .is_some_and(|a| !a.is_empty() && !(tls_only && a == "0.0.0.0/0"))
 }
 
 pub fn protect_user_credentials(username: &str, fields: &mut BTreeMap<String, String>) {
@@ -16816,6 +16843,31 @@ mod tests {
             words.push(word);
         }
         words
+    }
+
+    #[test]
+    fn factory_service_address_opens_plaintext_only_on_older_configurations() {
+        let peer: std::net::IpAddr = "192.0.2.9".parse().unwrap();
+        let row = |address: &str| {
+            vec![BTreeMap::from([
+                ("name".to_string(), "www".to_string()),
+                ("address".to_string(), address.to_string()),
+            ])]
+        };
+        assert!(Engine::new(MockBackend::new()).management_tls_only());
+        assert!(!plaintext_lan_allowed(&row("0.0.0.0/0"), "www", peer, true));
+        assert!(plaintext_lan_allowed(
+            &row("192.0.2.0/24"),
+            "www",
+            peer,
+            true
+        ));
+        assert!(plaintext_lan_allowed(&row("0.0.0.0/0"), "www", peer, false));
+        let old = serde_json::to_value(openros_sys::MockBackend::new().snapshot()).unwrap();
+        let mut old = old.as_object().unwrap().clone();
+        old.remove("management_tls_only");
+        let old: openros_sys::StateSnapshot = serde_json::from_value(old.into()).unwrap();
+        assert!(!old.management_tls_only);
     }
 
     #[test]

@@ -973,6 +973,10 @@ pub struct StateSnapshot {
     /// A new or reset router whose default firewall is not installed yet.
     #[serde(default)]
     pub default_firewall_pending: bool,
+    /// Set on new and reset routers: `www` and `api` are for HTTPS and API-SSL until the
+    /// administrator says from where else. Absent in older configurations.
+    #[serde(default)]
+    pub management_tls_only: bool,
     pub interfaces: Vec<InterfaceRecord>,
     #[serde(default)]
     pub interface_lists: Vec<InterfaceListRecord>,
@@ -1420,6 +1424,7 @@ pub trait SystemBackend: Send {
     fn remove_generic(&mut self, table: &str, id_or_index: &str) -> Result<(), String>;
 
     fn set_default_firewall_pending(&mut self, pending: bool);
+    fn set_management_tls_only(&mut self, on: bool);
     fn snapshot(&self) -> StateSnapshot;
     fn restore(&mut self, snapshot: StateSnapshot) -> Result<(), String>;
 }
@@ -2002,6 +2007,9 @@ impl SystemBackend for Box<dyn SystemBackend> {
     fn set_default_firewall_pending(&mut self, pending: bool) {
         (**self).set_default_firewall_pending(pending)
     }
+    fn set_management_tls_only(&mut self, on: bool) {
+        (**self).set_management_tls_only(on)
+    }
     fn snapshot(&self) -> StateSnapshot {
         (**self).snapshot()
     }
@@ -2023,6 +2031,7 @@ fn is_valid_mac(raw: &str) -> bool {
 pub struct MockBackend {
     identity: String,
     default_firewall_pending: bool,
+    management_tls_only: bool,
     interfaces: Vec<InterfaceRecord>,
     interface_lists: Vec<InterfaceListRecord>,
     interface_list_members: Vec<InterfaceListMemberRecord>,
@@ -2549,6 +2558,7 @@ impl MockBackend {
         Self {
             identity: "OpenROS-Rust".to_string(),
             default_firewall_pending: false,
+            management_tls_only: false,
             interfaces: vec![
                 InterfaceRecord {
                     name: "ether1".into(),
@@ -4728,11 +4738,15 @@ impl SystemBackend for MockBackend {
     fn set_default_firewall_pending(&mut self, pending: bool) {
         self.default_firewall_pending = pending;
     }
+    fn set_management_tls_only(&mut self, on: bool) {
+        self.management_tls_only = on;
+    }
 
     fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
             identity: self.identity.clone(),
             default_firewall_pending: self.default_firewall_pending,
+            management_tls_only: self.management_tls_only,
             interfaces: self.interfaces.clone(),
             interface_lists: self.interface_lists.clone(),
             interface_list_members: self.interface_list_members.clone(),
@@ -4761,6 +4775,7 @@ impl SystemBackend for MockBackend {
     fn restore(&mut self, snapshot: StateSnapshot) -> Result<(), String> {
         self.identity = snapshot.identity;
         self.default_firewall_pending = snapshot.default_firewall_pending;
+        self.management_tls_only = snapshot.management_tls_only;
         self.interfaces = snapshot.interfaces;
         self.interface_lists = snapshot.interface_lists;
         self.interface_list_members = snapshot.interface_list_members;

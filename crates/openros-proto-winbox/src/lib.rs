@@ -173,8 +173,8 @@ pub async fn serve_listener<B: SystemBackend + 'static>(
         let allowed = {
             let g = engine.lock().expect("engine mutex poisoned");
             let svcs = g.backend().list_generic("ip/service");
+            // WinBox encrypts its sessions, so only the address list applies.
             openros_engine::service_allows_peer(&svcs, "winbox", peer.ip())
-                && openros_engine::plaintext_lan_allowed(&svcs, "winbox", peer.ip())
         };
         if !allowed {
             drop(stream);

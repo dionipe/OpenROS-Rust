@@ -1273,6 +1273,53 @@ fn sync_ssh_passwd(
     }
 }
 
+/// A router that only takes management over TLS needs a certificate of its own: make one on
+/// the first start that finds none.
+fn ensure_webfig_certificate(engine: &Arc<Mutex<Engine<Box<dyn SystemBackend>>>>) {
+    let wanted = engine
+        .lock()
+        .expect("engine mutex poisoned")
+        .management_tls_only();
+    let dir = Path::new("/rw/etc/openros");
+    let (cert, key) = (dir.join("webfig.crt"), dir.join("webfig.key"));
+    if !wanted
+        || !Path::new("/rw").is_dir()
+        || (cert.exists() && key.exists())
+        || (Path::new("/etc/openros/webfig.crt").exists()
+            && Path::new("/etc/openros/webfig.key").exists())
+    {
+        return;
+    }
+    let (new_cert, new_key) = (dir.join("webfig.crt.new"), dir.join("webfig.key.new"));
+    let _ = std::fs::create_dir_all(dir);
+    let made = std::process::Command::new("openssl")
+        .args([
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+        ])
+        .args(["-subj", "/CN=OpenROS-Rust", "-keyout"])
+        .arg(&new_key)
+        .arg("-out")
+        .arg(&new_cert)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&new_key, std::fs::Permissions::from_mode(0o600));
+    }
+    if !made
+        || std::fs::rename(&new_key, &key).is_err()
+        || std::fs::rename(&new_cert, &cert).is_err()
+    {
+        engine.lock().expect("engine mutex poisoned").record_log(
+            "system,error",
+            "no HTTPS certificate could be made, so www-ssl and api-ssl are off",
+        );
+    }
+}
+
 fn load_webfig_tls() -> Option<Arc<openros_proto_rosapi::ServerConfig>> {
     for (cert, key) in [
         ("/rw/etc/openros/webfig.crt", "/rw/etc/openros/webfig.key"),
@@ -1598,6 +1645,12 @@ pub fn run_unified_daemon(
     sync_runtime_services(&shared);
     openros_daemons::romon::spawn_romon_listener(Arc::clone(&shared.romon_state));
 
+    shared
+        .engine
+        .lock()
+        .expect("engine mutex poisoned")
+        .warn_open_plaintext_management();
+    ensure_webfig_certificate(&shared.engine);
     let webfig_tls = load_webfig_tls();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1609,7 +1662,7 @@ pub fn run_unified_daemon(
         // 1. Background state & /ip service listener reconciler (WinBox, www, www-ssl, api, api-ssl, ssh)
         {
             let shared_rec = Arc::clone(&shared);
-            let tls_rec = webfig_tls.clone();
+            let mut tls_rec = webfig_tls.clone();
             tokio::spawn(async move {
                 let mut winbox_slot = ManagedListener::new();
                 let mut www_slot = ManagedListener::new();
@@ -1742,6 +1795,17 @@ pub fn run_unified_daemon(
                     if cur_rev != last_rev || resolv_changed {
                         sync_runtime_services(&shared_rec);
                         if cur_rev != last_rev {
+                            // A reset turns the TLS requirement on while the daemon runs.
+                            if tls_rec.is_none()
+                                && shared_rec
+                                    .engine
+                                    .lock()
+                                    .expect("engine mutex poisoned")
+                                    .management_tls_only()
+                            {
+                                ensure_webfig_certificate(&shared_rec.engine);
+                                tls_rec = load_webfig_tls();
+                            }
                             reconcile_tcp_listeners(
                                 &shared_rec,
                                 &tls_rec,
