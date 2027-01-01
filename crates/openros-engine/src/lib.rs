@@ -126,6 +126,7 @@ impl<B: SystemBackend> Engine<B> {
             files_dir: default_files_dir(),
             revision: 1,
         };
+        e.backend.set_default_firewall_pending(true);
         e.record_log("system,info", "OpenROS-Rust engine initialized");
         e
     }
@@ -150,6 +151,9 @@ impl<B: SystemBackend> Engine<B> {
             files_dir: default_files_dir(),
             revision: 1,
         };
+        if !restored {
+            e.backend.set_default_firewall_pending(true);
+        }
         if restored {
             e.record_log(
                 "system,info",
@@ -162,6 +166,17 @@ impl<B: SystemBackend> Engine<B> {
             );
         }
         Ok(e)
+    }
+
+    /// Whether this is a new or reset router whose default firewall is not installed yet.
+    pub fn default_firewall_pending(&self) -> bool {
+        self.backend.snapshot().default_firewall_pending
+    }
+
+    /// Drop the marker so the default firewall is not installed again.
+    pub fn finish_default_firewall(&mut self) -> Result<(), String> {
+        self.backend.set_default_firewall_pending(false);
+        self.persist_if_enabled()
     }
 
     pub fn set_files_dir(&mut self, dir: PathBuf) {
@@ -4886,6 +4901,7 @@ impl<B: SystemBackend> Engine<B> {
             ("system/reset-configuration", "run") => {
                 let mut fresh = openros_sys::MockBackend::new().snapshot();
                 fresh.identity = "OpenROS".into();
+                fresh.default_firewall_pending = true;
                 fresh.interfaces = self.backend.list_interfaces();
                 self.backend.restore(fresh)?;
                 if self.backend.backend_name() != "mock" {
