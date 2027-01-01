@@ -1109,6 +1109,73 @@ impl<B: SystemBackend> Engine<B> {
                     }
                 }
 
+                // Reject invalid hotspot users instead of silently storing them:
+                // duplicate/empty names and unknown properties must trap like
+                // RouterOS, otherwise voucher provisioning (ROSAPI/REST/CLI all
+                // funnel through here) reports success for dirty data.
+                if matches!(v.as_str(), "add" | "set") && menu_path == hotspot::HS_USERS {
+                    const HS_USER_PROPS: &[&str] = &[
+                        "name",
+                        "password",
+                        "profile",
+                        "server",
+                        "address",
+                        "mac-address",
+                        "email",
+                        "routes",
+                        "limit-uptime",
+                        "limit-bytes-in",
+                        "limit-bytes-out",
+                        "limit-bytes-total",
+                        "uptime",
+                        "bytes-in",
+                        "bytes-out",
+                        "comment",
+                        "disabled",
+                        "numbers",
+                        ".id",
+                        "place-before",
+                    ];
+                    let (pos_hs, kv_hs) = parse_args(&args);
+                    for k in kv_hs.keys() {
+                        if !HS_USER_PROPS.contains(&k.as_str()) {
+                            return Err(format!("unknown property '{k}' on '/{menu_path}'"));
+                        }
+                    }
+                    let existing = self.backend.list_generic(hotspot::HS_USERS);
+                    if v == "add" {
+                        let name = kv_hs
+                            .get("name")
+                            .map(|n| n.trim())
+                            .filter(|n| !n.is_empty())
+                            .ok_or("missing parameter 'name'")?;
+                        if existing
+                            .iter()
+                            .any(|u| u.get("name").map(String::as_str) == Some(name))
+                        {
+                            return Err(format!("hotspot user '{name}' already exists"));
+                        }
+                    } else if let Some(raw_name) = kv_hs.get("name") {
+                        let name = raw_name.trim();
+                        if name.is_empty() {
+                            return Err("missing parameter 'name'".into());
+                        }
+                        if let Ok(targets) = self.resolve_targets(&pos_hs, &kv_hs, &existing, false)
+                        {
+                            if targets.len() > 1 {
+                                return Err(format!("hotspot user '{name}' already exists"));
+                            }
+                            if existing.iter().any(|u| {
+                                u.get("name").map(String::as_str) == Some(name)
+                                    && !targets.iter().any(|t| {
+                                        Some(t.as_str()) == u.get(".id").map(String::as_str)
+                                    })
+                            }) {
+                                return Err(format!("hotspot user '{name}' already exists"));
+                            }
+                        }
+                    }
+                }
                 // [I-06] Refuse veth container netns IP/gateway settings (containers use host network)
                 if matches!(v.as_str(), "add" | "set") && menu_path == "interface/veth" {
                     let (_, kv_veth) = parse_args(&args);
@@ -15500,6 +15567,99 @@ mod tests {
         assert!(!engine.safe_mode_active());
         assert_eq!(engine.identity(), "lab-rust");
         assert_eq!(engine.backend().list_addresses().len(), 0);
+    }
+
+    #[test]
+    fn hotspot_user_add_rejects_duplicate_empty_and_unknown_property() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/ip hotspot user add name=voucher1 password=secret profile=default",
+                "admin",
+            )
+            .unwrap();
+        let dup = engine
+            .execute("/ip hotspot user add name=voucher1 password=other", "admin")
+            .unwrap_err();
+        assert!(dup.contains("already exists"), "{dup}");
+        let empty = engine
+            .execute("/ip hotspot user add name= password=secret", "admin")
+            .unwrap_err();
+        assert!(empty.contains("missing parameter 'name'"), "{empty}");
+        let missing = engine
+            .execute("/ip hotspot user add password=secret", "admin")
+            .unwrap_err();
+        assert!(missing.contains("missing parameter 'name'"), "{missing}");
+        let bogus = engine
+            .execute("/ip hotspot user add name=voucher2 bogus-attr=xyz", "admin")
+            .unwrap_err();
+        assert!(bogus.contains("unknown property 'bogus-attr'"), "{bogus}");
+        // Valid add still works and only valid rows were stored.
+        engine
+            .execute(
+                "/ip hotspot user add name=voucher2 password=secret limit-uptime=1h",
+                "admin",
+            )
+            .unwrap();
+        let names: Vec<String> = engine
+            .backend()
+            .list_generic(hotspot::HS_USERS)
+            .iter()
+            .filter_map(|u| u.get("name").cloned())
+            .collect();
+        assert_eq!(names, vec!["voucher1".to_string(), "voucher2".to_string()]);
+    }
+
+    #[test]
+    fn hotspot_user_set_rejects_rename_to_duplicate_empty_and_unknown_property() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/ip hotspot user add name=alice password=secret", "admin")
+            .unwrap();
+        engine
+            .execute("/ip hotspot user add name=bob password=secret", "admin")
+            .unwrap();
+        let bob_id = engine
+            .backend()
+            .list_generic(hotspot::HS_USERS)
+            .iter()
+            .find(|u| u.get("name").map(String::as_str) == Some("bob"))
+            .and_then(|u| u.get(".id").cloned())
+            .unwrap();
+        let dup = engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} name=alice"),
+                "admin",
+            )
+            .unwrap_err();
+        assert!(dup.contains("already exists"), "{dup}");
+        let empty = engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} name="),
+                "admin",
+            )
+            .unwrap_err();
+        assert!(empty.contains("missing parameter 'name'"), "{empty}");
+        let bogus = engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} bogus-attr=xyz"),
+                "admin",
+            )
+            .unwrap_err();
+        assert!(bogus.contains("unknown property 'bogus-attr'"), "{bogus}");
+        // Renaming to a fresh name and keeping the same name both still work.
+        engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} name=bobby"),
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                &format!("/ip hotspot user set numbers={bob_id} name=bobby disabled=yes"),
+                "admin",
+            )
+            .unwrap();
     }
 
     #[test]
