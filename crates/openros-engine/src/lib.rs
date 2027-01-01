@@ -1723,6 +1723,68 @@ impl<B: SystemBackend> Engine<B> {
         })
     }
 
+    /// Attach live RouterOS queue counters (`bytes`, `packets`, `dropped`, `rate`,
+    /// `packet-rate`, `queued-bytes`, `queued-packets`, plus `total-*` for simple queues)
+    /// to print rows so CLI `print stats`, the ROS API and REST all expose the same fields
+    /// WinBox already shows. Counters come from `openros_qos::read_tc_class_stats` (tc HTB
+    /// classes + nft simple-queue counters); on the mock backend or before tc is applied
+    /// they are present as zeroes rather than missing, matching RouterOS. Only the print
+    /// copy is annotated -- stored config and `/export` never carry counters.
+    fn inject_queue_stats(&self, path: &str, rows: &mut [BTreeMap<String, String>]) {
+        let stats = if self.backend.backend_name() == "mock" || rows.is_empty() {
+            BTreeMap::new()
+        } else {
+            let names: Vec<String> = self
+                .backend
+                .list_interfaces()
+                .iter()
+                .map(|i| i.name.clone())
+                .collect();
+            openros_qos::read_tc_class_stats(&names)
+        };
+        for (idx, row) in rows.iter_mut().enumerate() {
+            if path == "queue/simple" {
+                let (cid_down, cid_up) = openros_qos::simple_queue_class_ids(idx);
+                let up = stats.get(&cid_up).cloned().unwrap_or_default();
+                let down = stats.get(&cid_down).cloned().unwrap_or_default();
+                // RouterOS composite counters are upload/download; `total-*` only counts
+                // traffic matched by a total limit, which this backend does not implement,
+                // so it stays 0 exactly as RouterOS reports without total-max-limit.
+                let pair = |a: u64, b: u64| format!("{a}/{b}");
+                row.insert("bytes".into(), pair(up.bytes, down.bytes));
+                row.insert("total-bytes".into(), "0".into());
+                row.insert("packets".into(), pair(up.packets, down.packets));
+                row.insert("total-packets".into(), "0".into());
+                row.insert("dropped".into(), pair(up.dropped, down.dropped));
+                row.insert("total-dropped".into(), "0".into());
+                row.insert("rate".into(), pair(up.rate_bps, down.rate_bps));
+                row.insert("total-rate".into(), "0".into());
+                row.insert("packet-rate".into(), pair(up.packet_rate, down.packet_rate));
+                row.insert("total-packet-rate".into(), "0".into());
+                row.insert(
+                    "queued-bytes".into(),
+                    pair(up.queued_bytes, down.queued_bytes),
+                );
+                row.insert("total-queued-bytes".into(), "0".into());
+                row.insert(
+                    "queued-packets".into(),
+                    pair(up.queued_packets, down.queued_packets),
+                );
+                row.insert("total-queued-packets".into(), "0".into());
+            } else {
+                let cid = openros_qos::tree_queue_class_id(idx);
+                let st = stats.get(&cid).cloned().unwrap_or_default();
+                row.insert("bytes".into(), st.bytes.to_string());
+                row.insert("packets".into(), st.packets.to_string());
+                row.insert("dropped".into(), st.dropped.to_string());
+                row.insert("rate".into(), st.rate_bps.to_string());
+                row.insert("packet-rate".into(), st.packet_rate.to_string());
+                row.insert("queued-bytes".into(), st.queued_bytes.to_string());
+                row.insert("queued-packets".into(), st.queued_packets.to_string());
+            }
+        }
+    }
+
     fn dispatch_schema_menu(
         &mut self,
         path: &str,
@@ -10556,7 +10618,10 @@ impl<B: SystemBackend> Engine<B> {
             // ---- Generic RouterOS tables for all remaining menus in MENUS ----
             (path, "print") => {
                 let has_sensitive = self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
-                let rows = self.backend.list_generic(path);
+                let mut rows = self.backend.list_generic(path);
+                if matches!(path, "queue/simple" | "queue/tree") {
+                    self.inject_queue_stats(path, &mut rows);
+                }
                 let mut lines = vec![format!("Flags: X - DISABLED (/{path})")];
                 for (i, r) in rows.iter().enumerate() {
                     let flag = if r.get("disabled").map(String::as_str) == Some("yes") {
@@ -17070,6 +17135,66 @@ mod tests {
             openros_qos::simple_queue_upload_fwmark(0)
         );
         assert!(nft.contains(&expected), "missing {expected} in nft output");
+    }
+
+    #[test]
+    fn queue_print_exposes_routeros_stats_counters() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/queue simple add name=client target=192.168.88.10/32 max-limit=2M/2M",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/queue tree add name=tree1 parent=global packet-mark=mark1 max-limit=2M",
+                "admin",
+            )
+            .unwrap();
+        let out = engine
+            .execute("/queue simple print stats", "admin")
+            .unwrap();
+        assert_eq!(out.rows.len(), 1);
+        let r = &out.rows[0];
+        // Mock backend has no tc dataplane: counters present as zero, never missing.
+        for (k, v) in [
+            ("bytes", "0/0"),
+            ("packets", "0/0"),
+            ("dropped", "0/0"),
+            ("rate", "0/0"),
+            ("packet-rate", "0/0"),
+            ("queued-bytes", "0/0"),
+            ("queued-packets", "0/0"),
+            ("total-bytes", "0"),
+            ("total-packets", "0"),
+            ("total-dropped", "0"),
+            ("total-rate", "0"),
+            ("total-packet-rate", "0"),
+            ("total-queued-bytes", "0"),
+            ("total-queued-packets", "0"),
+        ] {
+            assert_eq!(r.get(k).map(String::as_str), Some(v), "missing {k}");
+            assert!(out.text.contains(&format!("{k}={v}")), "text missing {k}");
+        }
+        let out = engine.execute("/queue tree print stats", "admin").unwrap();
+        assert_eq!(out.rows.len(), 1);
+        let r = &out.rows[0];
+        for k in [
+            "bytes",
+            "packets",
+            "dropped",
+            "rate",
+            "packet-rate",
+            "queued-bytes",
+            "queued-packets",
+        ] {
+            assert_eq!(r.get(k).map(String::as_str), Some("0"), "missing {k}");
+        }
+        // Counters are read-only runtime state: they must not leak into /export.
+        let exported = engine.export_all();
+        assert!(!exported.contains("queued-bytes"), "export leaked counters");
+        assert!(!exported.contains("total-bytes"), "export leaked counters");
     }
 
     #[test]
