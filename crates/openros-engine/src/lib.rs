@@ -9963,6 +9963,23 @@ impl<B: SystemBackend> Engine<B> {
                 let pools = self.backend.list_pools();
                 let mut updates = kv.clone();
                 updates.remove("numbers");
+                if let Some(name) = updates.get("name").cloned() {
+                    let name = name.trim().to_string();
+                    if name.is_empty() {
+                        return Err("profile name cannot be empty".into());
+                    }
+                    if targets.len() > 1
+                        || rows.iter().any(|r| {
+                            r.get("name").map(String::as_str) == Some(name.as_str())
+                                && !r
+                                    .get(".id")
+                                    .is_some_and(|id| targets.iter().any(|t| t == id))
+                        })
+                    {
+                        return Err(format!("PPP profile '{name}' already exists"));
+                    }
+                    updates.insert("name".into(), name);
+                }
                 for key in ["local-address", "remote-address"] {
                     if let Some(val) = updates.get(key).cloned() {
                         if val.eq_ignore_ascii_case("none") {
@@ -18943,6 +18960,42 @@ mod tests {
             .unwrap();
         let rows = engine.backend().list_generic("ppp/secret");
         assert_eq!(rows[0].get("service").map(String::as_str), Some("l2tp"));
+    }
+
+    #[test]
+    fn ppp_profile_set_rejects_empty_and_duplicate_name() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/ppp profile add name=profile1", "admin")
+            .unwrap();
+        engine
+            .execute("/ppp profile add name=profile2", "admin")
+            .unwrap();
+        let rows = engine.backend().list_generic("ppp/profile");
+        let idx = rows
+            .iter()
+            .position(|r| r.get("name").map(String::as_str) == Some("profile2"))
+            .unwrap();
+
+        let err = engine
+            .execute(&format!("/ppp profile set {idx} name=profile1"), "admin")
+            .unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        let err = engine
+            .execute(&format!("/ppp profile set {idx} name="), "admin")
+            .unwrap_err();
+        assert!(err.contains("cannot be empty"), "{err}");
+        let rows = engine.backend().list_generic("ppp/profile");
+        assert_eq!(rows[idx].get("name").map(String::as_str), Some("profile2"));
+
+        engine
+            .execute(&format!("/ppp profile set {idx} name=profile2"), "admin")
+            .unwrap();
+        engine
+            .execute(&format!("/ppp profile set {idx} name=profile3"), "admin")
+            .unwrap();
+        let rows = engine.backend().list_generic("ppp/profile");
+        assert_eq!(rows[idx].get("name").map(String::as_str), Some("profile3"));
     }
 
     #[test]
