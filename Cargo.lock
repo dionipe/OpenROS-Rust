@@ -699,6 +699,7 @@ dependencies = [
 name = "openros-engine"
 version = "0.8.15"
 dependencies = [
+ "libc",
  "openros-auth",
  "openros-backup",
  "openros-daemons",
