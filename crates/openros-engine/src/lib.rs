@@ -133,6 +133,7 @@ impl<B: SystemBackend> Engine<B> {
 
     /// Create an engine backed by a persistent [`ConfigStore`], restoring saved state if present.
     pub fn with_store(mut backend: B, store: ConfigStore) -> Result<Self, String> {
+        openros_firewall::names::use_store(store.path().with_extension("names"));
         let restored = if let Some(saved) = store.load()? {
             backend.restore(saved)?;
             true
@@ -243,6 +244,7 @@ impl<B: SystemBackend> Engine<B> {
         mut fields: BTreeMap<String, String>,
     ) -> Result<String, String> {
         validate_generic_fields(table, &fields)?;
+        check_firewall_names(table, &fields)?;
         if table == "user" {
             let uname = fields.get("name").cloned().unwrap_or_default();
             protect_user_credentials(&uname, &mut fields);
@@ -268,6 +270,7 @@ impl<B: SystemBackend> Engine<B> {
         mut fields: BTreeMap<String, String>,
     ) -> Result<(), String> {
         validate_generic_fields(table, &fields)?;
+        check_firewall_names(table, &fields)?;
         if table == "user" {
             let disabling = fields.get("disabled").map(String::as_str) == Some("yes");
             let demoting = fields
@@ -15341,16 +15344,14 @@ fn check_firewall_names(menu_path: &str, kv: &BTreeMap<String, String>) -> Resul
         p if p.starts_with("ip/firewall/") || v6 => &["src-address", "dst-address"],
         _ => return Ok(()),
     };
-    for key in keys {
-        let Some(value) = kv.get(*key) else {
-            continue;
-        };
-        let name = value.trim().trim_start_matches('!');
-        if openros_firewall::names::is_host_name(name) {
-            openros_firewall::names::resolve(name, v6)?;
-        }
-    }
-    Ok(())
+    let wanted = keys
+        .iter()
+        .filter_map(|key| kv.get(*key))
+        .map(|value| value.trim().trim_start_matches('!'))
+        .filter(|name| openros_firewall::names::is_host_name(name))
+        .map(str::to_string)
+        .collect();
+    openros_firewall::names::check(&wanted, v6)
 }
 
 /// Whether an IPv6 firewall row is left out of the kernel until its host name resolves.
@@ -16916,6 +16917,15 @@ mod tests {
                 ]),
             )
             .unwrap();
+        let fields = BTreeMap::from([("dst-address".to_string(), "nowhere.invalid".to_string())]);
+        let err = engine
+            .add_generic_entry("ipv6/firewall/filter", fields.clone())
+            .unwrap_err();
+        assert!(err.starts_with("host name does not resolve"), "{err}");
+        let err = engine
+            .set_generic_entry("ip/firewall/filter", "*1", fields)
+            .unwrap_err();
+        assert!(err.starts_with("host name does not resolve"), "{err}");
         openros_firewall::render_nftables(&engine.backend().snapshot()).unwrap();
         let out = engine
             .execute("/ipv6 firewall filter print", "admin")

@@ -1618,6 +1618,42 @@ pub fn run_unified_daemon(
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
     rt.block_on(async move {
+        // Once a minute, install what firewall host names resolve to by now. A task of its own:
+        // a slow DNS server must not hold up the reconciler.
+        {
+            let shared_names = Arc::clone(&shared);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let Ok(found) =
+                        tokio::task::spawn_blocking(openros_firewall::names::retry).await
+                    else {
+                        continue;
+                    };
+                    if found.is_empty() {
+                        continue;
+                    }
+                    let mut g = shared_names.engine.lock().expect("engine mutex poisoned");
+                    let snap = g.backend().snapshot();
+                    match openros_firewall::apply_nftables_resilient(&snap) {
+                        Ok((_, warnings)) => {
+                            for w in warnings {
+                                g.record_log("firewall,warning", w);
+                            }
+                            g.record_log(
+                                "firewall,info",
+                                format!("firewall reloaded, now resolves: {}", found.join(", ")),
+                            );
+                        }
+                        Err(e) => g.record_log(
+                            "firewall,error",
+                            format!("failed to reload firewall after a name resolved: {e}"),
+                        ),
+                    }
+                }
+            });
+        }
+
         // 1. Background state & /ip service listener reconciler (WinBox, www, www-ssl, api, api-ssl, ssh)
         {
             let shared_rec = Arc::clone(&shared);
@@ -1650,32 +1686,6 @@ pub fn run_unified_daemon(
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     tick = tick.wrapping_add(1);
-                    // Once a minute, install firewall rules whose host name resolves by now.
-                    if tick.is_multiple_of(240)
-                        && let Ok(found) = tokio::task::spawn_blocking(
-                            openros_firewall::names::retry_pending,
-                        )
-                        .await
-                        && !found.is_empty()
-                    {
-                        let mut g = shared_rec.engine.lock().expect("engine mutex poisoned");
-                        let snap = g.backend().snapshot();
-                        match openros_firewall::apply_nftables_resilient(&snap) {
-                            Ok((_, warnings)) => {
-                                for w in warnings {
-                                    g.record_log("firewall,warning", w);
-                                }
-                                g.record_log(
-                                    "firewall,info",
-                                    format!("firewall reloaded, now resolves: {}", found.join(", ")),
-                                );
-                            }
-                            Err(e) => g.record_log(
-                                "firewall,error",
-                                format!("failed to reload firewall after a name resolved: {e}"),
-                            ),
-                        }
-                    }
                     // Warn early (once per ~5 minutes) when MemAvailable drops below max(16 MiB, 10% RAM)
                     if tick.is_multiple_of(240)
                         && let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")

@@ -980,10 +980,47 @@ pub fn render_nftables_resilient(state: &StateSnapshot) -> Result<(String, Vec<S
     render_nftables_inner(state, true)
 }
 
+/// Every host name the enabled rules and address lists refer to.
+fn host_names(state: &StateSnapshot) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    let mut add = |value: &str| {
+        let value = value.trim().trim_start_matches('!').trim();
+        if names::is_host_name(value) {
+            found.insert(value.to_string());
+        }
+    };
+    for rule in state.firewall_rules.iter().filter(|r| !r.disabled) {
+        for key in ["src-address", "dst-address"] {
+            rule.params.get(key).into_iter().for_each(|v| add(v));
+        }
+    }
+    for entry in state.address_lists.iter().filter(|e| !e.disabled) {
+        add(&entry.address);
+    }
+    for (table, rows) in &state.generic_tables {
+        if !table.starts_with("ipv6/firewall/") {
+            continue;
+        }
+        for row in rows {
+            if matches!(
+                row.get("disabled").map(String::as_str),
+                Some("yes" | "true")
+            ) {
+                continue;
+            }
+            for key in ["src-address", "dst-address", "address"] {
+                row.get(key).into_iter().for_each(|v| add(v));
+            }
+        }
+    }
+    found
+}
+
 fn render_nftables_inner(
     state: &StateSnapshot,
     skip_invalid: bool,
 ) -> Result<(String, Vec<String>), String> {
+    names::prefetch(&host_names(state));
     let mut warnings: Vec<String> = Vec::new();
     let mut sets: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for entry in &state.address_lists {
@@ -3528,6 +3565,31 @@ mod tests {
         assert!(names::is_pending("!nowhere.invalid", false));
         assert!(names::is_pending("nowhere.invalid", true));
         assert!(!names::is_pending("localhost", false));
-        assert!(!names::retry_pending().contains(&"nowhere.invalid".to_string()));
+        assert!(!names::retry().contains(&"nowhere.invalid".to_string()));
+    }
+
+    #[test]
+    fn saved_addresses_keep_a_rule_in_force_while_dns_does_not_answer() {
+        let path = std::env::temp_dir().join(format!("openros-{}.names", std::process::id()));
+        std::fs::write(&path, "saved.invalid 192.0.2.9 192.0.2.10\n").unwrap();
+        names::use_store(path.clone());
+        let mut snap = MockBackend::new().snapshot();
+        snap.firewall_rules = vec![FirewallRuleRecord {
+            id: "*1".into(),
+            table: "filter".into(),
+            chain: "input".into(),
+            action: "drop".into(),
+            params: BTreeMap::from([("src-address".to_string(), "!saved.invalid".to_string())]),
+            disabled: false,
+            comment: String::new(),
+        }];
+        let (nft, warnings) = render_nftables_resilient(&snap).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(
+            nft.contains("ip saddr != { 192.0.2.10, 192.0.2.9 } counter drop")
+                || nft.contains("ip saddr != { 192.0.2.9, 192.0.2.10 } counter drop"),
+            "{nft}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }
