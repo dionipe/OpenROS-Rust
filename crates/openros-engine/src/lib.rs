@@ -742,7 +742,7 @@ impl<B: SystemBackend> Engine<B> {
             return false;
         }
         if let Some(state) = self.safe_mode.take() {
-            let _ = self.backend.restore(state.snapshot);
+            let _ = self.restore_safe_mode_snapshot(&state.owner, state.snapshot);
             self.resync_all_services();
             self.bump_revision();
             let _ = self.persist_if_enabled();
@@ -753,6 +753,25 @@ impl<B: SystemBackend> Engine<B> {
             return true;
         }
         false
+    }
+
+    /// Restore what Safe Mode saved. A holder without `policy` could not have changed the
+    /// policy-protected tables, so rolling back must not revert what others changed there.
+    fn restore_safe_mode_snapshot(
+        &mut self,
+        owner: &str,
+        mut snapshot: openros_sys::StateSnapshot,
+    ) -> Result<(), String> {
+        if !self.actor_has_policy(owner, openros_auth::Policy::Policy) {
+            let current = self.backend.snapshot().generic_tables;
+            snapshot
+                .generic_tables
+                .retain(|table, _| !table_needs_policy(table));
+            snapshot
+                .generic_tables
+                .extend(current.into_iter().filter(|(t, _)| table_needs_policy(t)));
+        }
+        self.backend.restore(snapshot)
     }
 
     pub fn undo_len(&self) -> usize {
@@ -982,14 +1001,12 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 let current = self.backend.snapshot();
                 if let Some(entry) = self.history.peek_undo() {
-                    let touches_users = entry.snapshot.generic_tables.get("user")
-                        != current.generic_tables.get("user")
-                        || entry.snapshot.generic_tables.get("user/group")
-                            != current.generic_tables.get("user/group");
-                    if touches_users && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+                    if policy_tables_differ(&entry.snapshot, &current)
+                        && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
                     {
                         return Err(
-                            "not enough permissions (requires policy to undo user changes)".into(),
+                            "not enough permissions (requires policy to undo user or container changes)"
+                                .into(),
                         );
                     }
                 }
@@ -1009,14 +1026,12 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 let current = self.backend.snapshot();
                 if let Some(entry) = self.history.peek_redo() {
-                    let touches_users = entry.snapshot.generic_tables.get("user")
-                        != current.generic_tables.get("user")
-                        || entry.snapshot.generic_tables.get("user/group")
-                            != current.generic_tables.get("user/group");
-                    if touches_users && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
+                    if policy_tables_differ(&entry.snapshot, &current)
+                        && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
                     {
                         return Err(
-                            "not enough permissions (requires policy to redo user changes)".into(),
+                            "not enough permissions (requires policy to redo user or container changes)"
+                                .into(),
                         );
                     }
                 }
@@ -8859,7 +8874,7 @@ impl<B: SystemBackend> Engine<B> {
                     ));
                 }
                 let state = self.safe_mode.take().ok_or("Safe Mode is not active")?;
-                self.backend.restore(state.snapshot)?;
+                self.restore_safe_mode_snapshot(&state.owner, state.snapshot)?;
                 self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
@@ -16340,6 +16355,26 @@ fn validate_chap_secrets_field(key: &str, val: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Tables whose rows only an account with the `policy` permission may change.
+fn table_needs_policy(table: &str) -> bool {
+    match table {
+        "user/active" => false,
+        "user" | "container" => true,
+        _ => table.starts_with("user/") || table.starts_with("container/"),
+    }
+}
+
+/// Whether restoring one snapshot over the other would change a policy-protected table.
+fn policy_tables_differ(a: &openros_sys::StateSnapshot, b: &openros_sys::StateSnapshot) -> bool {
+    let rows = |s: &openros_sys::StateSnapshot, t: &str| {
+        s.generic_tables.get(t).cloned().unwrap_or_default()
+    };
+    a.generic_tables
+        .keys()
+        .chain(b.generic_tables.keys())
+        .any(|t| table_needs_policy(t) && rows(a, t) != rows(b, t))
+}
+
 /// Returns true if `key` legitimately accepts multi-line text (scripts, notes, PEM certs, raw configs).
 pub fn is_multiline_allowed_key(key: &str) -> bool {
     matches!(
@@ -16953,6 +16988,129 @@ mod tests {
         assert!(!engine.safe_mode_active());
         assert_eq!(engine.identity(), "lab-rust");
         assert_eq!(engine.backend().list_addresses().len(), 0);
+    }
+
+    #[test]
+    fn safe_mode_rollback_by_write_user_keeps_account_changes() {
+        let mut engine = Engine::new(MockBackend::new());
+        for line in [
+            "/user add name=noc group=write password=Noc-pass-1",
+            "/user add name=ops group=full password=Ops-pass-1",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+        let disabled = |e: &Engine<MockBackend>| {
+            e.backend()
+                .list_generic("user")
+                .into_iter()
+                .find(|r| r.get("name").map(String::as_str) == Some("ops"))
+                .and_then(|r| r.get("disabled").cloned())
+        };
+        for by_disconnect in [false, true] {
+            engine.execute("safe-mode take", "noc").unwrap();
+            let id = engine
+                .backend()
+                .list_generic("user")
+                .into_iter()
+                .find(|r| r.get("name").map(String::as_str) == Some("ops"))
+                .and_then(|r| r.get(".id").cloned())
+                .unwrap();
+            // The user windows of WebFig and WinBox write through this path.
+            let patch = BTreeMap::from([("disabled".to_string(), "yes".to_string())]);
+            engine.set_generic_entry("user", &id, patch).unwrap();
+            if by_disconnect {
+                assert!(engine.rollback_safe_mode_if_owner("noc"));
+            } else {
+                engine.execute("safe-mode rollback", "noc").unwrap();
+            }
+            assert_eq!(disabled(&engine).as_deref(), Some("yes"));
+        }
+    }
+
+    /// An engine with a `write` account and one SSH key, and the key's row id.
+    fn engine_with_ssh_key() -> (Engine<MockBackend>, String) {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/user add name=noc group=write password=Noc-pass-1",
+                "admin",
+            )
+            .unwrap();
+        let key = BTreeMap::from([
+            ("name".to_string(), "old-laptop".to_string()),
+            ("user".to_string(), "admin".to_string()),
+            ("key".to_string(), "ssh-ed25519 AAAA".to_string()),
+        ]);
+        let id = engine.add_generic_entry("user/ssh-keys", key).unwrap();
+        (engine, id)
+    }
+
+    fn rows_in(engine: &Engine<MockBackend>, table: &str) -> usize {
+        engine.backend().list_generic(table).len()
+    }
+
+    #[test]
+    fn safe_mode_rollback_by_write_user_keeps_protected_tables() {
+        for by_disconnect in [false, true] {
+            let (mut engine, key) = engine_with_ssh_key();
+            engine.execute("safe-mode take", "noc").unwrap();
+            engine
+                .execute("/ip pool add name=p1 ranges=10.9.0.2-10.9.0.9", "noc")
+                .unwrap();
+            // The user windows of WebFig and WinBox write through these paths.
+            engine.remove_generic_entry("user/ssh-keys", &key).unwrap();
+            let noc = engine
+                .backend()
+                .list_generic("user")
+                .into_iter()
+                .find(|r| r.get("name").map(String::as_str) == Some("noc"))
+                .and_then(|r| r.get(".id").cloned())
+                .unwrap();
+            let off = BTreeMap::from([("disabled".to_string(), "yes".to_string())]);
+            engine.set_generic_entry("user", &noc, off).unwrap();
+            // A table that the saved state does not have at all.
+            let env = BTreeMap::from([("name".to_string(), "e1".to_string())]);
+            engine.add_generic_entry("container/envs", env).unwrap();
+            if by_disconnect {
+                assert!(engine.rollback_safe_mode_if_owner("noc"));
+            } else {
+                engine.execute("safe-mode rollback", "admin").unwrap();
+            }
+            assert_eq!(rows_in(&engine, "user/ssh-keys"), 0);
+            assert_eq!(rows_in(&engine, "container/envs"), 1);
+            assert!(engine.backend().list_generic("user").iter().any(|r| {
+                r.get("name").map(String::as_str) == Some("noc")
+                    && r.get("disabled").map(String::as_str) == Some("yes")
+            }));
+            // Everything else is restored as before.
+            assert_eq!(rows_in(&engine, "ip/pool"), 0);
+        }
+    }
+
+    #[test]
+    fn write_user_cannot_undo_or_redo_protected_tables() {
+        let (mut engine, key) = engine_with_ssh_key();
+        let pool = "/ip pool add name=p1 ranges=10.9.0.2-10.9.0.9";
+        engine.execute(pool, "noc").unwrap();
+        engine.remove_generic_entry("user/ssh-keys", &key).unwrap();
+        let denied = engine.execute("/undo", "noc").unwrap_err();
+        assert!(denied.contains("requires policy"), "{denied}");
+        assert_eq!(rows_in(&engine, "user/ssh-keys"), 0);
+
+        // The same for redo: the key is removed after `noc` undid a change of its own.
+        let (mut engine, key) = engine_with_ssh_key();
+        engine.execute(pool, "noc").unwrap();
+        engine.execute("/undo", "noc").unwrap();
+        engine.remove_generic_entry("user/ssh-keys", &key).unwrap();
+        let denied = engine.execute("/redo", "noc").unwrap_err();
+        assert!(denied.contains("requires policy"), "{denied}");
+        assert_eq!(rows_in(&engine, "user/ssh-keys"), 0);
+
+        // An ordinary change can still be undone by the `write` account.
+        engine
+            .execute(pool.replace("p1", "p2").as_str(), "noc")
+            .unwrap();
+        engine.execute("/undo", "noc").unwrap();
     }
 
     #[test]
