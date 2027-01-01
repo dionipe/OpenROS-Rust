@@ -1076,16 +1076,12 @@ fn install_ssh_authorized_keys(keys: &[String]) {
         return;
     }
     let content = format!("{}\n", keys.join("\n"));
-    for dir in [
-        "/rw/etc/openros",
-        "/root/.ssh",
-        "/run/openros-ssh/admin/.ssh",
-    ] {
+    // The per-account files under /run/openros-ssh are written by the daemon's SSH sync.
+    for dir in ["/rw/etc/openros", "/root/.ssh"] {
         let _ = fs::create_dir_all(dir);
     }
     let _ = fs::write("/rw/etc/openros/authorized_keys", &content);
     let _ = fs::write("/root/.ssh/authorized_keys", &content);
-    let _ = fs::write("/run/openros-ssh/admin/.ssh/authorized_keys", &content);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1094,19 +1090,6 @@ fn install_ssh_authorized_keys(keys: &[String]) {
             "/root/.ssh/authorized_keys",
             fs::Permissions::from_mode(0o600),
         );
-        let _ = fs::set_permissions("/run/openros-ssh", fs::Permissions::from_mode(0o755));
-        let _ = fs::set_permissions("/run/openros-ssh/admin", fs::Permissions::from_mode(0o755));
-        let _ = fs::set_permissions(
-            "/run/openros-ssh/admin/.ssh",
-            fs::Permissions::from_mode(0o700),
-        );
-        let _ = fs::set_permissions(
-            "/run/openros-ssh/admin/.ssh/authorized_keys",
-            fs::Permissions::from_mode(0o600),
-        );
-        let _ = Command::new("chown")
-            .args(["-R", "1000:1000", "/run/openros-ssh/admin"])
-            .status();
     }
 }
 

@@ -1157,18 +1157,46 @@ fn ssh_user_keys(name: &str, saved: &[String], rows: &[BTreeMap<String, String>]
     keys
 }
 
-/// Write an account's `authorized_keys`, or remove the file when it has no key left.
+/// Make `path` a directory that only `owner` can write, without following a link. Anything else
+/// found there is replaced. The parent must not be writable by other accounts.
+#[cfg(unix)]
+fn take_ssh_dir(path: &Path, owner: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_file(path);
+        std::fs::create_dir(path)?;
+    }
+    std::os::unix::fs::lchown(path, Some(owner), Some(owner))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+/// Write an account's `authorized_keys`, or remove the file when it has no key left. The file is
+/// always a new one moved into place, so nothing that was there before is written through.
 fn write_authorized_keys(path: &Path, keys: &[String]) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_dir_all(path);
+    }
     if keys.is_empty() {
         let _ = std::fs::remove_file(path);
         return;
     }
-    let _ = std::fs::write(path, format!("{}\n", keys.join("\n")));
+    let new = path.with_extension("new");
+    let _ = std::fs::remove_file(&new);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let Ok(mut file) = options.open(&new) else {
+        return;
+    };
+    let content = format!("{}\n", keys.join("\n"));
+    if std::io::Write::write_all(&mut file, content.as_bytes()).is_err() {
+        return;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o644));
     }
+    let _ = std::fs::rename(&new, path);
 }
 
 fn sync_ssh_passwd(
@@ -1251,18 +1279,12 @@ fn sync_ssh_passwd(
 
         let home_dir = format!("/run/openros-ssh/{name}");
         let ssh_dir = format!("{home_dir}/.ssh");
-        let _ = std::fs::create_dir_all(&ssh_dir);
-        write_authorized_keys(Path::new(&format!("{ssh_dir}/authorized_keys")), &user_keys);
+        // Root owns what it writes here, so the account cannot redirect those writes.
         #[cfg(unix)]
+        if take_ssh_dir(Path::new(&home_dir), 0).is_ok()
+            && take_ssh_dir(Path::new(&ssh_dir), 0).is_ok()
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o755));
-            let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
-            let _ = std::process::Command::new("chown")
-                .args(["-R", &format!("{uid}:1000"), &home_dir])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            write_authorized_keys(Path::new(&format!("{ssh_dir}/authorized_keys")), &user_keys);
         }
         let h = ssh_passwd_hash_for_user(u);
         // OR-38: Store password hashes in /etc/shadow (0600), never in world-readable /etc/passwd.
@@ -3364,6 +3386,47 @@ impl CliSession for IpcCliSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_key_files_are_not_written_through_links() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = std::env::temp_dir().join(format!("openros-sshdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = dir.join("other");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(other.join("authorized_keys"), "theirs\n").unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let ssh = home.join(".ssh");
+        let ak = ssh.join("authorized_keys");
+        let write = |keys: &[String]| {
+            take_ssh_dir(&home, uid).unwrap();
+            take_ssh_dir(&ssh, uid).unwrap();
+            write_authorized_keys(&ak, keys);
+        };
+        let keys = ["mine".to_string()];
+        let untouched = || {
+            let text = std::fs::read_to_string(other.join("authorized_keys")).unwrap();
+            assert_eq!(text, "theirs\n");
+        };
+
+        // `.ssh` is a link to another account's folder.
+        symlink(&other, &ssh).unwrap();
+        write(&keys);
+        untouched();
+        assert!(std::fs::symlink_metadata(&ssh).unwrap().is_dir());
+        // The key file is a link, and then the account has no key left.
+        for keys in [&keys[..], &[]] {
+            let _ = std::fs::remove_file(&ak);
+            symlink(other.join("authorized_keys"), &ak).unwrap();
+            write(keys);
+            untouched();
+            assert_eq!(ak.exists(), !keys.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn removed_ssh_keys_stop_being_accepted() {
