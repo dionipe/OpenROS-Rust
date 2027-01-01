@@ -26,6 +26,10 @@ pub enum ScriptVal {
     Bool(bool),
     Array(Vec<ScriptVal>),
     Nothing,
+    /// RouterOS `nil`: returned by `:find` (and `:pick`) when nothing matches.
+    /// Distinct from `nothing` (declared-but-unset variable): `[:typeof $x]`
+    /// reports "nil" for this and "nothing" for `Nothing`.
+    Nil,
 }
 
 impl ScriptVal {
@@ -35,7 +39,7 @@ impl ScriptVal {
             Self::Int(n) => n.to_string(),
             Self::Bool(b) => if *b { "true" } else { "false" }.into(),
             Self::Array(items) => items.iter().map(Self::as_str).collect::<Vec<_>>().join(";"),
-            Self::Nothing => String::new(),
+            Self::Nothing | Self::Nil => String::new(),
         }
     }
 
@@ -57,10 +61,12 @@ impl ScriptVal {
             Self::Int(n) => *n != 0,
             Self::Str(s) => !s.is_empty() && s != "false" && s != "no" && s != "0",
             Self::Array(a) => !a.is_empty(),
-            Self::Nothing => false,
+            Self::Nothing | Self::Nil => false,
         }
     }
 }
+
+const MAX_EXPR_DEPTH: usize = 64;
 
 /// Persistent + local script execution environment.
 #[derive(Debug, Default)]
@@ -68,6 +74,7 @@ pub struct ScriptVm {
     pub globals: BTreeMap<String, ScriptVal>,
     pub output: Vec<String>,
     steps: usize,
+    expr_depth: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -351,6 +358,23 @@ impl ScriptVm {
         engine: &mut Engine<B>,
         actor: &str,
     ) -> Result<ScriptVal, String> {
+        // OR-37: Bound expression recursion depth to prevent stack overflow from user input.
+        if self.expr_depth >= MAX_EXPR_DEPTH {
+            return Err("expression nesting depth limit exceeded".into());
+        }
+        self.expr_depth += 1;
+        let res = self.eval_expr_inner(raw, locals, engine, actor);
+        self.expr_depth -= 1;
+        res
+    }
+
+    fn eval_expr_inner<B: SystemBackend>(
+        &mut self,
+        raw: &str,
+        locals: &mut BTreeMap<String, ScriptVal>,
+        engine: &mut Engine<B>,
+        actor: &str,
+    ) -> Result<ScriptVal, String> {
         let s = raw.trim();
         if s.is_empty() {
             return Ok(ScriptVal::Nothing);
@@ -415,13 +439,13 @@ impl ScriptVm {
         actor: &str,
     ) -> Result<ScriptVal, String> {
         let trimmed = inner.trim();
-        // [H-13] Built-in RouterOS script helper functions: :len, :typeof, :pick
+        // [H-13] Built-in RouterOS script helper functions: :len, :typeof, :pick, :find
         if let Some(arg) = trimmed.strip_prefix(":len ") {
             let v = self.eval_expr(arg.trim(), locals, engine, actor)?;
             let n = match v {
                 ScriptVal::Array(a) => a.len(),
                 ScriptVal::Str(s) => s.chars().count(),
-                ScriptVal::Nothing => 0,
+                ScriptVal::Nothing | ScriptVal::Nil => 0,
                 other => other.as_str().chars().count(),
             };
             return Ok(ScriptVal::Int(n as i64));
@@ -434,28 +458,12 @@ impl ScriptVm {
                 ScriptVal::Str(_) => "str",
                 ScriptVal::Array(_) => "array",
                 ScriptVal::Nothing => "nothing",
+                ScriptVal::Nil => "nil",
             };
             return Ok(ScriptVal::Str(t.to_string()));
         }
         if let Some(rest) = trimmed.strip_prefix(":pick ") {
-            let mut toks = Vec::new();
-            let mut cur = String::new();
-            let mut in_q = false;
-            for ch in rest.chars() {
-                if ch == '"' {
-                    in_q = !in_q;
-                    cur.push(ch);
-                } else if ch.is_whitespace() && !in_q {
-                    if !cur.is_empty() {
-                        toks.push(std::mem::take(&mut cur));
-                    }
-                } else {
-                    cur.push(ch);
-                }
-            }
-            if !cur.is_empty() {
-                toks.push(cur);
-            }
+            let toks = split_script_args(rest);
             if toks.len() < 2 {
                 return Err("usage: [:pick <str|array> <start> [end]]".into());
             }
@@ -494,6 +502,47 @@ impl ScriptVm {
                     }
                 }
             };
+        }
+        if let Some(rest) = trimmed.strip_prefix(":find ") {
+            // RouterOS `:find <haystack> <needle> [start]`: 0-based index of
+            // the first match strictly AFTER `start` (default -1, i.e. from
+            // the beginning), or `nil` when there is no match. Works on
+            // strings (substring) and arrays (element equality).
+            let toks = split_script_args(rest);
+            if toks.len() < 2 || toks.len() > 3 {
+                return Err("usage: [:find <str|array> <needle> [start]]".into());
+            }
+            let haystack = self.eval_expr(&toks[0], locals, engine, actor)?;
+            let needle = self.eval_expr(&toks[1], locals, engine, actor)?;
+            let start = if toks.len() == 3 {
+                self.eval_expr(&toks[2], locals, engine, actor)?.as_i64()?
+            } else {
+                -1
+            };
+            let from = (start + 1).max(0) as usize;
+            let found = match &haystack {
+                ScriptVal::Array(items) => items
+                    .iter()
+                    .enumerate()
+                    .skip(from)
+                    .find(|(_, item)| **item == needle)
+                    .map(|(i, _)| i),
+                other => {
+                    let hay: Vec<char> = other.as_str().chars().collect();
+                    let ndl: Vec<char> = needle.as_str().chars().collect();
+                    if ndl.is_empty() {
+                        (from <= hay.len()).then_some(from)
+                    } else if from + ndl.len() > hay.len() {
+                        None
+                    } else {
+                        (from..=hay.len() - ndl.len()).find(|&i| hay[i..i + ndl.len()] == ndl[..])
+                    }
+                }
+            };
+            return Ok(match found {
+                Some(i) => ScriptVal::Int(i as i64),
+                None => ScriptVal::Nil,
+            });
         }
         // Support `[/system identity get name]`
         if let Some((menu_part, field)) = trimmed.split_once(" get ") {
@@ -577,6 +626,38 @@ impl ScriptVm {
         let out = engine.execute(&expanded, actor)?;
         Ok(ScriptVal::Str(out.text.trim().to_string()))
     }
+}
+
+/// Split builtin arguments on whitespace, keeping quoted strings and
+/// nested `[]`/`{}`/`()` groups (array literals, command substitutions)
+/// intact as single tokens.
+fn split_script_args(rest: &str) -> Vec<String> {
+    let mut toks = Vec::new();
+    let mut cur = String::new();
+    let mut in_q = false;
+    let mut depth = 0i32;
+    for ch in rest.chars() {
+        if ch == '"' {
+            in_q = !in_q;
+            cur.push(ch);
+        } else if !in_q && matches!(ch, '[' | '{' | '(') {
+            depth += 1;
+            cur.push(ch);
+        } else if !in_q && matches!(ch, ']' | '}' | ')') {
+            depth -= 1;
+            cur.push(ch);
+        } else if ch.is_whitespace() && !in_q && depth <= 0 {
+            if !cur.is_empty() {
+                toks.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        toks.push(cur);
+    }
+    toks
 }
 
 fn script_pattern_matches(haystack: &str, pattern: &str) -> bool {
@@ -667,6 +748,10 @@ impl ScriptVm {
                         depth -= 1;
                     }
                     i += 1;
+                }
+                // OR-37: Check balanced `]` before slicing so unterminated `[` never panics.
+                if depth != 0 || i <= start {
+                    return Err("unterminated '[' in command substitution".into());
                 }
                 let sub = &cmd[start..i - 1];
                 let val = self.eval_command_sub(sub, locals, engine, actor)?;
@@ -770,14 +855,8 @@ pub fn execute_cli_line<B: SystemBackend>(
             }
         }
         let raw_name = file_arg.ok_or("usage: /import <file.rsc> [dry-run=yes]")?;
-        let path = {
-            let p = std::path::PathBuf::from(&raw_name);
-            if p.is_absolute() && p.exists() {
-                p
-            } else {
-                engine.files_dir().join(&raw_name)
-            }
-        };
+        // OR-39: Strictly confine `/import` to `engine.files_dir()` (reject absolute paths & `..`).
+        let path = openros_engine::resolve_confined_file_path(engine.files_dir(), &raw_name)?;
         let source = std::fs::read_to_string(&path)
             .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
         let saved_ctx = engine.context().to_vec();
@@ -1245,5 +1324,35 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, vec!["5", "num", "bcd"]);
+    }
+    #[test]
+    fn script_builtin_find_string_and_array() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        let mut vm = ScriptVm::new();
+        let out = vm
+            .eval(
+                ":put [:find \"abcdef\" \"cd\"]; \
+                 :put [:typeof [:find \"abcdef\" \"zz\"]]; \
+                 :put [:find \"abcabc\" \"bc\" 2]; \
+                 :put [:find \"abcabc\" \"bc\" 1]; \
+                 :put [:find \"abc\" \"\"]; \
+                 :put [:typeof [:find \"abc\" \"a\" 5]]; \
+                 :put [:find {1;2;3} 2]; \
+                 :put [:typeof [:find {1;2;3} 9]]; \
+                 :local s \"hello world\"; :put [:find $s \"world\"]; \
+                 :put [:typeof [:find $s \"mars\"]]",
+                &mut engine,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec!["2", "nil", "4", "4", "0", "nil", "1", "nil", "6", "nil"]
+        );
+        // Wrong argument count is a usage error, like :pick.
+        let err = vm
+            .eval(":put [:find \"abc\"]", &mut engine, "admin")
+            .unwrap_err();
+        assert!(err.contains("usage: [:find"), "{err}");
     }
 }
