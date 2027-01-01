@@ -15,6 +15,7 @@ use openros_sys::{FirewallRuleRecord, StateSnapshot};
 
 pub mod cgnat;
 pub mod conntrack;
+pub mod names;
 
 /// Encode an address-list name into a safe nftables set identifier (`addr_<hex>`).
 pub fn address_list_set_name(list_name: &str) -> Result<String, String> {
@@ -106,6 +107,17 @@ fn validate_ipv4_or_cidr_or_range(raw: &str) -> Result<String, String> {
     }
     let ip = Ipv4Addr::from_str(raw).map_err(|_| format!("invalid IPv4 address '{raw}'"))?;
     Ok(ip.to_string())
+}
+
+/// An IPv4 address, prefix, range, or the addresses of a host name.
+fn ipv4_match(raw: &str) -> Result<String, String> {
+    validate_ipv4_or_cidr_or_range(raw).or_else(|e| {
+        if names::is_host_name(raw) {
+            names::resolve(raw, false)
+        } else {
+            Err(e)
+        }
+    })
 }
 
 fn resolve_protocol(raw: &str) -> Result<(bool, String, Option<&'static str>), String> {
@@ -607,13 +619,13 @@ fn compile_rule_expr(
 
     if let Some(src) = rule.params.get("src-address") {
         let (neg, val) = split_negation(src);
-        let clean = validate_ipv4_or_cidr_or_range(val)?;
+        let clean = ipv4_match(val)?;
         let op = if neg { "!= " } else { "" };
         terms.push(format!("ip saddr {op}{clean}"));
     }
     if let Some(dst) = rule.params.get("dst-address") {
         let (neg, val) = split_negation(dst);
-        let clean = validate_ipv4_or_cidr_or_range(val)?;
+        let clean = ipv4_match(val)?;
         let op = if neg { "!= " } else { "" };
         terms.push(format!("ip daddr {op}{clean}"));
     }
@@ -989,9 +1001,10 @@ fn render_nftables_inner(
             }
             Err(e) => return Err(e),
         };
-        let elem = match validate_ipv4_or_cidr_or_range(&entry.address) {
-            Ok(el) => el,
-            Err(e) if skip_invalid => {
+        let elem = match ipv4_match(&entry.address) {
+            // Several addresses come back as `{ a, b }`.
+            Ok(el) => el.trim_matches(['{', '}', ' ']).to_string(),
+            Err(e) if skip_invalid || e.starts_with(names::UNRESOLVED) => {
                 warnings.push(format!(
                     "skipped invalid address-list entry '{}' ({}): {e}",
                     entry.list, entry.address
@@ -1141,10 +1154,12 @@ fn render_nftables_inner(
         {
             match compile_rule_expr(rule, state, &defined_sets) {
                 Ok(expr) => out.push_str(&format!("    {expr}\n")),
-                Err(e) if skip_invalid => warnings.push(format!(
-                    "skipped invalid {} {} rule '{}': {e}",
-                    rule.table, rule.chain, rule.id
-                )),
+                Err(e) if skip_invalid || e.starts_with(names::UNRESOLVED) => {
+                    warnings.push(format!(
+                        "skipped invalid {} {} rule '{}': {e}",
+                        rule.table, rule.chain, rule.id
+                    ))
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1163,10 +1178,12 @@ fn render_nftables_inner(
         {
             match compile_rule_expr(rule, state, &defined_sets) {
                 Ok(expr) => out.push_str(&format!("    {expr}\n")),
-                Err(e) if skip_invalid => warnings.push(format!(
-                    "skipped invalid {} {} rule '{}': {e}",
-                    rule.table, rule.chain, rule.id
-                )),
+                Err(e) if skip_invalid || e.starts_with(names::UNRESOLVED) => {
+                    warnings.push(format!(
+                        "skipped invalid {} {} rule '{}': {e}",
+                        rule.table, rule.chain, rule.id
+                    ))
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1303,10 +1320,9 @@ fn render_nftables_inner(
         {
             match compile_rule_expr(rule, state, &defined_sets) {
                 Ok(expr) => out.push_str(&format!("    {expr}\n")),
-                Err(e) if skip_invalid => warnings.push(format!(
-                    "skipped invalid nat {} rule '{}': {e}",
-                    rule.chain, rule.id
-                )),
+                Err(e) if skip_invalid || e.starts_with(names::UNRESOLVED) => warnings.push(
+                    format!("skipped invalid nat {} rule '{}': {e}", rule.chain, rule.id),
+                ),
                 Err(e) => return Err(e),
             }
         }
@@ -1324,10 +1340,9 @@ fn render_nftables_inner(
         {
             match compile_rule_expr(rule, state, &defined_sets) {
                 Ok(expr) => out.push_str(&format!("    {expr}\n")),
-                Err(e) if skip_invalid => warnings.push(format!(
-                    "skipped invalid nat {} rule '{}': {e}",
-                    rule.chain, rule.id
-                )),
+                Err(e) if skip_invalid || e.starts_with(names::UNRESOLVED) => warnings.push(
+                    format!("skipped invalid nat {} rule '{}': {e}", rule.chain, rule.id),
+                ),
                 Err(e) => return Err(e),
             }
         }
@@ -1359,7 +1374,17 @@ fn render_nftables_inner(
                 }
                 if let (Some(list), Some(addr)) = (r.get("list"), r.get("address")) {
                     let set_id = format!("v6_{}", address_list_set_name(list)?);
-                    sets6.entry(set_id).or_default().push(addr.clone());
+                    let elems = sets6.entry(set_id).or_default();
+                    if !names::is_host_name(addr) {
+                        elems.push(addr.clone());
+                        continue;
+                    }
+                    match names::resolve(addr, true) {
+                        Ok(found) => elems.push(found.trim_matches(['{', '}', ' ']).to_string()),
+                        Err(e) => warnings.push(format!(
+                            "skipped IPv6 address-list entry '{list}' ({addr}): {e}"
+                        )),
+                    }
                 }
             }
         }
@@ -1540,10 +1565,20 @@ fn render_nftables_inner(
                         }
                         if let Some(src) = r.get("src-address").filter(|s| !s.is_empty()) {
                             let (neg, v) = split_negation(src);
+                            let v = if names::is_host_name(v) {
+                                names::resolve(v, true)?
+                            } else {
+                                v.to_string()
+                            };
                             terms.push(format!("ip6 saddr {}{v}", if neg { "!= " } else { "" }));
                         }
                         if let Some(dst) = r.get("dst-address").filter(|s| !s.is_empty()) {
                             let (neg, v) = split_negation(dst);
+                            let v = if names::is_host_name(v) {
+                                names::resolve(v, true)?
+                            } else {
+                                v.to_string()
+                            };
                             terms.push(format!("ip6 daddr {}{v}", if neg { "!= " } else { "" }));
                         }
                         if let Some(sal) = r.get("src-address-list").filter(|s| !s.is_empty()) {
@@ -1614,7 +1649,7 @@ fn render_nftables_inner(
                     })();
                     match compiled {
                         Ok(line) => out.push_str(&format!("    {line}\n")),
-                        Err(e) if skip_invalid => {
+                        Err(e) if skip_invalid || e.starts_with(names::UNRESOLVED) => {
                             let id = r.get(".id").map(String::as_str).unwrap_or("?");
                             warnings.push(format!(
                                 "skipped invalid {tbl_key} {ros_ch} rule '{id}': {e}"
@@ -3443,5 +3478,56 @@ mod tests {
         );
         // An unknown value must fail loudly, not silently become port-unreachable.
         assert!(render(Some("banana")).is_err());
+    }
+
+    #[test]
+    fn a_name_that_does_not_resolve_leaves_only_its_own_rule_out() {
+        let mut snap = MockBackend::new().snapshot();
+        let rule = |id: &str, src: &str| FirewallRuleRecord {
+            id: id.into(),
+            table: "filter".into(),
+            chain: "input".into(),
+            action: "drop".into(),
+            params: BTreeMap::from([("src-address".to_string(), src.to_string())]),
+            disabled: false,
+            comment: String::new(),
+        };
+        snap.firewall_rules = vec![
+            rule("*1", "192.0.2.1"),
+            rule("*2", "nowhere.invalid"),
+            rule("*3", "localhost"),
+        ];
+        let row = |id: &str, src: &str| -> BTreeMap<String, String> {
+            [
+                (".id", id),
+                ("chain", "input"),
+                ("action", "drop"),
+                ("src-address", src),
+            ]
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+        };
+        snap.generic_tables.insert(
+            "ipv6/firewall/filter".into(),
+            vec![row("*A", "nowhere.invalid"), row("*B", "2001:db8::1")],
+        );
+
+        // The strict form does not fail either: other changes must stay possible.
+        for (nft, warnings) in [
+            render_nftables_resilient(&snap).unwrap(),
+            (render_nftables(&snap).unwrap(), Vec::new()),
+        ] {
+            let first = nft.find("ip saddr 192.0.2.1 counter drop").unwrap();
+            let last = nft.find("ip saddr 127.0.0.1 counter drop").unwrap();
+            assert!(first < last, "{nft}");
+            assert!(nft.contains("ip6 saddr 2001:db8::1 counter drop"), "{nft}");
+            assert!(!nft.contains("nowhere"), "{nft}");
+            assert!(warnings.is_empty() || warnings.len() == 2, "{warnings:?}");
+        }
+        assert!(names::is_pending("!nowhere.invalid", false));
+        assert!(names::is_pending("nowhere.invalid", true));
+        assert!(!names::is_pending("localhost", false));
+        assert!(!names::retry_pending().contains(&"nowhere.invalid".to_string()));
     }
 }

@@ -1650,6 +1650,32 @@ pub fn run_unified_daemon(
                 loop {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                     tick = tick.wrapping_add(1);
+                    // Once a minute, install firewall rules whose host name resolves by now.
+                    if tick.is_multiple_of(240)
+                        && let Ok(found) = tokio::task::spawn_blocking(
+                            openros_firewall::names::retry_pending,
+                        )
+                        .await
+                        && !found.is_empty()
+                    {
+                        let mut g = shared_rec.engine.lock().expect("engine mutex poisoned");
+                        let snap = g.backend().snapshot();
+                        match openros_firewall::apply_nftables_resilient(&snap) {
+                            Ok((_, warnings)) => {
+                                for w in warnings {
+                                    g.record_log("firewall,warning", w);
+                                }
+                                g.record_log(
+                                    "firewall,info",
+                                    format!("firewall reloaded, now resolves: {}", found.join(", ")),
+                                );
+                            }
+                            Err(e) => g.record_log(
+                                "firewall,error",
+                                format!("failed to reload firewall after a name resolved: {e}"),
+                            ),
+                        }
+                    }
                     // Warn early (once per ~5 minutes) when MemAvailable drops below max(16 MiB, 10% RAM)
                     if tick.is_multiple_of(240)
                         && let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo")
