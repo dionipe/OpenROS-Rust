@@ -183,14 +183,16 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
         }
     }
     if use_radius && rad_servers.is_empty() {
-        let um_secret = tables
+        // OR-63: Never fall back to a hardcoded public RADIUS/CoA secret.
+        if let Some(um_secret) = tables
             .get(crate::user_manager::UM_ROUTERS)
             .and_then(|v| v.first())
             .and_then(|r| r.get("shared-secret"))
             .cloned()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "openros-radius-secret".into());
-        rad_servers.push(("127.0.0.1".into(), um_secret, 1812, 1813));
+            .filter(|s| !s.trim().is_empty())
+        {
+            rad_servers.push(("127.0.0.1".into(), um_secret, 1812, 1813));
+        }
     }
     let radius_active = use_radius;
 
@@ -388,11 +390,11 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
                 "server={addr},{sec},auth-port={ap},acct-port={cp},req-limit=50,fail-timeout=0,max-fail=10,weight=1\n"
             ));
         }
-        // [T-08] Only open DAE/CoA UDP:3799 when an explicit non-empty secret is configured
+        // [T-08] & OR-63: Only open DAE/CoA UDP:3799 on loopback when an explicit non-empty secret is configured
         if let Some((_, sec, _, _)) = rad_servers.first()
             && !sec.trim().is_empty()
         {
-            conf.push_str(&format!("dae-server=0.0.0.0:3799,{sec}\n"));
+            conf.push_str(&format!("dae-server=127.0.0.1:3799,{sec}\n"));
         }
         conf.push_str(&format!("acct-interim-interval={interim_secs}\n"));
         conf.push_str("verbose=1\n");
@@ -719,6 +721,17 @@ mod tests {
         aaa.insert("use-radius".into(), "yes".into());
         snap.generic_tables.insert("ppp/aaa".into(), vec![aaa]);
 
+        // OR-63: Without an explicit RADIUS secret, CoA/DAE must stay closed (no public default secret).
+        let conf_no_secret = render_accel_ppp_conf(&snap);
+        assert!(!conf_no_secret.contains("dae-server="));
+        assert!(!conf_no_secret.contains("openros-radius-secret"));
+
+        let mut rad = BTreeMap::new();
+        rad.insert("address".into(), "127.0.0.1".into());
+        rad.insert("secret".into(), "super-secret-coa".into());
+        rad.insert("service".into(), "ppp".into());
+        snap.generic_tables.insert("radius".into(), vec![rad]);
+
         let conf = render_accel_ppp_conf(&snap);
         assert!(conf.contains("ac-name=BRAS-ID-1"));
         assert!(conf.contains("service-name=isp-fiber"));
@@ -727,7 +740,7 @@ mod tests {
         assert!(conf.contains("gw-ip-address=100.64.0.1"));
         assert!(conf.contains("100.64.0.2-254,name=pppoe-pool"));
         assert!(conf.contains("radius\n"));
-        assert!(conf.contains("dae-server=0.0.0.0:3799"));
+        assert!(conf.contains("dae-server=127.0.0.1:3799,super-secret-coa"));
         assert!(conf.contains("vendor=Mikrotik") && conf.contains("attr=Mikrotik-Rate-Limit"));
         assert!(conf.contains("down-limiter=htb") && conf.contains("up-limiter=police"));
 

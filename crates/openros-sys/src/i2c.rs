@@ -1110,36 +1110,39 @@ fn drive_m2_pins(
     }
 }
 
+/// OR-64: Hard cap for M.2 power reset-pulse and settle delays so a huge value can never
+/// stall management or hang boot indefinitely.
+pub const MAX_M2_POWER_DELAY_MS: u64 = 5_000;
+
 fn apply_m2_power_state(cfg: &M2PowerConfig, power_on: bool) -> Result<M2PowerReport, String> {
     let addr = cfg.validate()?;
     let mut steps = Vec::new();
+    let reset_pulse_ms = cfg.reset_pulse_ms.min(MAX_M2_POWER_DELAY_MS);
+    let settle_ms = cfg.settle_ms.min(MAX_M2_POWER_DELAY_MS);
 
-    if power_on && cfg.reset_pulse_ms > 0 {
+    if power_on && reset_pulse_ms > 0 {
         drive_m2_pins(cfg, addr, false, &mut steps)?;
-        std::thread::sleep(Duration::from_millis(cfg.reset_pulse_ms));
+        std::thread::sleep(Duration::from_millis(reset_pulse_ms));
         steps.push(M2PowerStep {
             action: "reset-pulse".into(),
             register: None,
             before: None,
             after: None,
-            detail: format!(
-                "held power off for {} ms before asserting power on",
-                cfg.reset_pulse_ms
-            ),
+            detail: format!("held power off for {reset_pulse_ms} ms before asserting power on"),
         });
     }
 
     drive_m2_pins(cfg, addr, power_on, &mut steps)?;
 
     let pci_rescan_status = if power_on {
-        if cfg.settle_ms > 0 {
-            std::thread::sleep(Duration::from_millis(cfg.settle_ms));
+        if settle_ms > 0 {
+            std::thread::sleep(Duration::from_millis(settle_ms));
             steps.push(M2PowerStep {
                 action: "settle".into(),
                 register: None,
                 before: None,
                 after: None,
-                detail: format!("waited {} ms for M.2 modem rails to settle", cfg.settle_ms),
+                detail: format!("waited {settle_ms} ms for M.2 modem rails to settle"),
             });
         }
         if cfg.pci_rescan {
