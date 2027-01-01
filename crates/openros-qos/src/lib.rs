@@ -776,18 +776,17 @@ pub fn read_tc_class_stats(ifaces: &[String]) -> BTreeMap<u16, TcClassStats> {
     totals
 }
 
+type QueueCounters = (BTreeMap<u16, (u64, u64)>, BTreeMap<u16, (u64, u64)>);
+
 fn find_nft() -> Option<&'static str> {
-    for p in ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "nft"] {
-        if p == "nft" || std::path::Path::new(p).exists() {
-            return Some(p);
-        }
-    }
-    None
+    ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "nft"]
+        .into_iter()
+        .find(|&p| p == "nft" || std::path::Path::new(p).exists())
 }
 
 /// Returns `(upload_counters, download_counters)`, each mapping HTB class minor ->
 /// `(bytes, packets)`.
-fn read_nft_queue_counters() -> (BTreeMap<u16, (u64, u64)>, BTreeMap<u16, (u64, u64)>) {
+fn read_nft_queue_counters() -> QueueCounters {
     let mut up: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
     let mut down: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
     let Some(nft) = find_nft() else {
@@ -825,9 +824,7 @@ fn read_nft_queue_counters() -> (BTreeMap<u16, (u64, u64)>, BTreeMap<u16, (u64, 
 /// download rules carry `counter comment "sq-down-<hex cid>"`. Returns
 /// `(up, down)`, each `class minor -> (bytes, packets)`, summed across multiple targets of
 /// the same queue. Keying on the comment tag keeps user mangle rules out.
-fn parse_nft_queue_counters_text(
-    text: &str,
-) -> (BTreeMap<u16, (u64, u64)>, BTreeMap<u16, (u64, u64)>) {
+fn parse_nft_queue_counters_text(text: &str) -> QueueCounters {
     let mut up: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
     let mut down: BTreeMap<u16, (u64, u64)> = BTreeMap::new();
     for line in text.lines() {
