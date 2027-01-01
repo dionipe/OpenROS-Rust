@@ -1525,7 +1525,8 @@ fn install_default_firewall<B: SystemBackend>(
         }
         // The same protection for IPv6, whose link-local addresses answer on the WAN with no
         // configuration at all. ICMPv6 carries neighbor discovery, router advertisements and
-        // path MTU discovery. Forwarded traffic is left alone, as it is for IPv4.
+        // path MTU discovery. LAN devices with a routed IPv6 prefix have no NAT in front of them,
+        // so the forward chain refuses new connections from the WAN as well.
         if let Some(iface) = wan_iface.as_ref().filter(|_| wired_ports > 1) {
             let existing = engine.backend().list_generic("ipv6/firewall/filter");
             if existing
@@ -1539,17 +1540,18 @@ fn install_default_firewall<B: SystemBackend>(
                     "in-interface={iface} action=drop comment=\"defconf: drop all not coming from LAN\""
                 );
                 for rule in [
-                    "connection-state=established,related,untracked action=accept comment=\"defconf: accept established,related,untracked\"",
-                    "connection-state=invalid action=drop comment=\"defconf: drop invalid\"",
-                    "protocol=icmpv6 action=accept comment=\"defconf: accept ICMPv6\"",
-                    "in-interface=lo action=accept comment=\"defconf: accept loopback\"",
-                    "protocol=udp dst-port=546 src-address=fe80::/10 action=accept comment=\"defconf: accept DHCPv6 client\"",
-                    &drop_wan,
+                    "chain=input connection-state=established,related,untracked action=accept comment=\"defconf: accept established,related,untracked\"",
+                    "chain=input connection-state=invalid action=drop comment=\"defconf: drop invalid\"",
+                    "chain=input protocol=icmpv6 action=accept comment=\"defconf: accept ICMPv6\"",
+                    "chain=input in-interface=lo action=accept comment=\"defconf: accept loopback\"",
+                    "chain=input protocol=udp dst-port=546 src-address=fe80::/10 action=accept comment=\"defconf: accept DHCPv6 client\"",
+                    &format!("chain=input {drop_wan}"),
+                    "chain=forward connection-state=established,related,untracked action=accept comment=\"defconf: accept established,related,untracked\"",
+                    "chain=forward connection-state=invalid action=drop comment=\"defconf: drop invalid\"",
+                    "chain=forward protocol=icmpv6 action=accept comment=\"defconf: accept ICMPv6\"",
+                    &format!("chain=forward {drop_wan}"),
                 ] {
-                    match engine.execute(
-                        &format!("/ipv6 firewall filter add chain=input {rule}"),
-                        "boot",
-                    ) {
+                    match engine.execute(&format!("/ipv6 firewall filter add {rule}"), "boot") {
                         Ok(_) => installed += 1,
                         Err(e) => failure = Some(e),
                     }
@@ -1558,7 +1560,7 @@ fn install_default_firewall<B: SystemBackend>(
         }
         if installed > 0 {
             actions.push(format!(
-                "default-firewall: installed {installed} defconf input protection rule(s)"
+                "default-firewall: installed {installed} defconf protection rule(s)"
             ));
         }
         // Keep the marker until every rule is in place, so the next boot tries again.
@@ -1828,8 +1830,8 @@ users:
         let store = temp_store("ipv6");
         let mut engine = boot(&store, 2);
         let rules = filter6(&engine);
-        assert_eq!(rules.len(), 6, "{rules:?}");
-        assert_eq!(filter6(&boot(&store, 2)).len(), 6);
+        assert_eq!(rules.len(), 10, "{rules:?}");
+        assert_eq!(filter6(&boot(&store, 2)).len(), 10);
 
         let (nft, warnings) =
             openros_firewall::render_nftables_resilient(&engine.backend().snapshot()).unwrap();
@@ -1845,6 +1847,11 @@ users:
         ] {
             assert!(v6.contains(part), "{part}: {v6}");
         }
+        let forward = v6.split("chain forward {").nth(1).expect("forward chain");
+        let forward = forward.split("\n  }").next().unwrap_or("");
+        let accept = forward.find("ct state { established, related, untracked }");
+        let drop = forward.find("iifname \"ether1\" counter drop");
+        assert!(accept.is_some() && drop > accept, "{forward}");
 
         // Rules the administrator removed stay removed.
         while !filter6(&engine).is_empty() {
@@ -1918,10 +1925,10 @@ users:
             .execute("/system reset-configuration", "admin")
             .unwrap();
         assert_eq!(filter_rules(&engine), 5);
-        assert_eq!(filter6(&engine).len(), 6);
+        assert_eq!(filter6(&engine).len(), 10);
         assert!(!engine.default_firewall_pending());
         let rebooted = boot(&store, 2);
-        assert_eq!((filter_rules(&rebooted), filter6(&rebooted).len()), (5, 6));
+        assert_eq!((filter_rules(&rebooted), filter6(&rebooted).len()), (5, 10));
         let _ = std::fs::remove_file(&store);
     }
 
