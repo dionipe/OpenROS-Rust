@@ -4,8 +4,8 @@
 //! curl as stdout, so the file stays owned by the daemon.
 
 use std::fs::{self, File};
-use std::io;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 /// Numeric uid and gid of the downloader. Above the SSH account uids (1000 and up, counted per
@@ -30,6 +30,158 @@ pub(crate) fn command(program: &str) -> Command {
         cmd.uid(DOWNLOAD_ID).gid(DOWNLOAD_ID);
     }
     cmd
+}
+
+fn curl() -> Command {
+    let mut cmd = command(if Path::new("/usr/bin/curl").exists() {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    });
+    // Must come first: no `curlrc` is read.
+    cmd.arg("-q");
+    cmd
+}
+
+/// Run `cmd` with `input` on stdin and collect what it prints.
+fn output_with_input(cmd: &mut Command, input: &[u8]) -> io::Result<Output> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A child that gives up early closes the pipe; its status says why.
+        let _ = stdin.write_all(input);
+    }
+    child.wait_with_output()
+}
+
+/// A file only the downloader (and root) can read, removed when dropped.
+struct PrivateFile(PathBuf);
+
+impl PrivateFile {
+    fn new(content: &[u8]) -> io::Result<Self> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path =
+            std::env::temp_dir().join(format!("openros-private.{}.{nonce}", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path)?;
+        let guard = Self(path);
+        file.write_all(content)?;
+        #[cfg(unix)]
+        if running_as_root() {
+            std::os::unix::fs::fchown(&file, Some(DOWNLOAD_ID), Some(DOWNLOAD_ID))?;
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for PrivateFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// A `curl -K` line. The value is quoted so that it cannot add options.
+fn config_line(option: &str, value: &str) -> String {
+    let mut quoted = String::new();
+    for c in value.chars() {
+        match c {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            _ => quoted.push(c),
+        }
+    }
+    format!("{option} = \"{quoted}\"\n")
+}
+
+/// One message to hand to an SMTP server.
+pub struct Mail<'a> {
+    pub server: &'a str,
+    pub port: &'a str,
+    /// TLS from the first byte (`smtps`).
+    pub implicit_tls: bool,
+    /// Require STARTTLS before anything else, credentials included.
+    pub starttls: bool,
+    pub verify_certificate: bool,
+    pub from: &'a str,
+    pub recipients: &'a [&'a str],
+    /// Empty for no authentication.
+    pub user: &'a str,
+    pub password: &'a str,
+    /// Headers and body.
+    pub message: &'a [u8],
+}
+
+/// Send `mail` with an unprivileged curl. The credentials go through stdin, so they are
+/// neither in the process list nor on disk.
+pub fn send_mail(mail: &Mail) -> Result<(), String> {
+    let scheme = if mail.implicit_tls { "smtps" } else { "smtp" };
+    let message =
+        PrivateFile::new(mail.message).map_err(|e| format!("cannot prepare the message: {e}"))?;
+    let mut cmd = curl();
+    cmd.args(["-sS", "--connect-timeout", "15", "--max-time", "30"]);
+    cmd.arg("--proto").arg(format!("={scheme}"));
+    if mail.starttls {
+        cmd.arg("--ssl-reqd");
+    }
+    if !mail.verify_certificate {
+        cmd.arg("-k");
+    }
+    cmd.arg("--url")
+        .arg(format!("{scheme}://{}:{}", mail.server, mail.port));
+    cmd.arg("--mail-from").arg(mail.from);
+    for recipient in mail.recipients {
+        cmd.arg("--mail-rcpt").arg(recipient);
+    }
+    cmd.arg("--upload-file").arg(&message.0);
+    let mut config = String::new();
+    if !mail.user.is_empty() {
+        cmd.args(["-K", "-"]);
+        config = config_line("user", &format!("{}:{}", mail.user, mail.password));
+    }
+    let out = output_with_input(&mut cmd, config.as_bytes())
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// GET `url`, or POST `json` to it, over HTTPS only.
+pub fn fetch_https(url: &str, json: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    let mut cmd = curl();
+    cmd.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https"]);
+    cmd.args(["--max-time", "25", "-A", "OpenROS-Rust-Security/1.0"]);
+    if json.is_some() {
+        cmd.args([
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ]);
+    }
+    cmd.arg("--").arg(url);
+    let out = output_with_input(&mut cmd, json.unwrap_or_default())
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 /// Create an empty file at `path` that the downloader can reopen and write.
@@ -100,5 +252,19 @@ mod tests {
         assert_eq!(fs::read_to_string(&dst).unwrap(), seen);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_files_and_curl_config_values_stay_contained() {
+        let path = {
+            let file = PrivateFile::new(b"body").unwrap();
+            assert_eq!(fs::metadata(&file.0).unwrap().mode() & 0o777, 0o600);
+            file.0.clone()
+        };
+        assert!(!path.exists());
+        assert_eq!(
+            config_line("user", "a:b\"c\\d\noutput = x"),
+            "user = \"a:b\\\"c\\\\d\\noutput = x\"\n"
+        );
     }
 }

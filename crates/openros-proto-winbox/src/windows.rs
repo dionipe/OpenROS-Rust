@@ -15167,68 +15167,36 @@ pub(crate) fn handle_email<B: SystemBackend>(
             let subject = msg.get_text(0x04).unwrap_or_default();
             let body = msg.get_text(0x05).unwrap_or_default();
 
-            let scheme = if tls == "yes" { "smtps" } else { "smtp" };
-            let url = format!("{scheme}://{server}:{port}");
-            let mut args = vec![
-                "--silent".into(),
-                "--show-error".into(),
-                "--connect-timeout".into(),
-                "15".into(),
-                "--max-time".into(),
-                "30".into(),
-                "--url".into(),
-                url,
-                "--mail-from".into(),
-                from.clone(),
-            ];
-            for rcpt in to_list.iter().chain(cc_list.iter()) {
-                if !rcpt.trim().is_empty() {
-                    args.push("--mail-rcpt".into());
-                    args.push(rcpt.trim().to_string());
-                }
-            }
-            if matches!(tls, "start-tls" | "starttls") {
-                args.push("--ssl-reqd".into());
-            }
-            if !cert_verify {
-                args.push("-k".into());
-            }
-            if !user.is_empty() {
-                args.push("--user".into());
-                args.push(format!("{user}:{pass}"));
-            }
-            args.push("--upload-file".into());
-            args.push("-".into());
-
             let mut rfc5322 = format!("From: {from}\r\nTo: {}\r\n", to_list.join(", "));
             if !cc_list.is_empty() {
                 rfc5322.push_str(&format!("Cc: {}\r\n", cc_list.join(", ")));
             }
             rfc5322.push_str(&format!("Subject: {subject}\r\n\r\n{body}\r\n"));
 
-            let curl_bin = if std::path::Path::new("/usr/bin/curl").exists() {
-                "/usr/bin/curl"
-            } else {
-                "curl"
-            };
-            let send_res = std::process::Command::new(curl_bin)
-                .args(&args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        use std::io::Write;
-                        let _ = stdin.write_all(rfc5322.as_bytes());
-                    }
-                    child.wait_with_output()
-                });
+            let recipients: Vec<&str> = to_list
+                .iter()
+                .chain(cc_list.iter())
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .collect();
+            let port_text = port.to_string();
+            let send_res = openros_engine::send_mail(&openros_engine::Mail {
+                server: &server,
+                port: &port_text,
+                implicit_tls: tls == "yes",
+                starttls: matches!(tls, "start-tls" | "starttls"),
+                verify_certificate: cert_verify,
+                from: &from,
+                recipients: &recipients,
+                user: &user,
+                password: &pass,
+                message: rfc5322.as_bytes(),
+            });
 
             let mut g = engine.lock().expect("engine mutex poisoned");
             let mut updated = saved;
             match send_res {
-                Ok(out) if out.status.success() => {
+                Ok(()) => {
                     updated.insert("last-status".into(), "4".into()); // Succeeded
                     if let Ok(ip) = server.parse::<Ipv4Addr>() {
                         updated.insert("last-address".into(), ip.to_string());
@@ -15246,16 +15214,10 @@ pub(crate) fn handle_email<B: SystemBackend>(
                     );
                     base_reply(msg)
                 }
-                Ok(out) => {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(err) => {
                     updated.insert("last-status".into(), "3".into()); // Failed
                     let _ = g.set_generic_singleton(TABLE, updated);
                     error_reply(msg, ERR_FAILED, &format!("SMTP send failed: {err}"))
-                }
-                Err(e) => {
-                    updated.insert("last-status".into(), "3".into()); // Failed
-                    let _ = g.set_generic_singleton(TABLE, updated);
-                    error_reply(msg, ERR_FAILED, &format!("SMTP client failed: {e}"))
                 }
             }
         }

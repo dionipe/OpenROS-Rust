@@ -3848,42 +3848,8 @@ fn read_cached_cve_kev_report() -> JsonValue {
 }
 
 fn curl_json(url: &str, post_body: Option<&[u8]>) -> Result<JsonValue, String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    let mut cmd = Command::new("curl");
-    cmd.args([
-        "-fsSL",
-        "--max-time",
-        "25",
-        "-A",
-        "OpenROS-Rust-Security/1.0",
-    ]);
-    if post_body.is_some() {
-        cmd.args([
-            "-X",
-            "POST",
-            "-H",
-            "Content-Type: application/json",
-            "--data-binary",
-            "@-",
-        ]);
-        cmd.stdin(Stdio::piped());
-    }
-    cmd.arg(url).stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("curl spawn failed: {e}"))?;
-    if let Some(body) = post_body
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        let _ = stdin.write_all(body);
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("curl wait failed: {e}"))?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid JSON from {url}: {e}"))
+    let body = openros_engine::fetch_https(url, post_body)?;
+    serde_json::from_slice(&body).map_err(|e| format!("invalid JSON from {url}: {e}"))
 }
 
 fn run_live_cve_kev_scan() -> JsonValue {

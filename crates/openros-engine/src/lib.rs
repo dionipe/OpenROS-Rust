@@ -12,6 +12,7 @@ pub mod accel_ppp;
 pub mod cloud_init;
 pub mod container;
 mod downloader;
+pub use downloader::{Mail, fetch_https, send_mail};
 pub mod hotspot;
 pub mod packages;
 pub mod proxy_lb;
@@ -4646,46 +4647,20 @@ impl<B: SystemBackend> Engine<B> {
                 }
                 let mail_payload =
                     format!("From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{body}\r\n");
-                let tmp = "/run/openros-mail.eml";
-                let _ = std::fs::write(tmp, mail_payload);
-                let scheme = if tls_mode == "yes" { "smtps" } else { "smtp" };
-                let mut args = vec![
-                    "-sS".to_string(),
-                    "--connect-timeout".into(),
-                    "15".into(),
-                    "--max-time".into(),
-                    "30".into(),
-                    "--url".into(),
-                    format!("{scheme}://{server}:{port}"),
-                    "--mail-from".into(),
-                    from.into(),
-                    "--mail-rcpt".into(),
-                    to.into(),
-                ];
-                if tls_mode == "start-tls" {
+                send_mail(&Mail {
+                    server,
+                    port,
+                    implicit_tls: tls_mode == "yes",
                     // [R-03] Require STARTTLS before any AUTH credentials are sent
-                    args.push("--ssl-reqd".into());
-                }
-                if !cert_verify {
-                    args.push("-k".into());
-                }
-                if !user.is_empty() {
-                    args.push("--user".into());
-                    args.push(format!("{user}:{password}"));
-                }
-                args.push("--upload-file".into());
-                args.push(tmp.into());
-                let out = std::process::Command::new("curl")
-                    .args(&args)
-                    .output()
-                    .map_err(|e| format!("failed to send email: {e}"))?;
-                let _ = std::fs::remove_file(tmp);
-                if !out.status.success() {
-                    return Err(format!(
-                        "SMTP send failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
+                    starttls: tls_mode == "start-tls",
+                    verify_certificate: cert_verify,
+                    from,
+                    recipients: &[to],
+                    user,
+                    password,
+                    message: mail_payload.as_bytes(),
+                })
+                .map_err(|e| format!("SMTP send failed: {e}"))?;
                 Ok(CommandOutput::message(format!("E-mail sent to {to}.\n")))
             }
             ("tool/bandwidth-test", "run") => {
