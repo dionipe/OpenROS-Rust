@@ -44,6 +44,14 @@ pub fn mark_hash_u32(name: &str) -> u32 {
     if h == 0 { 1 } else { h }
 }
 
+fn mark_value(name: &str) -> u32 {
+    if name == "no-mark" {
+        0
+    } else {
+        mark_hash_u32(name)
+    }
+}
+
 fn custom_chain_id(table: &str, chain: &str) -> Result<String, String> {
     if chain.is_empty() || chain.len() > 64 {
         return Err(format!("invalid firewall chain name '{chain}'"));
@@ -584,7 +592,7 @@ fn compile_rule_expr(
     if let Some(cm) = rule.params.get("connection-mark") {
         let (neg, val) = split_negation(cm);
         let op = if neg { "!= " } else { "" };
-        terms.push(format!("ct mark {op}0x{:08x}", mark_hash_u32(val)));
+        terms.push(format!("ct mark {op}0x{:08x}", mark_value(val)));
     }
     if let Some(pm) = rule
         .params
@@ -593,7 +601,7 @@ fn compile_rule_expr(
     {
         let (neg, val) = split_negation(pm);
         let op = if neg { "!= " } else { "" };
-        terms.push(format!("meta mark {op}0x{:08x}", mark_hash_u32(val)));
+        terms.push(format!("meta mark {op}0x{:08x}", mark_value(val)));
     }
 
     terms.push("counter".into());
@@ -643,21 +651,21 @@ fn compile_rule_expr(
                 .params
                 .get("new-connection-mark")
                 .ok_or("mark-connection requires new-connection-mark")?;
-            format!("ct mark set 0x{:08x}", mark_hash_u32(m))
+            format!("ct mark set 0x{:08x}", mark_value(m))
         }
         ("mangle", "mark-packet") => {
             let m = rule
                 .params
                 .get("new-packet-mark")
                 .ok_or("mark-packet requires new-packet-mark")?;
-            format!("meta mark set 0x{:08x}", mark_hash_u32(m))
+            format!("meta mark set 0x{:08x}", mark_value(m))
         }
         ("mangle", "mark-routing") => {
             let m = rule
                 .params
                 .get("new-routing-mark")
                 .ok_or("mark-routing requires new-routing-mark")?;
-            format!("meta mark set 0x{:08x}", mark_hash_u32(m))
+            format!("meta mark set 0x{:08x}", mark_value(m))
         }
         ("mangle", "change-dscp") => {
             let dscp: u8 = rule
@@ -2484,6 +2492,73 @@ mod tests {
             out.contains("chain sq_stats")
                 && out.contains("ip daddr 192.168.44.2/32 counter comment \"sq-down-10\""),
             "{out}"
+        );
+    }
+
+    #[test]
+    fn no_mark_matches_and_clears_zero_mark() {
+        let mut backend = MockBackend::new();
+        let mut ft = BTreeMap::new();
+        ft.insert("connection-mark".into(), "no-mark".into());
+        backend
+            .add_firewall_rule(
+                "filter",
+                "forward".into(),
+                "fasttrack-connection".into(),
+                ft,
+                String::new(),
+            )
+            .unwrap();
+        let mut marked = BTreeMap::new();
+        marked.insert("packet-mark".into(), "!no-mark".into());
+        backend
+            .add_firewall_rule(
+                "filter",
+                "forward".into(),
+                "accept".into(),
+                marked,
+                String::new(),
+            )
+            .unwrap();
+        let mut clear = BTreeMap::new();
+        clear.insert("new-connection-mark".into(), "no-mark".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "prerouting".into(),
+                "mark-connection".into(),
+                clear,
+                String::new(),
+            )
+            .unwrap();
+        let mut named = BTreeMap::new();
+        named.insert("new-packet-mark".into(), "voip".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "prerouting".into(),
+                "mark-packet".into(),
+                named,
+                String::new(),
+            )
+            .unwrap();
+
+        let script = render_nftables(&backend.snapshot()).unwrap();
+        assert!(script.contains("ct mark 0x00000000 counter"), "{script}");
+        assert!(
+            script.contains("meta mark != 0x00000000 counter"),
+            "{script}"
+        );
+        assert!(
+            script.contains("counter ct mark set 0x00000000"),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "counter meta mark set 0x{:08x}",
+                mark_hash_u32("voip")
+            )),
+            "{script}"
         );
     }
 }
