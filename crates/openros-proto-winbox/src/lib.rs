@@ -9627,3 +9627,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
+
+#[cfg(test)]
+mod filter_rule_edit_tests {
+    use super::*;
+    use openros_sys::MockBackend;
+
+    #[test]
+    fn editing_a_filter_rule_in_winbox_keeps_its_prefix_and_action() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let mut session = SessionState::new("admin".into());
+        let request = |cmd: u32, id: Option<u32>| {
+            let mut msg = M2Message::new();
+            msg.add_u32_array(SYS_TO, vec![44, 81]);
+            msg.add_u32_array(SYS_FROM, vec![0, 1]);
+            msg.add_u32(SYS_CMD, cmd);
+            if let Some(id) = id {
+                msg.add_u32(STD_ID, id);
+            }
+            msg.add_string(0x2C5101, "in");
+            msg.add_string(0x2C5102, "if (dst in 10.0.0.0/8) { reject }");
+            msg
+        };
+        let compiled = || {
+            let tables = engine.lock().unwrap().backend().snapshot().generic_tables;
+            let cfg = openros_routing::routing_config_from_tables(&tables);
+            (cfg.filters[0].prefix.clone(), cfg.filters[0].action.clone())
+        };
+        let want = ("10.0.0.0/8".to_string(), "reject".to_string());
+
+        let added = dispatch_message(&mut session, &request(STD_ADD, None), &engine);
+        let id = added[0].get_u32(STD_ID).unwrap();
+        assert_eq!(compiled(), want);
+
+        dispatch_message(&mut session, &request(STD_SET, Some(id)), &engine);
+        assert_eq!(compiled(), want, "after an edit");
+    }
+}

@@ -794,7 +794,7 @@ fn parse_ros_filter_rule_fallback(
             }
         }
         // Extract first CIDR token if prefix was defaulted
-        if !row.contains_key("prefix") {
+        if row.get("prefix").is_none_or(|s| s.trim().is_empty()) {
             for tok in rule_txt.split(|c: char| {
                 c.is_whitespace() || matches!(c, '(' | ')' | '{' | '}' | ';' | ',')
             }) {
