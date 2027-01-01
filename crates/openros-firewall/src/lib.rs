@@ -1461,7 +1461,8 @@ fn render_nftables_inner(
                                     }
                                     "udp".to_string()
                                 }
-                                other => other.to_string(),
+                                other => resolve_protocol(other)
+                                    .map_or_else(|_| other.to_string(), |p| p.1),
                             };
                             terms
                                 .push(format!("meta l4proto {}{np}", if neg { "!= " } else { "" }));
@@ -2094,7 +2095,35 @@ pub fn emergency_fail_closed_ruleset() -> &'static str {
 /// instead of leaving the router with no firewall. Falls back to last-known-good or an
 /// emergency fail-closed ruleset if the script cannot be rendered or `nft` rejects it (OR-19).
 pub fn apply_nftables_resilient(state: &StateSnapshot) -> Result<(String, Vec<String>), String> {
-    apply_with_fallback(state, LAST_GOOD_NFT_PATH, run_nft_script)
+    apply_with_fallback(
+        state,
+        LAST_GOOD_NFT_PATH,
+        closed_while_repairing(run_nft_script, firewall_is_loaded),
+    )
+}
+
+/// Repairing a rejected script takes several runs of `nft`. If there is no firewall in the
+/// kernel yet (boot), load the emergency ruleset at the first rejection so that the router is
+/// not open in the meantime. A firewall that is already loaded stays as it is.
+fn closed_while_repairing(
+    run: impl Fn(&str) -> Result<(), String>,
+    loaded: impl Fn() -> bool,
+) -> impl Fn(&str) -> Result<(), String> {
+    let first_rejection = std::cell::Cell::new(true);
+    move |script| {
+        let result = run(script);
+        if result.is_err() && first_rejection.replace(false) && !loaded() {
+            let _ = run(emergency_fail_closed_ruleset());
+        }
+        result
+    }
+}
+
+fn firewall_is_loaded() -> bool {
+    std::process::Command::new("nft")
+        .args(["list", "table", "inet", "openros"])
+        .output()
+        .is_ok_and(|out| out.status.success())
 }
 
 /// Like [`apply_nftables_resilient`], but leaves the loaded ruleset alone when it fails.
@@ -2109,10 +2138,132 @@ fn apply_skipping_invalid(
     last_good_path: &str,
     run: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(String, Vec<String>), String> {
-    let (script, warnings) = render_nftables_resilient(state)?;
-    run(&script)?;
+    let (mut script, mut warnings) = render_nftables_resilient(state)?;
+    let mut repairs = 0;
+    while let Err(err) = run(&script) {
+        repairs += 1;
+        if repairs > MAX_NFT_REPAIRS || !repair_rejected_rules(&mut script, &err, &mut warnings) {
+            return Err(err);
+        }
+    }
     let _ = std::fs::write(last_good_path, &script);
     Ok((script, warnings))
+}
+
+/// How often a script that `nft` rejects is repaired before giving up on it.
+const MAX_NFT_REPAIRS: usize = 64;
+
+/// Rewrite the first rule line that `nft` named in `err`. A rule that only accepts, logs or
+/// translates a packet is left out. A rule that can stop a packet, directly or through a mark
+/// or an address list that later rules match, is never just left out: its chain is closed at
+/// that position instead. Returns false when nothing could be repaired.
+///
+/// Only the first error is used: after one rejected rule `nft` can also name valid ones.
+fn repair_rejected_rules(script: &mut String, err: &str, warnings: &mut Vec<String>) -> bool {
+    // A first error without a line number is not a rule: do not move on to the next one.
+    let Some(rejected) = err.lines().find(|l| l.contains(": Error:")).and_then(|l| {
+        l.trim_start_matches("nft validation failed: ")
+            .trim_start_matches("nft apply failed: ")
+            .strip_prefix("/dev/stdin:")?
+            .split(':')
+            .next()?
+            .parse::<usize>()
+            .ok()
+    }) else {
+        return false;
+    };
+    let mut chain = String::new();
+    let mut repaired = false;
+    let mut out = String::with_capacity(script.len());
+    for (index, line) in script.lines().enumerate() {
+        if let Some(name) = line.trim().strip_prefix("chain ") {
+            chain = name.trim_end_matches([' ', '{']).to_string();
+        }
+        let replacement = if rejected == index + 1 {
+            replace_rule(line.trim(), &chain, warnings)
+        } else {
+            None
+        };
+        match replacement {
+            Some(new) => {
+                repaired = true;
+                out.push_str("    ");
+                out.push_str(&new);
+            }
+            None => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    *script = out;
+    repaired
+}
+
+/// The replacement for one rejected rule line, or `None` if the line is not a rule or there
+/// is nothing stricter left to try.
+fn replace_rule(rule: &str, chain: &str, warnings: &mut Vec<String>) -> Option<String> {
+    // Quoted text (interface names, log prefixes, comments) is not part of the verdict.
+    let words: Vec<&str> = rule
+        .split('"')
+        .step_by(2)
+        .flat_map(str::split_whitespace)
+        .collect();
+    if !words.contains(&"counter") {
+        return None;
+    }
+    let (body, comment) = match rule.rfind(" comment \"") {
+        Some(at) => rule.split_at(at),
+        None => (rule, ""),
+    };
+    let what = format!("nft rejected a rule in chain {chain}{comment}");
+    let verdict = ["drop", "reject", "jump", "goto", "return"]
+        .iter()
+        .any(|verdict| words.contains(verdict));
+    // Later rules may stop packets by a mark or a list that this rule sets. The upload counting
+    // marks of simple queues are our own, and no rule depends on them to stop anything.
+    let feeds_other_rules = !comment.starts_with(" comment \"sq-up-")
+        && words
+            .windows(2)
+            .any(|w| w == ["mark", "set"] || (w[0] == "add" && w[1].starts_with('@')));
+    if !verdict && !feeds_other_rules {
+        let nat = if chain.contains("nat") {
+            ", so its traffic is no longer translated or exempted"
+        } else {
+            ""
+        };
+        warnings.push(format!("{what}: it was left out{nat}"));
+        return Some("# rule rejected by nft".into());
+    }
+    if words.contains(&"reject")
+        && let Some(at) = body.rfind(" reject")
+    {
+        warnings.push(format!("{what}: it now drops instead of rejecting"));
+        return Some(format!("{} drop{comment}", &body[..at]));
+    }
+    let family = if body.starts_with("meta nfproto ipv4 ") {
+        "meta nfproto ipv4 "
+    } else {
+        ""
+    };
+    // Raw chains run before connection tracking. Outside prerouting a closed raw chain would
+    // cut every packet the router sends, so that is left to the fallback ruleset.
+    if chain.contains("raw") && chain != "raw_prerouting" {
+        return None;
+    }
+    // Output and postrouting have no input interface, so loopback is matched both ways.
+    let loopback = "iifname != \"lo\" oifname != \"lo\" counter drop";
+    let closed = format!("{family}ct state != {{ established, related }} {loopback}");
+    let untracked = format!("{family}{loopback}");
+    let next = if body == untracked {
+        return None;
+    } else if body == closed || chain == "raw_prerouting" {
+        untracked
+    } else {
+        closed
+    };
+    warnings.push(format!(
+        "{what}: the chain now drops traffic at this position"
+    ));
+    Some(format!("{next}{comment}"))
 }
 
 fn apply_with_fallback(
@@ -2771,6 +2922,112 @@ mod tests {
             )),
             "{script}"
         );
+    }
+
+    #[test]
+    fn rules_rejected_by_nft_are_repaired_without_opening_the_chain() {
+        let mut state = MockBackend::new().snapshot();
+        let rule = |id: &str, chain: &str, action: &str, source: &str| {
+            BTreeMap::from([
+                (".id".to_string(), id.to_string()),
+                ("chain".to_string(), chain.to_string()),
+                ("action".to_string(), action.to_string()),
+                ("src-address".to_string(), source.to_string()),
+            ])
+        };
+        state.generic_tables.insert(
+            "ipv6/firewall/mangle".into(),
+            vec![
+                rule("*1", "forward", "accept", "10.0.0.1"),
+                rule("*2", "forward", "drop", "10.0.0.2"),
+                rule("*3", "forward", "accept", "2001:db8::1"),
+                rule("*4", "postrouting", "reject", "2001:db8::2"),
+            ],
+        );
+        // Stands in for nft: names one bad line per run.
+        let run = |script: &str| match script
+            .lines()
+            .position(|l| (l.contains("saddr 10.") || l.contains(" reject")) && !l.contains('#'))
+        {
+            // Like nft, also names a valid line after the bad one.
+            Some(i) => Err(format!(
+                "nft apply failed: /dev/stdin:{}:5-9: Error: no\n/dev/stdin:{}:5-9: Error: no",
+                i + 1,
+                script.lines().position(|l| l.contains("db8::1 ")).unwrap() + 1
+            )),
+            None => Ok(()),
+        };
+        let path = std::env::temp_dir().join(format!("openros-nft-repair-{}", std::process::id()));
+        let path = path.to_str().unwrap();
+        let (script, warnings) = apply_with_fallback(&state, path, run).unwrap();
+        let _ = std::fs::remove_file(path);
+
+        assert!(!script.contains("10.0.0."), "{script}");
+        assert!(
+            script.contains(
+                "ct state != { established, related } iifname != \"lo\" oifname != \"lo\" counter drop comment \"*2\""
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("saddr 2001:db8::1 counter accept"),
+            "{script}"
+        );
+        assert!(
+            script.contains("saddr 2001:db8::2 counter drop"),
+            "{script}"
+        );
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+    }
+
+    #[test]
+    fn rules_that_feed_other_rules_are_closed_and_loopback_stays() {
+        let repair = |chain: &str, rule: &str| {
+            replace_rule(rule, chain, &mut Vec::new()).unwrap_or_default()
+        };
+        let closed =
+            "ct state != { established, related } iifname != \"lo\" oifname != \"lo\" counter drop";
+        for rule in [
+            "counter meta mark set 0x00000001 comment \"*1\"",
+            "counter ct mark set 0x00000001 comment \"*1\"",
+            "counter add @addr_x { ip saddr } comment \"*1\"",
+        ] {
+            assert_eq!(
+                repair("mangle_output", rule),
+                format!("{closed} comment \"*1\"")
+            );
+        }
+        let queue = "counter meta mark set 0x71000011 comment \"sq-up-11\"";
+        assert_eq!(repair("mangle_prerouting", queue), "# rule rejected by nft");
+        // No closing rule for a raw chain that would cut what the router sends.
+        let mut warnings = Vec::new();
+        assert!(replace_rule("counter drop", "raw_output", &mut warnings).is_none());
+        // A first error that names no line must not move on to a later, possibly valid rule.
+        let mut script = String::from("chain input {\n    counter accept\n}\n");
+        let err = "nft apply failed: Error: no\n/dev/stdin:2:5-9: Error: no";
+        assert!(!repair_rejected_rules(&mut script, err, &mut warnings));
+    }
+
+    #[test]
+    fn emergency_ruleset_covers_the_repair_only_without_a_firewall() {
+        for loaded in [false, true] {
+            let runs = std::cell::RefCell::new(Vec::new());
+            let run = closed_while_repairing(
+                |script: &str| {
+                    runs.borrow_mut().push(script.to_string());
+                    Err("no".into())
+                },
+                || loaded,
+            );
+            let _ = run("first");
+            let _ = run("second");
+            let emergencies = runs
+                .borrow()
+                .iter()
+                .filter(|s| *s == emergency_fail_closed_ruleset())
+                .count();
+            assert_eq!(emergencies, usize::from(!loaded));
+        }
     }
 
     #[test]

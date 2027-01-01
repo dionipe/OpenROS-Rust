@@ -1761,9 +1761,15 @@ impl<B: SystemBackend> Engine<B> {
                                 openros_firewall::render_nftables_resilient(&now)
                             };
                             let warning = match applied {
-                                Ok(_) => format!(
-                                    "change applied, but invalid firewall entries are still skipped: {fw_err}"
-                                ),
+                                Ok((_, skipped)) => {
+                                    // Says which chains are now closed or lack a rule.
+                                    for w in skipped {
+                                        self.record_log("firewall,warning", w);
+                                    }
+                                    format!(
+                                        "change applied, but invalid firewall entries are still skipped: {fw_err}"
+                                    )
+                                }
                                 Err(err) => format!(
                                     "change saved but the firewall is NOT applied yet: {err}"
                                 ),
@@ -18671,6 +18677,8 @@ mod tests {
             .execute("/ip firewall filter remove numbers=0", "admin")
             .unwrap();
         assert!(out.text.contains("still skipped"), "{}", out.text);
+        let log = engine.execute("/log print", "admin").unwrap().text;
+        assert!(log.contains("skipped invalid nat"), "{log}");
         let out = engine
             .execute("/ip firewall nat remove numbers=0", "admin")
             .unwrap();
