@@ -2703,8 +2703,9 @@ fn sync_mosquitto_live(brokers: &[BTreeMap<String, String>]) {
         })
         .map(|b| parse_u32_field(b, "port", 1883))
         .unwrap_or(1883);
+    // OR-42: Bind local Mosquitto listener to loopback and disable anonymous access by default.
     let conf = format!(
-        "listener {local_port} 0.0.0.0\nallow_anonymous true\npersistence true\npersistence_location /rw/var/lib/mosquitto/\nlog_dest file /run/openros-iot-mosquitto.log\n"
+        "listener {local_port} 127.0.0.1\nallow_anonymous false\npersistence true\npersistence_location /rw/var/lib/mosquitto/\nlog_dest file /run/openros-iot-mosquitto.log\n"
     );
     let _ = fs::create_dir_all("/rw/etc/mosquitto");
     let _ = fs::create_dir_all("/rw/var/lib/mosquitto");

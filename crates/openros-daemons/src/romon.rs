@@ -1119,7 +1119,14 @@ fn spawn_iface_romon_rx(ifname: String, state: Arc<Mutex<RomonState>>) {
                     {
                         // Handle RoMON Ping Request (opcode=1) & Ping Reply (opcode=2) (`type=0x03`)
                         if let Some(ping) = decode_ping_payload(payload) {
-                            let own_id = state.lock().map(|s| s.effective_id()).unwrap_or([0u8; 6]);
+                            let (own_id, has_secrets) = state
+                                .lock()
+                                .map(|s| (s.effective_id(), !s.secrets.is_empty()))
+                                .unwrap_or(([0u8; 6], false));
+                            // OR-68: Refuse plaintext RoMON pings when secrets are configured.
+                            if has_secrets {
+                                continue;
+                            }
                             if ping.opcode == 1 && ping.dst_romon_id == own_id {
                                 if let Some(if_mac) = std::fs::read_to_string(format!(
                                     "/sys/class/net/{ifname}/address"
@@ -1150,13 +1157,25 @@ fn spawn_iface_romon_rx(ifname: String, state: Arc<Mutex<RomonState>>) {
                             let now = now_epoch();
                             let mut reply_info: Option<([u8; 6], String, u32)> = None;
                             if let Ok(mut s) = state.lock() {
-                                // Skip raw 0x05 keepalive frames when no RoMON secrets are configured
+                                // OR-68: Enforce RoMON secrets symmetrically: reject encrypted
+                                // frames when no secret is set, and reject plaintext frames when
+                                // secrets ARE configured.
                                 if frame.encrypted && s.secrets.is_empty() {
+                                    continue;
+                                }
+                                if !frame.encrypted && !s.secrets.is_empty() {
                                     continue;
                                 }
                                 let own_id = s.effective_id();
                                 if frame.originator_id != own_id && frame.originator_id != [0u8; 6]
                                 {
+                                    // OR-68: Cap RoMON peer table to 1024 entries (prune expired first).
+                                    s.prune_expired(now);
+                                    if s.peers.len() >= 1024
+                                        && !s.peers.contains_key(&frame.originator_id)
+                                    {
+                                        continue;
+                                    }
                                     let addr = format_mac(&frame.originator_id);
                                     let prev = s.peers.get(&frame.originator_id).cloned();
                                     // Filter out our own ID from path if echoed in type=0x02 reply
@@ -1211,10 +1230,18 @@ fn spawn_iface_romon_rx(ifname: String, state: Arc<Mutex<RomonState>>) {
                                         last_seen_epoch: now,
                                     };
                                     s.peers.insert(frame.originator_id, entry);
-                                    s.prune_expired(now);
-                                    let snapshot: Vec<RomonPeer> =
-                                        s.peers.values().cloned().collect();
-                                    write_romon_peers(&snapshot);
+                                    // OR-68: Debounce peers JSON flush to at most once every 5s.
+                                    static LAST_ROMON_FLUSH: std::sync::atomic::AtomicU64 =
+                                        std::sync::atomic::AtomicU64::new(0);
+                                    let prev_flush =
+                                        LAST_ROMON_FLUSH.load(std::sync::atomic::Ordering::Relaxed);
+                                    if now.saturating_sub(prev_flush) >= 5 {
+                                        LAST_ROMON_FLUSH
+                                            .store(now, std::sync::atomic::Ordering::Relaxed);
+                                        let snapshot: Vec<RomonPeer> =
+                                            s.peers.values().cloned().collect();
+                                        write_romon_peers(&snapshot);
+                                    }
 
                                     if frame.frame_type == 0x01 && !frame.encrypted {
                                         let (allowed, cost) = s.is_port_allowed(&ifname);

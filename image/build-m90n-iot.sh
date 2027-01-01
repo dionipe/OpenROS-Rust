@@ -259,6 +259,26 @@ if [ -x /usr/lib/frr/zebra ] && [ -x /usr/bin/vtysh ]; then
     done
     bundle_bin_with_libs /usr/bin/vtysh "$ROOTFS_DIR/usr/bin/vtysh"
     [ -d /usr/share/yang ] && mkdir -p "$ROOTFS_DIR/usr/share" && cp -a /usr/share/yang "$ROOTFS_DIR/usr/share/yang"
+    # OR-80: Ship FRR base config, integrated vtysh config, and PAM module matching build.sh
+    cat > "$ROOTFS_DIR/etc/frr/frr.conf" <<'EOF'
+frr defaults traditional
+hostname OpenROS
+log file /run/openros-frr.log informational
+! BEGIN OpenROS managed routing
+! END OpenROS managed routing
+EOF
+    cat > "$ROOTFS_DIR/etc/frr/vtysh.conf" <<'EOF'
+service integrated-vtysh-config
+EOF
+    mkdir -p "$ROOTFS_DIR/etc/pam.d" "$ROOTFS_DIR/lib/x86_64-linux-gnu/security" "$ROOTFS_DIR/usr/lib/x86_64-linux-gnu/security"
+    cat > "$ROOTFS_DIR/etc/pam.d/frr" <<'EOF'
+auth    sufficient pam_permit.so
+account sufficient pam_permit.so
+EOF
+    if [ -f /lib/x86_64-linux-gnu/security/pam_permit.so ]; then
+        cp -L /lib/x86_64-linux-gnu/security/pam_permit.so "$ROOTFS_DIR/lib/x86_64-linux-gnu/security/pam_permit.so"
+        cp -L /lib/x86_64-linux-gnu/security/pam_permit.so "$ROOTFS_DIR/usr/lib/x86_64-linux-gnu/security/pam_permit.so"
+    fi
 fi
 
 # Build and install FTLC default static native helpers (openros-romon-tx/rx, openros-torch-cap, openros-rawio)
@@ -317,13 +337,16 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/scripts/cve_kev_audit.py" ]
         --sbom-out "$ROOTFS_DIR/etc/openros/sbom.json" || true
 fi
 
-# Minimal /etc files
+# Minimal /etc files (OR-80: include frr user and frr/frrvty groups so FRR daemons start)
 cat > "$ROOTFS_DIR/etc/passwd" <<'EOF'
 root:!:0:0:root:/root:/sbin/nologin
-admin::1000:1000:OpenROS Administrator:/run/openros-ssh/admin:/bin/openrosd-ssh-shell
+frr:!:110:110:FRRouting:/var/run/frr:/sbin/nologin
+admin:*:1000:1000:OpenROS Administrator:/run/openros-ssh/admin:/bin/openrosd-ssh-shell
 EOF
 cat > "$ROOTFS_DIR/etc/group" <<'EOF'
 root:x:0:
+frr:x:110:root,frr
+frrvty:x:111:root,frr
 openros:x:1000:admin
 EOF
 cat > "$ROOTFS_DIR/etc/shells" <<'EOF'
@@ -472,12 +495,11 @@ else
     : > /rw/etc/openros/bootstrap-open 2>/dev/null || true
 fi
 
-# Start Dropbear SSH server (TCP 22)
+# Start Dropbear SSH server (TCP 22) — OR-01/OR-30: disable blank passwords and port forwarding
 if [ -x /sbin/dropbear ]; then
     (
         while true; do
-            DB_FLAGS="-F -E -R -w -p 22"
-            [ ! -f /rw/etc/openros/.admin-password-set ] && DB_FLAGS="$DB_FLAGS -B"
+            DB_FLAGS="-F -E -R -w -j -k -p 22"
             /sbin/dropbear $DB_FLAGS >/run/openros-ssh.log 2>&1 || true
             sleep 2
         done
