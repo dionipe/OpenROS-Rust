@@ -5318,8 +5318,10 @@ fn handle_terminal<B: SystemBackend + 'static>(
                             // OR-21: Enforce RBAC before spawning terminal streaming commands.
                             let allowed_stream = {
                                 let guard = engine.lock().expect("engine mutex poisoned");
-                                let needs_write = matches!(program.as_str(), "iperf3" | "openros-pkg");
-                                guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
+                                let needs_write =
+                                    matches!(program.as_str(), "iperf3" | "openros-pkg");
+                                guard
+                                    .actor_has_policy(&session.username, openros_auth::Policy::Read)
                                     && (!needs_write
                                         || guard.actor_has_policy(
                                             &session.username,
@@ -5729,7 +5731,11 @@ fn handle_gui_transfer<B: SystemBackend>(
                 (guard.files_dir().to_path_buf(), ok)
             };
             if !can_upload {
-                return error_reply(msg, ERR_FAILED, "not enough permissions (requires ftp and write)");
+                return error_reply(
+                    msg,
+                    ERR_FAILED,
+                    "not enough permissions (requires ftp and write)",
+                );
             }
             if let Err(e) = std::fs::create_dir_all(&dir) {
                 return error_reply(msg, ERR_FAILED, &format!("cannot create files dir: {e}"));
@@ -9439,8 +9445,11 @@ mod tests {
         {
             let mut g = engine.lock().unwrap();
             g.set_files_dir(tmp.clone());
-            g.execute("/user add name=viewer group=read password=ViewerPass!1", "admin")
-                .unwrap();
+            g.execute(
+                "/user add name=viewer group=read password=ViewerPass!1",
+                "admin",
+            )
+            .unwrap();
         }
 
         // 1. Read user (lacks ftp & sensitive) must be denied downloading .backup via WinBox [2, 2] cmd=3

@@ -1465,14 +1465,15 @@ pub fn apply_cloud_init_and_default_dhcp(
         .into_iter()
         .any(|a| a.interface != "lo" && !a.disabled);
     let has_dhcp_client = !engine.backend().list_dhcp_clients().is_empty();
-    if !has_non_lo_addr && !has_dhcp_client {
-        if let Some(iface) = wan_iface.as_ref() {
-            let cmd = format!(
-                "/ip dhcp-client add interface={iface} add-default-route=yes use-peer-dns=yes comment=default-dhcp"
-            );
-            if engine.execute(&cmd, "boot").is_ok() {
-                actions.push(format!("boot-init: default DHCP client enabled on {iface}"));
-            }
+    if !has_non_lo_addr
+        && !has_dhcp_client
+        && let Some(iface) = wan_iface.as_ref()
+    {
+        let cmd = format!(
+            "/ip dhcp-client add interface={iface} add-default-route=yes use-peer-dns=yes comment=default-dhcp"
+        );
+        if engine.execute(&cmd, "boot").is_ok() {
+            actions.push(format!("boot-init: default DHCP client enabled on {iface}"));
         }
     }
 
@@ -1680,8 +1681,14 @@ users:
             &engine.backend().list_generic("user/group"),
             &engine.backend().list_generic("user"),
         );
-        assert!(auth.authenticate("ops", "", openros_auth::Policy::RestApi).is_err());
-        assert!(auth.authenticate("ops", "", openros_auth::Policy::Local).is_err());
+        assert!(
+            auth.authenticate("ops", "", openros_auth::Policy::RestApi)
+                .is_err()
+        );
+        assert!(
+            auth.authenticate("ops", "", openros_auth::Policy::Local)
+                .is_err()
+        );
     }
 
     #[test]
