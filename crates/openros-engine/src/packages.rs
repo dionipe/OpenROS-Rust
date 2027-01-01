@@ -1243,6 +1243,13 @@ fn fetch_update(
     if state.download_url.is_empty() {
         return Err("the current release has no .orospkg (upload one to /rw/files/)".into());
     }
+    // A channel can lag behind what is installed; the download would be installed at boot.
+    if is_newer_version(&state.installed_version, &state.latest_version) {
+        return Err(format!(
+            "the release '{}' is older than the installed {}",
+            state.latest_version, state.installed_version
+        ));
+    }
 
     let curl = find_curl().ok_or("curl binary not found")?;
     fs::create_dir_all(&paths.upgrade_dir)
@@ -1457,7 +1464,10 @@ fn fetch_extra_package(
 /// Verify the `.orospkg` files uploaded to the files directory and move them to the
 /// upgrade directory, the only place the initramfs installs from. Nothing is staged
 /// unless every upload passes.
-pub fn stage_uploaded_packages(paths: &PackagePaths) -> Result<Vec<String>, String> {
+pub fn stage_uploaded_packages(
+    paths: &PackagePaths,
+    allow_downgrade: bool,
+) -> Result<Vec<String>, String> {
     let Ok(rd) = fs::read_dir(&paths.files_dir) else {
         return Ok(Vec::new());
     };
@@ -1480,6 +1490,7 @@ pub fn stage_uploaded_packages(paths: &PackagePaths) -> Result<Vec<String>, Stri
     let checked: Result<(), String> = uploads.iter().try_for_each(|name| {
         copy_regular_file(&paths.files_dir.join(name), &part(name))
             .and_then(|()| verify_signed_package(&part(name), &paths.pubkey))
+            .and_then(|()| refuse_older_system(&part(name), allow_downgrade))
             .map(|()| {
                 if is_system_package(&part(name)) {
                     systems.push(name.clone());
@@ -1513,6 +1524,24 @@ pub fn stage_uploaded_packages(paths: &PackagePaths) -> Result<Vec<String>, Stri
         let _ = fs::remove_file(paths.files_dir.join(name));
     }
     Ok(uploads)
+}
+
+/// A validly signed older system image still brings back whatever was fixed since, so it is
+/// installed only when the administrator says so.
+fn refuse_older_system(package: &Path, allow_downgrade: bool) -> Result<(), String> {
+    if allow_downgrade || !is_system_package(package) {
+        return Ok(());
+    }
+    let (manifest, _) = inspect_orospkg_tar(package)?;
+    let version = manifest.get("VERSION").map(String::as_str).unwrap_or("");
+    let installed = env!("CARGO_PKG_VERSION");
+    if version.is_empty() || is_newer_version(installed, version) {
+        return Err(format!(
+            "version '{version}' is older than the installed {installed}; to install it anyway \
+             use /system package apply-changes allow-downgrade=yes"
+        ));
+    }
+    Ok(())
 }
 
 fn is_system_package(package: &Path) -> bool {
@@ -1714,7 +1743,7 @@ mod tests {
             (": > SHA256SUMS.sig", "not signed"),
         ] {
             signed_package(&root, "bad.orospkg", edit);
-            let err = stage_uploaded_packages(&paths).unwrap_err();
+            let err = stage_uploaded_packages(&paths, false).unwrap_err();
             assert!(
                 err.contains("bad.orospkg") && err.contains(reason),
                 "{edit}: {err}"
@@ -1743,30 +1772,45 @@ mod tests {
         bytes.truncate(end + 512);
         bytes.extend(fs::read(root.join("tail.tar")).unwrap());
         fs::write(files.join("bad.orospkg"), bytes).unwrap();
-        let err = stage_uploaded_packages(&paths).unwrap_err();
+        let err = stage_uploaded_packages(&paths, false).unwrap_err();
         assert!(err.contains("after the end"), "{err}");
 
         // Two system images at once are refused.
-        let system = "sed -i 's/KIND=extra/KIND=system/' manifest.env; \
+        let system = "sed -i 's/KIND=extra/KIND=system/' manifest.env; echo VERSION=99.0.0 >> manifest.env; \
                       sha256sum demo.sqfs manifest.env > SHA256SUMS; \
                       openssl pkeyutl -sign -inkey key.pem -rawin -in SHA256SUMS -out SHA256SUMS.sig";
         signed_package(&root, "bad.orospkg", system);
         fs::copy(files.join("bad.orospkg"), files.join("bad2.orospkg")).unwrap();
-        let err = stage_uploaded_packages(&paths).unwrap_err();
+        let err = stage_uploaded_packages(&paths, false).unwrap_err();
         assert!(err.contains("only one system package"), "{err}");
         fs::remove_file(files.join("bad2.orospkg")).unwrap();
 
         fs::remove_file(files.join("bad.orospkg")).unwrap();
         fs::rename(files.join("good.orospkg"), root.join("outside")).unwrap();
         std::os::unix::fs::symlink(root.join("outside"), files.join("good.orospkg")).unwrap();
-        let err = stage_uploaded_packages(&paths).unwrap_err();
+        let err = stage_uploaded_packages(&paths, false).unwrap_err();
         assert!(err.contains("not a regular file"), "{err}");
 
         fs::remove_file(files.join("good.orospkg")).unwrap();
         fs::rename(root.join("outside"), files.join("good.orospkg")).unwrap();
-        assert_eq!(stage_uploaded_packages(&paths).unwrap(), ["good.orospkg"]);
+        assert_eq!(
+            stage_uploaded_packages(&paths, false).unwrap(),
+            ["good.orospkg"]
+        );
         assert_eq!(fs::read(&staged).unwrap(), good);
         assert!(!files.join("good.orospkg").exists());
+
+        // An older system image is staged only on request.
+        let system = "printf 'KIND=system\\nVERSION=0.0.1\\n' > manifest.env; \
+                      sha256sum demo.sqfs manifest.env > SHA256SUMS; \
+                      openssl pkeyutl -sign -inkey key.pem -rawin -in SHA256SUMS -out SHA256SUMS.sig";
+        signed_package(&root, "old.orospkg", system);
+        let err = stage_uploaded_packages(&paths, false).unwrap_err();
+        assert!(err.contains("older than the installed"), "{err}");
+        assert_eq!(
+            stage_uploaded_packages(&paths, true).unwrap(),
+            ["old.orospkg"]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

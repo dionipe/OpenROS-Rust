@@ -1165,6 +1165,9 @@ impl<B: SystemBackend> Engine<B> {
                         || menu_path.starts_with("container/")
                         || menu_path == "system/reset-configuration"
                         || (menu_path == "system/backup" && v == "load")
+                        // Installing, updating, downgrading or removing software. Looking
+                        // and checking for a new version stay open.
+                        || (menu_path.starts_with("system/package") && v != "check-for-updates")
                         || menu_path == "system/i2c")
                         && !self.actor_has_policy(actor, openros_auth::Policy::Policy)
                     {
@@ -4861,7 +4864,8 @@ impl<B: SystemBackend> Engine<B> {
                 {
                     return Err("not enough permissions".into());
                 }
-                for name in packages::stage_uploaded_packages(&self.package_paths())? {
+                let older = kv.get("allow-downgrade").is_some_and(|v| v == "yes");
+                for name in packages::stage_uploaded_packages(&self.package_paths(), older)? {
                     self.record_log("system,info", format!("{actor} staged package {name}"));
                 }
                 self.record_log(
@@ -16844,6 +16848,33 @@ mod tests {
             words.push(word);
         }
         words
+    }
+
+    #[test]
+    fn changing_software_needs_the_policy_right() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/user add name=wr group=write password=Wr-pass-123",
+                "admin",
+            )
+            .unwrap();
+        for cmd in [
+            "/system package apply-changes",
+            "/system package uninstall numbers=0",
+            "/system package disable numbers=0",
+            "/system package downgrade",
+            "/system package update set channel=testing",
+            "/system package update download",
+            "/system package update install",
+        ] {
+            let err = engine.execute(cmd, "wr").unwrap_err();
+            assert!(err.contains("requires policy"), "{cmd}: {err}");
+        }
+        engine.execute("/system package print", "wr").unwrap();
+        engine
+            .execute("/system package update print", "wr")
+            .unwrap();
     }
 
     #[test]

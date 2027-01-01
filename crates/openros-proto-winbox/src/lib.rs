@@ -1569,6 +1569,9 @@ fn dispatch_message<B: SystemBackend + 'static>(
                 to,
                 [13, 1] | [13, 2] | [146] | [146, 1] | [146, 2] | [146, 3] | [146, 4] | [146, 5]
             );
+            // System > Packages and its update window change software; checking for a
+            // new version ([24, 24] command 4) stays open.
+            let needs_policy = needs_policy || to == [24, 23] || (to == [24, 24] && cmd != 4);
             has_write
                 && (!needs_policy
                     || guard.actor_has_policy(&session.username, openros_auth::Policy::Policy))
@@ -5316,6 +5319,12 @@ fn handle_terminal<B: SystemBackend + 'static>(
                                 openros_engine::packages::parse_update_stream_action(
                                     trimmed, &chan.ctx,
                                 )
+                            // Without the right, the engine answers with its refusal instead.
+                            && (action == "check"
+                                || engine
+                                    .lock()
+                                    .expect("engine mutex poisoned")
+                                    .actor_has_policy(&session.username, openros_auth::Policy::Policy))
                         {
                             let (paths, mut st) = {
                                 let guard = engine.lock().expect("engine mutex poisoned");

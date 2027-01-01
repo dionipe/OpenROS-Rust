@@ -14203,8 +14203,11 @@ pub(crate) fn handle_system_package_update<B: SystemBackend + 'static>(
             let (mut st, username) = {
                 let mut g = engine.lock().expect("engine mutex poisoned");
                 let mut st = g.package_update_state();
-                apply_update_fields_from_msg(msg, &mut st);
-                let _ = g.save_package_update_state(&st);
+                // The request may carry a new channel; only the policy right moves it.
+                if g.actor_has_policy(&session.username, openros_auth::Policy::Policy) {
+                    apply_update_fields_from_msg(msg, &mut st);
+                    let _ = g.save_package_update_state(&st);
+                }
                 (st, session.username.clone())
             };
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
