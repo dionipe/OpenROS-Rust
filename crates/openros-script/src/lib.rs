@@ -402,12 +402,16 @@ impl ScriptVm {
         for ops in [
             &["||"][..],
             &["&&"],
+            &["|"],
+            &["^"],
+            &["&"],
             &["!="],
             &["<="],
             &[">="],
             &["="],
             &["<"],
             &[">"],
+            &["<<", ">>"],
             &["."],
             &["+"],
             &["-"],
@@ -1186,7 +1190,17 @@ fn split_binary_op<'a>(s: &'a str, ops: &[&'a str]) -> Option<(&'a str, &'a str,
             {
                 continue;
             }
-            if (op == "<" || op == ">") && bytes.get(i + 1) == Some(&b'=') {
+            if (op == "<" || op == ">")
+                && (bytes.get(i + 1) == Some(&b'=')
+                    || bytes[i - 1] == bytes[i]
+                    || bytes.get(i + 1) == Some(&bytes[i]))
+            {
+                continue;
+            }
+            // Avoid splitting `&&`/`||` when searching for bitwise `&`/`|`
+            if (op == "&" || op == "|")
+                && (bytes[i - 1] == bytes[i] || bytes.get(i + 1) == Some(&bytes[i]))
+            {
                 continue;
             }
             // Only treat `.` as string concat when surrounded by spaces or quotes/vars
@@ -1238,6 +1252,22 @@ fn apply_binary_op(op: &str, lhs: ScriptVal, rhs: ScriptVal) -> Result<ScriptVal
         "<=" => Ok(ScriptVal::Bool(lhs.as_i64()? <= rhs.as_i64()?)),
         ">" => Ok(ScriptVal::Bool(lhs.as_i64()? > rhs.as_i64()?)),
         ">=" => Ok(ScriptVal::Bool(lhs.as_i64()? >= rhs.as_i64()?)),
+        "&" => Ok(ScriptVal::Int(lhs.as_i64()? & rhs.as_i64()?)),
+        "|" => Ok(ScriptVal::Int(lhs.as_i64()? | rhs.as_i64()?)),
+        "^" => Ok(ScriptVal::Int(lhs.as_i64()? ^ rhs.as_i64()?)),
+        "<<" | ">>" => {
+            let shift =
+                u32::try_from(rhs.as_i64()?).map_err(|_| "shift count out of range".to_string())?;
+            let value = lhs.as_i64()?;
+            let shifted = if op == "<<" {
+                value.checked_shl(shift)
+            } else {
+                value.checked_shr(shift)
+            };
+            shifted
+                .map(ScriptVal::Int)
+                .ok_or_else(|| "shift count out of range".to_string())
+        }
         "&&" => Ok(ScriptVal::Bool(lhs.is_truthy() && rhs.is_truthy())),
         "||" => Ok(ScriptVal::Bool(lhs.is_truthy() || rhs.is_truthy())),
         _ => Err(format!("unsupported operator '{op}'")),
@@ -1392,6 +1422,30 @@ mod tests {
             out,
             vec!["3", "0", "40", "8", "1", "14", "20", "3", "1", "-6", "-3"]
         );
+    }
+
+    #[test]
+    fn bitwise_operators_evaluate_as_integers() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        let mut vm = ScriptVm::new();
+        let out = vm
+            .eval(
+                ":put (5 & 3); :put (5 | 3); :put (5 ^ 3); :put (1 << 4); \
+                 :put (256 >> 4); :put (1 + 2 << 3); :put (2 * 3 & 6); \
+                 :put (1 | 2 & 3); :put (-8 >> 2); :put ((5 & 3) = 1); \
+                 :put (true && true); :put (false || true)",
+                &mut engine,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "1", "7", "6", "16", "16", "24", "6", "3", "-2", "true", "true", "true"
+            ]
+        );
+        assert!(vm.eval(":put (1 << 64)", &mut engine, "admin").is_err());
+        assert!(vm.eval(":put (1 << -1)", &mut engine, "admin").is_err());
     }
 
     #[test]
