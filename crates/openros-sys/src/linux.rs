@@ -290,6 +290,33 @@ pub(crate) fn merge_ipv4_records(
     out
 }
 
+/// DHCP clients a restore has to stop and to start. A running client whose settings do not
+/// change is left alone, because restarting it releases its lease.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dhcp_restore_plan<'a>(
+    old: &'a [crate::DhcpClientRecord],
+    new: &'a [crate::DhcpClientRecord],
+    running: impl Fn(&str) -> bool,
+) -> (Vec<&'a str>, Vec<&'a crate::DhcpClientRecord>) {
+    let same = |a: &crate::DhcpClientRecord, b: &crate::DhcpClientRecord| {
+        !a.disabled
+            && !b.disabled
+            && a.interface == b.interface
+            && a.add_default_route == b.add_default_route
+            && a.use_peer_dns == b.use_peer_dns
+    };
+    let stop = old
+        .iter()
+        .filter(|o| !o.disabled && !new.iter().any(|n| same(o, n)))
+        .map(|o| o.interface.as_str())
+        .collect();
+    let start = new
+        .iter()
+        .filter(|n| !n.disabled && !(running(&n.interface) && old.iter().any(|o| same(o, n))))
+        .collect();
+    (stop, start)
+}
+
 #[cfg(target_os = "linux")]
 pub mod native {
     use super::route_collides;
@@ -3130,8 +3157,24 @@ pub mod native {
 
             // Reconcile static IPv4 routes
             let old_routes = self.shadow.list_routes();
+            let wanted = |r: &RouteRecord| {
+                snapshot.routes.iter().any(|n| {
+                    !n.disabled
+                        && n.dst_address == r.dst_address
+                        && n.gateway == r.gateway
+                        && n.distance == r.distance
+                })
+            };
             for r in &old_routes {
-                if !r.disabled {
+                // Deleting a route ignores its distance, so keep one only if none with the same
+                // destination and gateway has to go.
+                let kept = old_routes
+                    .iter()
+                    .filter(|o| {
+                        !o.disabled && o.dst_address == r.dst_address && o.gateway == r.gateway
+                    })
+                    .all(wanted);
+                if !r.disabled && !kept {
                     self.del_kernel_route_v4(&r.dst_address, &r.gateway);
                 }
             }
@@ -3142,14 +3185,24 @@ pub mod native {
             }
 
             // Reconcile DHCP clients
-            for old in self.shadow.list_dhcp_clients() {
-                stop_udhcpc(&old.interface);
+            let old_clients = self.shadow.list_dhcp_clients();
+            let (stop, start) = super::dhcp_restore_plan(
+                &old_clients,
+                &snapshot.dhcp_clients,
+                dhcp_client_in_place,
+            );
+            for iface in stop {
+                stop_udhcpc(iface);
             }
-            for c in &snapshot.dhcp_clients {
-                if !c.disabled {
-                    let _ = start_udhcpc(&c.interface, c.add_default_route, c.use_peer_dns);
+            // Clients started on an existing link; the others are looked at again below.
+            let mut started = BTreeSet::new();
+            for c in start {
+                let _ = start_udhcpc(&c.interface, c.add_default_route, c.use_peer_dns);
+                if self.find_ifindex(&c.interface).is_ok() {
+                    started.insert(c.interface.clone());
                 }
             }
+            let next_clients = snapshot.dhcp_clients.clone();
 
             let tier3_tables = [
                 "interface/wireguard",
@@ -3171,6 +3224,17 @@ pub mod native {
                 for tbl in tier3_tables {
                     let before = prev_generics.get(tbl).cloned().unwrap_or_default();
                     let after = next_generics.get(tbl).cloned().unwrap_or_default();
+                    // Applying the bonding table takes the slaves down, so leave it alone while
+                    // nothing changed and every bond still exists.
+                    if tbl == "interface/bonding"
+                        && before == after
+                        && after
+                            .iter()
+                            .filter_map(|r| r.get("name"))
+                            .all(|n| self.find_ifindex(n).is_ok())
+                    {
+                        continue;
+                    }
                     let _ = self.apply_tier3_linux(tbl, &before, &after);
                 }
                 for br in &restored_bridges {
@@ -3217,8 +3281,8 @@ pub mod native {
                         }
                     }
                 }
-                for name in disabled_ifaces {
-                    let _ = self.set_link_state(&name, true);
+                for name in &disabled_ifaces {
+                    let _ = self.set_link_state(name, true);
                 }
 
                 // [E-08] Replay non-default interface MTUs, VRFs, IPv6 addresses, IPv6 routes,
@@ -3262,6 +3326,17 @@ pub mod native {
                     }
                 }
                 self.replay_static_l3();
+
+                // A link created or recreated above has no leased address yet. Disabled
+                // interfaces are skipped because the client's hook brings its link up.
+                for c in next_clients.iter().filter(|c| !c.disabled) {
+                    if !disabled_ifaces.contains(&c.interface)
+                        && !started.contains(&c.interface)
+                        && !dhcp_client_in_place(&c.interface)
+                    {
+                        let _ = start_udhcpc(&c.interface, c.add_default_route, c.use_peer_dns);
+                    }
+                }
             }
             res
         }
@@ -4288,6 +4363,21 @@ pub mod native {
         format!("/run/openros-dhcp-{iface}.state")
     }
 
+    /// Whether the client still runs and the address it leased is still on its interface. The
+    /// address is gone when the link was recreated underneath a running client.
+    fn dhcp_client_in_place(iface: &str) -> bool {
+        let leased = fs::read_to_string(dhcp_state_path(iface))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("address="))
+                    .map(String::from)
+            })
+            .unwrap_or_default();
+        signal_udhcpc(iface, "-0")
+            && (leased.is_empty() || current_ipv4_addrs_on_iface(iface).contains(&leased))
+    }
+
     fn ensure_dhcp_hook_script() -> String {
         let primary = "/sbin/openros-dhcp-hook";
         if Path::new(primary).exists() {
@@ -4522,6 +4612,33 @@ mod tests {
             disabled: false,
             comment: String::new(),
         }
+    }
+
+    #[test]
+    fn restore_keeps_running_dhcp_clients_that_do_not_change() {
+        let client = |iface: &str, add_default_route| crate::DhcpClientRecord {
+            id: iface.into(),
+            interface: iface.into(),
+            add_default_route,
+            use_peer_dns: true,
+            disabled: false,
+            status: String::new(),
+            address: String::new(),
+            gateway: String::new(),
+            comment: String::new(),
+        };
+        let old = [client("ether1", true), client("ether2", true)];
+        let (stop, start) = dhcp_restore_plan(&old, &old, |_| true);
+        assert!(stop.is_empty() && start.is_empty(), "lease released");
+
+        // A changed, removed, or no longer running client is still handled.
+        let new = [client("ether1", false)];
+        let (stop, start) = dhcp_restore_plan(&old, &new, |_| true);
+        assert_eq!(stop, ["ether1", "ether2"]);
+        assert_eq!(start, [&new[0]]);
+        let (stop, start) = dhcp_restore_plan(&old, &old, |iface| iface != "ether2");
+        assert!(stop.is_empty());
+        assert_eq!(start, [&old[1]]);
     }
 
     #[test]
