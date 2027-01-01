@@ -12898,10 +12898,11 @@ pub fn apply_swanctl_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<
     apply_swanctl_from_tables_and_pools(&snap.generic_tables, &snap.pools)
 }
 
-pub fn apply_swanctl_from_tables_and_pools(
+/// Render `swanctl.conf` and list the peers that must not have an active SA.
+fn render_swanctl_from_tables_and_pools(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
     ip_pools: &[openros_sys::IpPoolRecord],
-) -> Result<String, String> {
+) -> Result<(String, Vec<String>), String> {
     let peer_rows = tables.get("ip/ipsec/peer").cloned().unwrap_or_default();
     let id_rows = tables.get("ip/ipsec/identity").cloned().unwrap_or_default();
     let pol_rows = tables.get("ip/ipsec/policy").cloned().unwrap_or_default();
@@ -13068,7 +13069,10 @@ pub fn apply_swanctl_from_tables_and_pools(
         }
         let passive = matches!(r.get("passive").map(String::as_str), Some("yes" | "true"));
 
-        // [N-03] & [N-05] Collect ALL active policies for this peer; if policies exist but all are disabled, skip peer
+        // [N-03] & [N-05] Collect ALL active policies for this peer. Without an active policy no
+        // traffic may be tunnelled: rendering a default 0.0.0.0/0 <-> 0.0.0.0/0 child would send
+        // everything, management included, into the tunnel. Road-warrior peers (mode-config with
+        // a virtual IP pool) keep the wide selector, which strongSwan narrows to the virtual IP.
         let all_peer_pols: Vec<&BTreeMap<String, String>> = pol_rows
             .iter()
             .filter(|p| p.get("peer").map(String::as_str) == Some(name.as_str()))
@@ -13078,7 +13082,7 @@ pub fn apply_swanctl_from_tables_and_pools(
             .copied()
             .filter(|p| !is_disabled(p))
             .collect();
-        if !all_peer_pols.is_empty() && active_pols.is_empty() {
+        if active_pols.is_empty() && (!all_peer_pols.is_empty() || peer_pools.is_empty()) {
             inactive_peer_names.push(name);
             continue;
         }
@@ -13088,9 +13092,21 @@ pub fn apply_swanctl_from_tables_and_pools(
             .map(|s| s.split('/').next().unwrap_or(s).trim().to_string())
             .unwrap_or_default();
         let prof_name = r.get("profile").map(String::as_str).unwrap_or("default");
-        let ike_prop = prof_rows
+        let profile = prof_rows
             .iter()
-            .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+            .find(|p| p.get("name").map(String::as_str) == Some(prof_name));
+        // RouterOS default is 8s; `disable-dpd` (or 0) turns Dead Peer Detection off.
+        let dpd_interval_secs = match profile
+            .and_then(|p| p.get("dpd-interval"))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            None => 8,
+            Some("disable-dpd") => 0,
+            // An unreadable value must not take every other peer down with it.
+            Some(v) => openros_daemons::scheduler::parse_interval_secs(v).unwrap_or(8),
+        };
+        let ike_prop = profile
             .map(|p| {
                 let enc = p
                     .get("enc-algorithm")
@@ -13161,11 +13177,20 @@ pub fn apply_swanctl_from_tables_and_pools(
             children,
             pools: peer_pools,
             passive,
+            dpd_interval_secs,
             disabled: false,
         });
     }
 
     let conf = openros_vpn::render_swanctl_config_with_pools(&peers, &rendered_pools)?;
+    Ok((conf, inactive_peer_names))
+}
+
+pub fn apply_swanctl_from_tables_and_pools(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    ip_pools: &[openros_sys::IpPoolRecord],
+) -> Result<String, String> {
+    let (conf, inactive_peer_names) = render_swanctl_from_tables_and_pools(tables, ip_pools)?;
     let _ = std::fs::write("/run/openros-swanctl.conf", &conf);
     let swan_dir = std::path::Path::new("/etc/swanctl/conf.d");
     if swan_dir.exists() {
@@ -17396,6 +17421,49 @@ mod tests {
         assert!(resolve_confined_file_path(dir, "../etc/shadow").is_err());
         assert!(resolve_confined_file_path(dir, "sub/file.rsc").is_err());
         assert!(resolve_confined_file_path(dir, "backup.rsc").is_ok());
+    }
+
+    #[test]
+    fn ipsec_peer_without_policy_never_tunnels_all_traffic() {
+        let mut engine = Engine::new(MockBackend::new());
+        for cmd in [
+            "/ip ipsec peer add name=cabang address=203.0.113.10/32",
+            "/ip ipsec identity add peer=cabang secret=rahasia-uji-123",
+        ] {
+            engine.execute(cmd, "admin").unwrap();
+        }
+        let render = |engine: &Engine<MockBackend>| {
+            let snap = engine.backend().snapshot();
+            render_swanctl_from_tables_and_pools(&snap.generic_tables, &snap.pools).unwrap()
+        };
+
+        let (conf, inactive) = render(&engine);
+        assert!(!conf.contains("0.0.0.0/0"), "{conf}");
+        assert!(!conf.contains("cabang"), "{conf}");
+        assert_eq!(inactive, ["cabang"]);
+
+        engine
+            .execute(
+                "/ip ipsec policy add peer=cabang src-address=10.1.0.0/24 dst-address=10.2.0.0/24",
+                "admin",
+            )
+            .unwrap();
+        let (conf, inactive) = render(&engine);
+        assert!(conf.contains("remote_ts = 10.2.0.0/24"), "{conf}");
+        assert!(conf.contains("dpd_delay = 8s"), "{conf}");
+        assert!(inactive.is_empty());
+
+        // Road warrior: the virtual IP pool still works without an explicit policy.
+        for cmd in [
+            "/ip ipsec policy remove 0",
+            "/ip pool add name=rw ranges=10.9.0.10-10.9.0.20",
+            "/ip ipsec mode-config add name=rw-cfg address-pool=rw",
+            "/ip ipsec identity set 0 mode-config=rw-cfg",
+        ] {
+            engine.execute(cmd, "admin").unwrap();
+        }
+        let (conf, _) = render(&engine);
+        assert!(conf.contains("pools = rw-cfg"), "{conf}");
     }
 
     #[test]
