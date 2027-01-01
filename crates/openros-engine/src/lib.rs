@@ -1655,6 +1655,15 @@ impl<B: SystemBackend> Engine<B> {
                     }
                 };
 
+                // Mask before `where` runs, so a filter can neither show nor match a secret.
+                if v == "print"
+                    && let Some(w_idx) = args.iter().position(|t| t == "where")
+                {
+                    self.refuse_secret_filters(actor, &args[w_idx + 1..])?;
+                }
+                let mut out = out;
+                self.mask_secret_rows(actor, &mut out.rows);
+
                 // [H-16] Apply `print where <k=v | k!=v | k~pat>` filter uniformly on CLI print output
                 let out = if v == "print"
                     && let Some(w_idx) = args.iter().position(|t| t == "where")
@@ -1867,16 +1876,6 @@ impl<B: SystemBackend> Engine<B> {
                 let mut out = out;
                 if let Some(warning) = firewall_warning {
                     out.text.push_str(&format!("{warning}\n"));
-                }
-                // OR-13: Centrally redact secret-shaped fields for any actor lacking `Policy::Sensitive`.
-                if !self.actor_has_policy(actor, openros_auth::Policy::Sensitive) {
-                    for row in &mut out.rows {
-                        row.retain(|k, _| {
-                            !is_secret_param_key(k)
-                                && k.as_str() != "winbox-verifier"
-                                && k.as_str() != "ssh-hash"
-                        });
-                    }
                 }
                 Ok(out)
             }
@@ -2718,13 +2717,40 @@ impl<B: SystemBackend> Engine<B> {
         Ok(out)
     }
 
+    fn mask_secret_rows(&self, actor: &str, rows: &mut [BTreeMap<String, String>]) {
+        if self.actor_has_policy(actor, openros_auth::Policy::Sensitive) {
+            return;
+        }
+        for row in rows {
+            row.retain(|k, _| !is_secret_param_key(k) && k != "winbox-verifier" && k != "ssh-hash");
+        }
+    }
+
+    /// A masked column reads as empty, so `password=""` or `password!=x` would match every
+    /// row. Refusing by name alone tells nothing about the stored values.
+    fn refuse_secret_filters(&self, actor: &str, filters: &[String]) -> Result<(), String> {
+        if self.actor_has_policy(actor, openros_auth::Policy::Sensitive) {
+            return Ok(());
+        }
+        for filter in filters {
+            let key = filter.split(['=', '~']).next().unwrap_or_default();
+            let key = key.trim_matches('!');
+            if is_secret_param_key(key) || key == "winbox-verifier" || key == "ssh-hash" {
+                return Err(format!("not enough permissions to filter on '{key}'"));
+            }
+        }
+        Ok(())
+    }
+
     fn eval_find(
         &mut self,
         menu: &'static MenuSpec,
         args: &[String],
         actor: &str,
     ) -> Result<Vec<String>, String> {
-        let printed = self.dispatch(menu, "print", &[], actor)?;
+        self.refuse_secret_filters(actor, args)?;
+        let mut printed = self.dispatch(menu, "print", &[], actor)?;
+        self.mask_secret_rows(actor, &mut printed.rows);
         let filtered_args: Vec<&str> = args
             .iter()
             .map(String::as_str)
@@ -16475,6 +16501,10 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
 /// token, etc.) that must never be echoed back in a read response -- only ever written.
 pub fn is_secret_param_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
+    // A public key is not a secret, although it ends like the private ones.
+    if k.ends_with("public-key") {
+        return false;
+    }
     matches!(
         k.as_str(),
         "password"
@@ -16498,9 +16528,11 @@ pub fn is_secret_param_key(key: &str) -> bool {
             | "token"
             | "api-key"
             | "psk"
+            | "cak"
     ) || k.ends_with("-password")
         || k.ends_with("-secret")
         || k.ends_with("-key")
+        || k.ends_with("passphrase")
 }
 
 fn redact_embedded_secrets(value: &str) -> String {
@@ -18713,6 +18745,121 @@ mod tests {
                 .contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             "OR-13: read user /export must strip WireGuard private-key"
         );
+    }
+
+    #[test]
+    fn where_and_find_cannot_show_or_match_secrets_without_sensitive() {
+        let mut engine = Engine::new(MockBackend::new());
+        for line in [
+            "/user add name=writer group=write password=WriterPass!1",
+            "/ppp secret add name=cust1 password=SuperPppSecret!99 service=pppoe",
+            "/interface macsec profile add name=mka1 cak=0123456789abcdef0123456789abcdef",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+        // The CLI refuses this property; only the WinBox window stores it.
+        let security = BTreeMap::from([
+            ("name".to_string(), "sec1".to_string()),
+            (
+                "security.passphrase".to_string(),
+                "CapsmanPhrase!77".to_string(),
+            ),
+        ]);
+        engine
+            .add_generic_entry("caps-man/configuration", security)
+            .unwrap();
+        let secrets = [
+            "SuperPppSecret!99",
+            "CapsmanPhrase!77",
+            "0123456789abcdef0123456789abcdef",
+        ];
+
+        for (line, secret) in [
+            "/ppp secret print",
+            "/caps-man configuration print",
+            "/interface macsec profile print",
+        ]
+        .into_iter()
+        .zip(secrets)
+        {
+            let out = engine.execute(line, "admin").unwrap();
+            assert!(out.text.contains(secret), "fixture missing: {secret}");
+        }
+
+        for line in [
+            "/ppp secret print",
+            "/ppp secret print where name=cust1",
+            "/caps-man configuration print",
+            "/caps-man configuration print where name=sec1",
+            "/interface macsec profile print",
+            "/interface macsec profile print where name=mka1",
+            "/export",
+        ] {
+            let out = engine.execute(line, "writer").unwrap();
+            for secret in secrets {
+                assert!(!out.text.contains(secret), "{line}: {}", out.text);
+                assert!(
+                    out.rows.iter().all(|r| r.values().all(|v| v != secret)),
+                    "{line}: secret in rows"
+                );
+            }
+        }
+
+        // A masked column reads as empty, so such a filter would match every row. It is
+        // refused whatever value is guessed.
+        engine
+            .execute("/ppp secret add name=cust2 service=pppoe", "admin")
+            .unwrap();
+        for filter in [
+            "password=SuperPppSecret!99",
+            "password=nope",
+            "password=\"\"",
+            "password!=x",
+            "!password=x",
+            "password~Super",
+        ] {
+            for line in [
+                format!("/ppp secret print where {filter}"),
+                format!("/ppp secret remove [find {filter}]"),
+            ] {
+                let err = engine.execute(&line, "writer").unwrap_err();
+                assert!(err.contains("not enough permissions"), "{line}: {err}");
+            }
+        }
+        let left = engine.execute("/ppp secret print", "admin").unwrap();
+        assert_eq!(
+            left.rows.len(),
+            2,
+            "a refused find must not remove anything"
+        );
+
+        // Public keys are not secrets and stay usable in filters.
+        engine
+            .add_generic_entry(
+                "interface/wireguard/peers",
+                BTreeMap::from([
+                    ("name".to_string(), "peer1".to_string()),
+                    ("public-key".to_string(), "PeerPublicKey=".to_string()),
+                ]),
+            )
+            .unwrap();
+        let found = engine
+            .execute(
+                "/interface wireguard peers print where public-key=PeerPublicKey=",
+                "writer",
+            )
+            .unwrap();
+        assert_eq!(found.rows.len(), 1);
+        engine
+            .execute(
+                "/interface wireguard peers remove [find public-key=PeerPublicKey=]",
+                "writer",
+            )
+            .unwrap();
+        let peers = engine
+            .execute("/interface wireguard peers print", "admin")
+            .unwrap();
+        assert!(peers.rows.is_empty(), "find by public key must still work");
     }
 
     #[test]
