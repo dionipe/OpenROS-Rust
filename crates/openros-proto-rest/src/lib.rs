@@ -2498,6 +2498,9 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
                             | "send"
                             | "fcc-unlock"
                             | "m2-power-on"
+                            | "up"
+                            | "down"
+                            | "logout"
                     )
             });
             if is_mutating_segment {
@@ -4742,5 +4745,36 @@ mod tests {
             0,
             "GET must never create firewall address-list entries"
         );
+    }
+
+    #[test]
+    fn rest_get_rejects_tailscale_mutations() {
+        let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::default()));
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert(
+            "authorization".into(),
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("admin:")
+            ),
+        );
+        for path in [
+            "/rest/interface/tailscale/up",
+            "/rest/interface/tailscale/down",
+            "/rest/interface/tailscale/logout",
+        ] {
+            let req = HttpRequest {
+                method: "GET".into(),
+                path: path.into(),
+                headers: hdrs.clone(),
+                body: Vec::new(),
+            };
+            assert_eq!(
+                handle_http_request(&req, &engine, &auth).status,
+                405,
+                "GET {path} must be rejected with 405 Method Not Allowed"
+            );
+        }
     }
 }
