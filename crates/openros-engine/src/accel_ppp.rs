@@ -429,6 +429,32 @@ pub fn render_accel_ppp_conf(snap: &StateSnapshot) -> String {
     conf
 }
 
+/// The configuration as rendered from `snap` with every shared secret hidden.
+pub fn config_without_secrets(mut snap: StateSnapshot) -> String {
+    crate::mask_secret_values(&mut snap.generic_tables);
+    // The lines are masked too, so that a secret which is not a table value stays hidden.
+    mask_conf_secrets(&render_accel_ppp_conf(&snap))
+}
+
+/// Hide the shared secrets of the `server=` and `dae-server=` lines.
+fn mask_conf_secrets(conf: &str) -> String {
+    let mask = |line: &str| {
+        if let Some((address, _)) = line
+            .strip_prefix("dae-server=")
+            .and_then(|v| v.split_once(','))
+        {
+            return format!("dae-server={address},***");
+        }
+        if let Some((address, rest)) = line.strip_prefix("server=").and_then(|v| v.split_once(','))
+        {
+            let options = rest.find(",auth-port=").map_or("", |i| &rest[i..]);
+            return format!("server={address},***{options}");
+        }
+        line.to_string()
+    };
+    conf.lines().map(|l| mask(l) + "\n").collect()
+}
+
 /// Apply Accel-PPP configuration and start/reload/stop `accel-pppd` when installed.
 /// Returns `Ok(true)` if Accel-PPP handled PPPoE Servers, or `Ok(false)` if binary is not installed.
 pub fn apply_accel_ppp(snap: &StateSnapshot) -> Result<bool, String> {

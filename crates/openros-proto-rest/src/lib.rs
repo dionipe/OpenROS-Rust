@@ -1448,13 +1448,18 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
 
     // User Manager (FreeRADIUS 3.x) live telemetry, reload & radtest endpoints for WebFig
     if menu_path == "user-manager/status" && req.method == "GET" {
-        let (live, tables) = {
+        let (live, mut tables, sensitive) = {
             let guard = engine.lock().expect("engine mutex poisoned");
             (
                 guard.files_dir() == std::path::Path::new("/rw/files"),
                 guard.backend().snapshot().generic_tables,
+                guard.actor_has_policy(&actor, Policy::Sensitive),
             )
         };
+        // The rendered clients.conf and users files carry secrets and passwords.
+        if !sensitive {
+            openros_engine::mask_secret_values(&mut tables);
+        }
         let st = openros_engine::user_manager::collect_status(&tables, live);
         return HttpResponse::json(200, "OK", &json!(st));
     }
@@ -2140,12 +2145,17 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
 
     // Accel-PPP (BRAS PPPoE Server) live status & actions
     if menu_path == "ppp/accel/status" && req.method == "GET" {
-        let snap = engine
-            .lock()
-            .expect("engine mutex poisoned")
-            .backend()
-            .snapshot();
-        let st = openros_engine::accel_ppp::collect_status(&snap);
+        let (snap, sensitive) = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            (
+                guard.backend().snapshot(),
+                guard.actor_has_policy(&actor, Policy::Sensitive),
+            )
+        };
+        let mut st = openros_engine::accel_ppp::collect_status(&snap);
+        if !sensitive {
+            st.config_text = openros_engine::accel_ppp::config_without_secrets(snap);
+        }
         let sessions = openros_engine::accel_ppp::list_accel_sessions();
         return HttpResponse::json(
             200,
@@ -4925,6 +4935,55 @@ mod tests {
             !body2.contains("radsec123"),
             "shared-secret leaked over REST GET on a table with no prior special case: {body2}"
         );
+    }
+
+    #[test]
+    fn status_pages_hide_credentials_without_sensitive_policy() {
+        let mut eng = Engine::new(MockBackend::new());
+        for command in [
+            "/user group add name=viewer policy=read,web,api,rest-api",
+            "/user add name=looker group=viewer password=lookpw",
+            "/user add name=boss group=full password=bosspw",
+            "/user-manager router add name=nas1 address=192.0.2.9 shared-secret=NasSecret1",
+            "/user-manager user add name=budi password=UserPass1",
+            "/radius add address=203.0.113.5 secret=RadSecret1 service=ppp",
+            "/ppp aaa set use-radius=yes",
+        ] {
+            eng.execute(command, "admin").unwrap();
+        }
+        let mut auth_store = AuthStore::with_admin_password("adminpw");
+        auth_store.sync_from_tables(
+            &eng.backend().list_generic("user/group"),
+            &eng.backend().list_generic("user"),
+        );
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(auth_store));
+
+        let get = |user: &str, password: &str, path: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".into(), basic_hdr(user, password));
+            let req = HttpRequest {
+                method: "GET".into(),
+                path: path.into(),
+                headers,
+                body: Vec::new(),
+            };
+            let resp = handle_http_request(&req, &engine, &auth);
+            assert_eq!(resp.status, 200, "{path}");
+            String::from_utf8_lossy(&resp.body).into_owned()
+        };
+        for path in ["/rest/user-manager/status", "/rest/ppp/accel/status"] {
+            let full = get("boss", "bosspw", path);
+            let hidden = get("looker", "lookpw", path);
+            assert!(hidden.contains("***"), "{hidden}");
+            for secret in ["NasSecret1", "UserPass1", "RadSecret1"] {
+                assert!(!hidden.contains(secret), "{path}: {hidden}");
+            }
+            assert!(
+                full.contains("NasSecret1") || full.contains("RadSecret1"),
+                "{full}"
+            );
+        }
     }
 
     #[test]

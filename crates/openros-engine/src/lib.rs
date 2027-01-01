@@ -16471,6 +16471,18 @@ fn validate_generic_fields(table: &str, fields: &BTreeMap<String, String>) -> Re
     Ok(())
 }
 
+/// Replace every credential in `tables`, for rendering configuration that an account without
+/// `Policy::Sensitive` may read.
+pub fn mask_secret_values(tables: &mut BTreeMap<String, Vec<BTreeMap<String, String>>>) {
+    for row in tables.values_mut().flatten() {
+        for (key, value) in row.iter_mut() {
+            if is_secret_param_key(key) && !value.is_empty() {
+                *value = "***".into();
+            }
+        }
+    }
+}
+
 /// Returns true if `key` names a credential-shaped field (password, PSK, private key, API
 /// token, etc.) that must never be echoed back in a read response -- only ever written.
 pub fn is_secret_param_key(key: &str) -> bool {
