@@ -3445,6 +3445,23 @@ fn parse_json_attrs(body: &[u8]) -> Result<Vec<String>, ()> {
     Ok(args)
 }
 
+/// Whether one `/ppp/secret` row accepts an SSTP login attempt.
+fn sstp_secret_accepts(secret: &BTreeMap<String, String>, user: &str, pass: &str) -> bool {
+    // An account without a password is left out of the PPP login files
+    // because the servers would not treat it as disabled; SSTP checks the
+    // table directly, so it has to refuse that account itself instead of
+    // matching an empty PAP password against the missing field.
+    let stored = secret.get("password").map(String::as_str).unwrap_or("");
+    secret.get("disabled").map(String::as_str) != Some("yes")
+        && secret.get("name").map(String::as_str) == Some(user)
+        && !stored.is_empty()
+        && stored == pass
+        && matches!(
+            secret.get("service").map(String::as_str).unwrap_or("any"),
+            "any" | "" | "sstp"
+        )
+}
+
 /// Authenticate an SSTP user against `/ppp/secret` + allocate an IP from `/ip/pool`
 /// and handle the MS-SSTP duplex tunnel over an already TLS-terminated stream.
 pub async fn handle_sstp_connection<S, B>(
@@ -3502,15 +3519,7 @@ where
                 .get("ppp/secret")
                 .cloned()
                 .unwrap_or_default();
-            let valid = secrets.iter().any(|s| {
-                s.get("disabled").map(String::as_str) != Some("yes")
-                    && s.get("name").map(String::as_str) == Some(user)
-                    && s.get("password").map(String::as_str).unwrap_or("") == pass
-                    && matches!(
-                        s.get("service").map(String::as_str).unwrap_or("any"),
-                        "any" | "" | "sstp"
-                    )
-            });
+            let valid = secrets.iter().any(|s| sstp_secret_accepts(s, user, pass));
             if !valid {
                 return Err("authentication failed".into());
             }
@@ -4512,6 +4521,34 @@ mod tests {
             let limit = std::time::Duration::from_secs(60);
             assert!(tokio::time::timeout(limit, conn).await.is_ok());
         });
+    }
+
+    #[test]
+    fn sstp_secret_without_a_password_never_accepts_a_login() {
+        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        // An account left without a password is not an account with an empty
+        // password: the PPP login files already leave it out for that reason,
+        // and SSTP must not become the one service that lets it in.
+        for secret in [
+            row(&[("name", "budi"), ("service", "sstp")]),
+            row(&[("name", "budi"), ("password", ""), ("service", "any")]),
+        ] {
+            assert!(!sstp_secret_accepts(&secret, "budi", ""));
+            assert!(!sstp_secret_accepts(&secret, "budi", "tebakan"));
+        }
+        let secret = row(&[
+            ("name", "budi"),
+            ("password", "rahasia"),
+            ("service", "sstp"),
+        ]);
+        assert!(sstp_secret_accepts(&secret, "budi", "rahasia"));
+        assert!(!sstp_secret_accepts(&secret, "budi", ""));
+        assert!(!sstp_secret_accepts(&secret, "budi", "salah"));
     }
 
     #[test]
