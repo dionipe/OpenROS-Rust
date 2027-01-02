@@ -103,6 +103,12 @@ else
     make -C "$KSRC" x86_64_defconfig
     (cd "$KSRC" && ./scripts/kconfig/merge_config.sh -m .config "$HERE/kernel.config")
     make -C "$KSRC" olddefconfig
+    # AWS EC2 Nitro needs ENA networking and NVMe EBS in the kernel itself:
+    # olddefconfig can silently drop a symbol whose dependencies are unmet,
+    # which would produce an image that boots without its only NIC/root disk.
+    for cfg in CONFIG_NET_VENDOR_AMAZON CONFIG_ENA_ETHERNET CONFIG_NVME_CORE CONFIG_BLK_DEV_NVME; do
+        grep -qx "${cfg}=y" "$KSRC/.config" || die "Required built-in kernel option ${cfg}=y is missing after olddefconfig (AWS EC2 Nitro support)"
+    done
     make -C "$KSRC" -j"$NPROC" bzImage modules
     cp "$KSRC/arch/x86/boot/bzImage" "$VMLINUZ"
     rm -rf "$KMOD_CACHE"

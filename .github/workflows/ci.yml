@@ -25,8 +25,10 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run workspace unit & integration tests
         run: cargo test --workspace
+      - name: Check AWS EC2 Nitro image compatibility
+        run: bash tests/check_aws_ec2_compat.sh
       - name: Validate shell scripts
-        run: bash -n image/build.sh tools/create-data-disk.sh tests/qemu_smoke.sh
+        run: bash -n image/build.sh tools/create-data-disk.sh tests/qemu_smoke.sh tests/check_aws_ec2_compat.sh
 
   cross-build-musl:
     runs-on: ubuntu-latest

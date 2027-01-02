@@ -58,6 +58,33 @@ OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.8.5-x86_64.qcow
    - Login 1× lewat **WebFig** (`https://<IP-Router>`, setujui peringatan sertifikat; lihat catatan HTTPS di bawah) menggunakan username & password Cloud-Init Anda.
    - *(Opsional untuk template Cloud-Init kustom)*: jika template mengirimkan `plain_text_passwd`, WinBox 4 langsung dapat digunakan sejak boot pertama tanpa langkah tambahan.
 
+### AWS EC2 Nitro (`.qcow2` → AMI)
+
+Image v0.9.0 belum membawa driver jaringan AWS ENA, jadi instance Nitro tidak
+mendapat interface jaringan. Gunakan rilis yang memuat commit `8e9c08e`
+(v0.9.1 atau lebih baru): `CONFIG_ENA_ETHERNET=y`, `CONFIG_NVME_CORE=y`, dan
+`CONFIG_BLK_DEV_NVME=y` semuanya built-in di kernel, sehingga tidak perlu
+modul tambahan di initramfs untuk NIC ENA maupun volume root EBS NVMe.
+
+Image `.qcow2` saat ini memakai tabel partisi MBR (`dos`) dengan GRUB BIOS
+dan `EFI/BOOT/BOOTX64.EFI` di partisi boot FAT32. Untuk import ke EC2:
+
+1. Import `.qcow2` sebagai snapshot EBS dengan AWS VM Import/Export, lalu
+   register AMI dari snapshot tersebut sebagai root device HVM x86_64.
+2. Saat `aws ec2 register-image`, gunakan `--boot-mode legacy-bios` dan
+   `--ena-support`. Mode `uefi` murni belum didukung layout MBR saat ini;
+   `uefi-preferred` hanya dipakai bila instance type tujuan benar-benar
+   menyediakan fallback Legacy BIOS.
+3. Launch instance Nitro (mis. keluarga `t3`) dengan security group yang
+   membatasi port manajemen (SSH/WebFig/WinBox/API) hanya dari alamat admin.
+4. Bila OpenROS dipakai sebagai router/VPN gateway untuk trafik yang
+   diteruskan, nonaktifkan **source/destination check** pada ENI dan atur
+   route table VPC mengarah ke ENI tersebut.
+5. Boot log tersedia di EC2 Serial Console/System Log karena GRUB memakai
+   `console=ttyS0,115200`. Bila boot berhenti sebelum jaringan naik, lampirkan
+   log serial tersebut ke issue agar tahap GRUB/initramfs/kernel dapat
+   dibedakan.
+
 ---
 
 ## 3. Konfigurasi Jaringan Dasar
