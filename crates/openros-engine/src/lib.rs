@@ -12646,6 +12646,9 @@ fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
             "src-address-list",
             "dst-address-list",
             "connection-state",
+            "connection-mark",
+            "packet-mark",
+            "routing-mark",
             "jump-target",
             "new-packet-mark",
             "new-connection-mark",
@@ -20246,6 +20249,35 @@ mod tests {
         assert!(
             conf.contains("lama") && conf.contains("0.0.0.0/0"),
             "{conf}"
+        );
+    }
+
+    #[test]
+    fn ipv6_mangle_mark_matchers_are_accepted_on_add() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/ipv6 firewall mangle add chain=prerouting action=mark-packet connection-mark=voip-conn new-packet-mark=voip",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/ipv6 firewall filter add chain=forward action=accept packet-mark=voip",
+                "admin",
+            )
+            .unwrap();
+        let snap = engine.backend().snapshot();
+        let mangle = &snap.generic_tables["ipv6/firewall/mangle"];
+        assert_eq!(mangle.len(), 1);
+        assert_eq!(
+            mangle[0].get("connection-mark").map(String::as_str),
+            Some("voip-conn")
+        );
+        let filter = &snap.generic_tables["ipv6/firewall/filter"];
+        assert_eq!(
+            filter[0].get("packet-mark").map(String::as_str),
+            Some("voip")
         );
     }
 }

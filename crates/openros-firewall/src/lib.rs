@@ -925,6 +925,12 @@ fn compile_ipv6_rule(r: &BTreeMap<String, String>, tbl_short: &str) -> Result<St
         "src-address-list",
         "dst-address-list",
         "connection-state",
+        "connection-mark",
+        "packet-mark",
+        "routing-mark",
+        "new-connection-mark",
+        "new-packet-mark",
+        "new-routing-mark",
         "log",
         "log-prefix",
         "jump-target",
@@ -941,6 +947,26 @@ fn compile_ipv6_rule(r: &BTreeMap<String, String>, tbl_short: &str) -> Result<St
     let mut terms: Vec<String> = Vec::new();
     if let Some(cs) = r.get("connection-state").filter(|s| !s.is_empty()) {
         terms.push(format_ct_state(cs)?);
+    }
+    if let Some(cm) = r.get("connection-mark").filter(|s| !s.is_empty()) {
+        let (neg, val) = split_negation(cm);
+        terms.push(format!(
+            "ct mark {}0x{:08x}",
+            if neg { "!= " } else { "" },
+            mark_value(val)
+        ));
+    }
+    if let Some(pm) = r
+        .get("packet-mark")
+        .filter(|s| !s.is_empty())
+        .or_else(|| r.get("routing-mark").filter(|s| !s.is_empty()))
+    {
+        let (neg, val) = split_negation(pm);
+        terms.push(format!(
+            "meta mark {}0x{:08x}",
+            if neg { "!= " } else { "" },
+            mark_value(val)
+        ));
     }
     if let Some(in_if) = r.get("in-interface").filter(|s| !s.is_empty()) {
         let (neg, n) = split_negation(in_if);
@@ -1035,6 +1061,23 @@ fn compile_ipv6_rule(r: &BTreeMap<String, String>, tbl_short: &str) -> Result<St
         }
         "masquerade" => terms.push("masquerade".into()),
         "notrack" => terms.push("notrack".into()),
+        action @ ("mark-connection" | "mark-packet" | "mark-routing") => {
+            if tbl_short != "mangle" {
+                return Err(format!(
+                    "unsupported IPv6 firewall action '{action}' in ipv6/firewall/{tbl_short}"
+                ));
+            }
+            let (key, field) = match action {
+                "mark-connection" => ("new-connection-mark", "ct mark"),
+                "mark-packet" => ("new-packet-mark", "meta mark"),
+                _ => ("new-routing-mark", "meta mark"),
+            };
+            let mark = r
+                .get(key)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("{action} requires {key}"))?;
+            terms.push(format!("{field} set 0x{:08x}", mark_value(mark)));
+        }
         "log" => {
             let prefix = r
                 .get("log-prefix")
@@ -3597,6 +3640,128 @@ mod tests {
             .generic_tables
             .insert("interface/bridge/nat".into(), vec![rule("*7", "srcnat")]);
         assert!(render_nftables(&state2).is_err());
+    }
+
+    #[test]
+    fn ipv6_mangle_mark_actions_and_matchers_render_like_ipv4() {
+        let mut state = MockBackend::new().snapshot();
+        let row = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        state.generic_tables.insert(
+            "ipv6/firewall/mangle".into(),
+            vec![
+                row(&[
+                    (".id", "*1"),
+                    ("chain", "prerouting"),
+                    ("action", "mark-connection"),
+                    ("connection-state", "new"),
+                    ("new-connection-mark", "voip-conn"),
+                ]),
+                row(&[
+                    (".id", "*2"),
+                    ("chain", "prerouting"),
+                    ("action", "mark-packet"),
+                    ("connection-mark", "voip-conn"),
+                    ("new-packet-mark", "voip"),
+                ]),
+                row(&[
+                    (".id", "*3"),
+                    ("chain", "prerouting"),
+                    ("action", "mark-routing"),
+                    ("src-address", "2001:db8::/32"),
+                    ("new-routing-mark", "to-isp2"),
+                ]),
+                row(&[
+                    (".id", "*4"),
+                    ("chain", "forward"),
+                    ("action", "mark-connection"),
+                    ("new-connection-mark", "no-mark"),
+                ]),
+            ],
+        );
+        state.generic_tables.insert(
+            "ipv6/firewall/filter".into(),
+            vec![
+                row(&[
+                    (".id", "*5"),
+                    ("chain", "forward"),
+                    ("action", "accept"),
+                    ("packet-mark", "voip"),
+                ]),
+                row(&[
+                    (".id", "*6"),
+                    ("chain", "forward"),
+                    ("action", "drop"),
+                    ("connection-mark", "no-mark"),
+                ]),
+            ],
+        );
+        let script = render_nftables(&state).unwrap();
+        assert!(
+            script.contains(&format!(
+                "ct state new counter ct mark set 0x{:08x}",
+                mark_hash_u32("voip-conn")
+            )),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "ct mark 0x{:08x} counter meta mark set 0x{:08x}",
+                mark_hash_u32("voip-conn"),
+                mark_hash_u32("voip")
+            )),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "ip6 saddr 2001:db8::/32 counter meta mark set 0x{:08x}",
+                mark_hash_u32("to-isp2")
+            )),
+            "{script}"
+        );
+        assert!(
+            script.contains("counter ct mark set 0x00000000"),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "meta mark 0x{:08x} counter accept",
+                mark_hash_u32("voip")
+            )),
+            "{script}"
+        );
+        assert!(
+            script.contains("ct mark 0x00000000 counter drop"),
+            "{script}"
+        );
+
+        // A mark action without its new-*-mark, or outside mangle, is an
+        // error instead of a silently unmarked packet.
+        let mut missing = MockBackend::new().snapshot();
+        missing.generic_tables.insert(
+            "ipv6/firewall/mangle".into(),
+            vec![row(&[
+                (".id", "*7"),
+                ("chain", "prerouting"),
+                ("action", "mark-packet"),
+            ])],
+        );
+        assert!(render_nftables(&missing).is_err());
+        let mut wrong_table = MockBackend::new().snapshot();
+        wrong_table.generic_tables.insert(
+            "ipv6/firewall/filter".into(),
+            vec![row(&[
+                (".id", "*8"),
+                ("chain", "forward"),
+                ("action", "mark-packet"),
+                ("new-packet-mark", "voip"),
+            ])],
+        );
+        assert!(render_nftables(&wrong_table).is_err());
     }
 
     #[test]
