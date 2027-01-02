@@ -14101,6 +14101,31 @@ fn has_control(value: &str) -> bool {
     value.chars().any(char::is_control)
 }
 
+/// Write a file that holds plaintext secrets (passwords, PSKs, RADIUS shared
+/// secrets) so only its owner can read it. The mode is set at creation and
+/// tightened before writing, so a world-readable file left by an older
+/// version never receives the new secret while still readable by everyone.
+pub(crate) fn write_secret_file(
+    path: impl AsRef<std::path::Path>,
+    contents: &str,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(contents.as_bytes())
+}
+
 type GenericTables = BTreeMap<String, Vec<BTreeMap<String, String>>>;
 
 /// The tables without the IPsec peers that cannot be rendered, and why each one was left out.
@@ -14474,10 +14499,10 @@ pub fn apply_swanctl_from_tables_and_pools(
     let (usable, skipped) = renderable_ipsec_tables(tables, ip_pools);
     let (conf, mut inactive_peer_names) = render_swanctl_from_tables_and_pools(&usable, ip_pools)?;
     inactive_peer_names.extend(skipped.into_iter().map(|(name, _)| name));
-    let _ = std::fs::write("/run/openros-swanctl.conf", &conf);
+    let _ = write_secret_file("/run/openros-swanctl.conf", &conf);
     let swan_dir = std::path::Path::new("/etc/swanctl/conf.d");
     if swan_dir.exists() {
-        let _ = std::fs::write(swan_dir.join("openros.conf"), &conf);
+        let _ = write_secret_file(swan_dir.join("openros.conf"), &conf);
         let vici_ready = std::path::Path::new("/var/run/charon.vici").exists()
             || std::path::Path::new("/run/charon.vici").exists();
         if let Ok(out) = std::process::Command::new("/usr/sbin/swanctl")
@@ -15255,22 +15280,10 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             push_ppp_account(&mut chap, u, server_col, p, ip_col);
         }
     }
-    let _ = std::fs::write("/run/openros-chap-secrets", &chap);
+    let _ = write_secret_file("/run/openros-chap-secrets", &chap);
     if std::path::Path::new("/etc/ppp").exists() {
-        let _ = std::fs::write("/etc/ppp/chap-secrets", &chap);
-        let _ = std::fs::write("/etc/ppp/pap-secrets", &chap);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                "/etc/ppp/chap-secrets",
-                std::fs::Permissions::from_mode(0o600),
-            );
-            let _ = std::fs::set_permissions(
-                "/etc/ppp/pap-secrets",
-                std::fs::Permissions::from_mode(0o600),
-            );
-        }
+        let _ = write_secret_file("/etc/ppp/chap-secrets", &chap);
+        let _ = write_secret_file("/etc/ppp/pap-secrets", &chap);
     }
 
     // 2. PPPoE Clients (pppd)
@@ -15545,7 +15558,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
                 "connections {{\n  openros-l2tp {{\n    version = 1\n    encap = yes\n    unique = never\n    dpd_delay = 30s\n    rekey_time = 0s\n    proposals = aes256-sha256-modp2048,aes256-sha1-modp2048,aes128-sha256-modp2048,aes128-sha1-modp2048,aes256-sha256-modp1024,aes256-sha1-modp1024,aes128-sha1-modp1024,aes256-sha256-ecp256,aes256-sha1-ecp256,aes128-sha1-ecp256,aes256-sha256-modp1536,aes256-sha1-modp1536,default\n    local {{ auth = psk }}\n    remote {{ auth = psk }}\n    children {{\n      l2tp {{\n        mode = transport\n        local_ts = dynamic[17/1701]\n        remote_ts = dynamic[17/any]\n        esp_proposals = aes256-sha256,aes256-sha1,aes128-sha256,aes128-sha1\n        start_action = none\n        dpd_action = clear\n      }}\n    }}\n  }}\n}}\nsecrets {{\n  ike-l2tp {{\n    secret = \"{}\"\n  }}\n}}\n",
                 psk.replace('\\', "\\\\").replace('"', "\\\"")
             );
-            let _ = std::fs::write(l2tp_swan, swan_cfg);
+            let _ = write_secret_file(l2tp_swan, &swan_cfg);
             if std::path::Path::new("/usr/sbin/swanctl").exists() {
                 let _ = std::process::Command::new("/usr/sbin/swanctl")
                     .args(["--load-all"])
@@ -15673,7 +15686,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             }
         }
     }
-    let _ = std::fs::write("/run/openros-ovpn-users.txt", &ovpn_users);
+    let _ = write_secret_file("/run/openros-ovpn-users.txt", &ovpn_users);
     let auth_script = "/run/openros-ovpn-auth.sh";
     let _ = std::fs::write(
         auth_script,
@@ -17761,6 +17774,33 @@ mod tests {
         push_ovpn_user(&mut users, "tanpa", "");
         push_ovpn_user(&mut users, "budi", "rahasia-uji");
         assert_eq!(users, "budi:rahasia-uji\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secret_files_are_private_even_when_replacing_a_world_readable_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("openros-secret-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        // A file left world-readable by an older version must be tightened
+        // before the new secret lands in it, not left as it was found.
+        let existing = dir.join("users");
+        std::fs::write(&existing, "lama:rahasia\n").unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_secret_file(&existing, "budi:rahasia-uji\n").unwrap();
+        assert_eq!(mode(&existing), 0o600);
+        assert_eq!(
+            std::fs::read_to_string(&existing).unwrap(),
+            "budi:rahasia-uji\n"
+        );
+
+        let fresh = dir.join("clients.conf");
+        write_secret_file(&fresh, "secret = \"rahasia-uji\"\n").unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Split a line the way pppd reads words: blanks separate, quotes group, `\` escapes.

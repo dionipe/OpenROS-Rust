@@ -564,8 +564,8 @@ pub fn sync_freeradius_from_tables(
         render_freeradius_users(users, user_profiles, profile_limits, limitations, profiles);
 
     let _ = fs::create_dir_all(FREERADIUS_DIR);
-    let _ = fs::write(FREERADIUS_CLIENTS_PATH, &clients_cfg);
-    let _ = fs::write(FREERADIUS_USERS_PATH, &users_cfg);
+    let _ = crate::write_secret_file(FREERADIUS_CLIENTS_PATH, &clients_cfg);
+    let _ = crate::write_secret_file(FREERADIUS_USERS_PATH, &users_cfg);
 
     // [F-20] Honor `enabled=no` and custom `auth-port`/`acct-port` in FreeRADIUS config
     let disabled_marker = Path::new(FREERADIUS_DIR).join("disabled");

@@ -17,7 +17,10 @@ use std::process::Command;
 
 use openros_sys::StateSnapshot;
 
-use crate::{PppActiveSession, kill_pid_file, resolve_ppp_profile_network, spawn_reaped_daemon};
+use crate::{
+    PppActiveSession, kill_pid_file, resolve_ppp_profile_network, spawn_reaped_daemon,
+    write_secret_file,
+};
 
 pub const ACCEL_PPPD_BIN: &str = "/usr/sbin/accel-pppd";
 pub const ACCEL_CMD_BIN: &str = "/usr/bin/accel-cmd";
@@ -573,12 +576,7 @@ pub fn apply_accel_ppp(snap: &StateSnapshot) -> Result<bool, String> {
     let _ = std::fs::create_dir_all("/etc/ppp");
 
     let chap_txt = render_accel_chap_secrets(snap);
-    let _ = std::fs::write(ACCEL_CHAP_PATH, &chap_txt);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(ACCEL_CHAP_PATH, std::fs::Permissions::from_mode(0o600));
-    }
+    let _ = write_secret_file(ACCEL_CHAP_PATH, &chap_txt);
 
     let conf_txt = render_accel_ppp_conf(snap);
     if is_accel_running()
@@ -590,7 +588,7 @@ pub fn apply_accel_ppp(snap: &StateSnapshot) -> Result<bool, String> {
             "accel-ppp: CoA/Disconnect from external RADIUS servers needs accel-ppp restarted"
         );
     }
-    std::fs::write(ACCEL_CONF_PATH, &conf_txt)
+    write_secret_file(ACCEL_CONF_PATH, &conf_txt)
         .map_err(|e| format!("failed to write {ACCEL_CONF_PATH}: {e}"))?;
 
     if enabled_servers == 0 {
