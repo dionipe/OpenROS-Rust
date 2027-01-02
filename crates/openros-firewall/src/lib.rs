@@ -1409,6 +1409,73 @@ fn render_nftables_inner(
         };
         sets.entry(set_id).or_default().push(elem);
     }
+    // Issue #175: RouterOS puts a signed-in HotSpot client's IP into the
+    // address list named by its user profile and removes it on logout.
+    // Deriving the elements from the active sessions at render time gives
+    // exactly that lifecycle (logout/timeout/session removal all drop it).
+    {
+        let empty_rows: Vec<BTreeMap<String, String>> = Vec::new();
+        let hs_users = state
+            .generic_tables
+            .get("ip/hotspot/user")
+            .unwrap_or(&empty_rows);
+        let hs_profiles = state
+            .generic_tables
+            .get("ip/hotspot/user/profile")
+            .unwrap_or(&empty_rows);
+        let hs_active = state
+            .generic_tables
+            .get("ip/hotspot/active")
+            .unwrap_or(&empty_rows);
+        for session in hs_active {
+            let Some(ip) = session
+                .get("address")
+                .and_then(|a| validate_ipv4_or_cidr_or_range(a).ok())
+            else {
+                continue;
+            };
+            // Prefer the list recorded on the session at login (covers
+            // RADIUS users); otherwise resolve user -> profile.
+            let recorded = session
+                .get("address-list")
+                .map(String::as_str)
+                .unwrap_or("");
+            let lists: Vec<&str> = if !recorded.trim().is_empty() {
+                recorded.split(',').map(str::trim).collect()
+            } else {
+                let uname = session.get("user").map(String::as_str).unwrap_or("");
+                let prof_name = hs_users
+                    .iter()
+                    .find(|u| u.get("name").map(String::as_str) == Some(uname))
+                    .and_then(|u| u.get("profile"))
+                    .map(String::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or("default");
+                hs_profiles
+                    .iter()
+                    .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+                    .and_then(|p| p.get("address-list"))
+                    .map(|v| v.split(',').map(str::trim).collect())
+                    .unwrap_or_default()
+            };
+            for list in lists.into_iter().filter(|l| !l.is_empty()) {
+                match address_list_set_name(list) {
+                    Ok(set_id) => {
+                        let elems = sets.entry(set_id).or_default();
+                        if !elems.contains(&ip) {
+                            elems.push(ip.clone());
+                        }
+                    }
+                    Err(e) if skip_invalid => {
+                        warnings.push(format!(
+                            "skipped invalid hotspot profile address-list '{list}': {e}"
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
     let mut defined_sets: BTreeSet<String> = sets.keys().cloned().collect();
     // Lists fed at runtime by the RouterOS `add-src-to-address-list` and
     // `add-dst-to-address-list` actions need a dynamic nftables set; interval sets
@@ -3295,6 +3362,53 @@ mod tests {
         assert!(
             !script.contains("ether saddr 11:22:33:44:55:66 counter drop"),
             "{script}"
+        );
+    }
+
+    #[test]
+    fn hotspot_profile_address_list_contains_only_active_client_ips() {
+        // Issue #175: RouterOS adds the client IP to the address list named
+        // in the HotSpot user profile on login and removes it on logout.
+        let backend = MockBackend::new();
+        let mut snap = backend.snapshot();
+        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        snap.generic_tables.insert(
+            "ip/hotspot/user".into(),
+            vec![
+                row(&[("name", "staff1"), ("profile", "staff")]),
+                row(&[("name", "guest1"), ("profile", "guest")]),
+            ],
+        );
+        snap.generic_tables.insert(
+            "ip/hotspot/user/profile".into(),
+            vec![
+                row(&[("name", "staff"), ("address-list", "staff")]),
+                row(&[("name", "guest"), ("address-list", "guest")]),
+            ],
+        );
+        snap.generic_tables.insert(
+            "ip/hotspot/active".into(),
+            vec![row(&[("user", "staff1"), ("address", "10.5.50.10")])],
+        );
+        let staff_set = address_list_set_name("staff").unwrap();
+        let script = render_nftables(&snap).unwrap();
+        assert!(script.contains(&format!("set {staff_set} {{")), "{script}");
+        assert!(
+            script.contains("elements = { 10.5.50.10 }"),
+            "active staff IP must be in the staff address-list set: {script}"
+        );
+        // Logged-out guest must not appear anywhere as a set element.
+        snap.generic_tables
+            .insert("ip/hotspot/active".into(), vec![]);
+        let script = render_nftables(&snap).unwrap();
+        assert!(
+            !script.contains("10.5.50.10"),
+            "IP must leave the list after logout: {script}"
         );
     }
 

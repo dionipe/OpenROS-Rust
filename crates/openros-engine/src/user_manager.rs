@@ -436,6 +436,21 @@ pub fn render_freeradius_users(
                 if rx > 0 || tx > 0 {
                     reply_attrs.push(format!("Mikrotik-Rate-Limit = \"{rx}/{tx}\""));
                 }
+                // Issue #175: profile address list travels to the HotSpot
+                // server as Mikrotik-Address-List, like RouterOS.
+                if let Some(alist) = lim
+                    .get("address-list")
+                    .map(String::as_str)
+                    .filter(|v| !v.trim().is_empty())
+                    && !reply_attrs
+                        .iter()
+                        .any(|a| a.starts_with("Mikrotik-Address-List"))
+                {
+                    reply_attrs.push(format!(
+                        "Mikrotik-Address-List = {}",
+                        radius_value(alist.trim())
+                    ));
+                }
                 if let Some(lpool) = lim
                     .get("ip-pool")
                     .map(String::as_str)

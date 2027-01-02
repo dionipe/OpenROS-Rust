@@ -444,6 +444,15 @@ fn handle_captive_portal_http<B: SystemBackend>(
                 };
                 if cookie_hit.is_some() {
                     cookie_hit
+                } else if methods.contains(&"mac-cookie") && !client_mac.is_empty() {
+                    // Issue #175: a device that signed in once is let in
+                    // again by MAC until its mac-cookie expires.
+                    openros_engine::hotspot::mac_cookie_user(
+                        &snap.generic_tables,
+                        &client_mac,
+                        openros_engine::hotspot::now_epoch(),
+                    )
+                    .map(|u| (u, "mac-cookie".to_string()))
                 } else if methods.contains(&"mac") && !client_mac.is_empty() {
                     snap.generic_tables
                         .get(openros_engine::hotspot::HS_USERS)
@@ -605,7 +614,55 @@ fn handle_captive_portal_http<B: SystemBackend>(
                         "started-epoch".into(),
                         openros_engine::hotspot::now_epoch().to_string(),
                     );
+                    // Issue #175: remember the profile address list(s) on
+                    // the session so the firewall render can place this
+                    // client IP in them until logout.
+                    let user_profile = openros_engine::hotspot::user_profile_row(
+                        &snap.generic_tables,
+                        &shown_user,
+                    );
+                    let profile_lists =
+                        openros_engine::hotspot::profile_address_lists(user_profile);
+                    if !profile_lists.is_empty() {
+                        rec.insert("address-list".into(), profile_lists.join(","));
+                    }
                     let _ = g.add_generic_entry(openros_engine::hotspot::HS_ACTIVE, rec);
+                    // Issue #175: `add-mac-cookie=yes` stores a mac-cookie
+                    // so this device can sign in again by MAC until
+                    // `mac-cookie-timeout` expires.
+                    if username != "__trial__"
+                        && !client_mac.is_empty()
+                        && openros_engine::hotspot::add_mac_cookie_enabled(user_profile)
+                    {
+                        let old_cookies = g
+                            .backend()
+                            .list_generic(openros_engine::hotspot::HS_COOKIES);
+                        for r in old_cookies {
+                            if r.get("mac-cookie").map(String::as_str) == Some("yes")
+                                && r.get("user").map(String::as_str) == Some(shown_user.as_str())
+                                && r.get("mac-address")
+                                    .is_some_and(|m| m.eq_ignore_ascii_case(&client_mac))
+                                && let Some(id) = r.get(".id")
+                            {
+                                let _ =
+                                    g.remove_generic_entry(openros_engine::hotspot::HS_COOKIES, id);
+                            }
+                        }
+                        let timeout =
+                            openros_engine::hotspot::mac_cookie_timeout_secs(user_profile);
+                        let mut mc = BTreeMap::new();
+                        mc.insert("user".into(), shown_user.clone());
+                        mc.insert("mac-address".into(), client_mac.clone());
+                        mc.insert("mac-cookie".into(), "yes".into());
+                        mc.insert(
+                            "expires-epoch".into(),
+                            openros_engine::hotspot::now_epoch()
+                                .saturating_add(timeout)
+                                .to_string(),
+                        );
+                        mc.insert("expires-in".into(), timeout.to_string());
+                        let _ = g.add_generic_entry(openros_engine::hotspot::HS_COOKIES, mc);
+                    }
                     // [F-30] Issue HTTP cookie & persist in `ip/hotspot/cookie` when `cookie` is in login-by
                     let mut set_cookie_hdr: Option<String> = None;
                     let empty_v = Vec::new();

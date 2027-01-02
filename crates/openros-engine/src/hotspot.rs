@@ -458,6 +458,97 @@ pub fn authenticate_guest(
     Err("Invalid username or password".into())
 }
 
+/// User profile row for a HotSpot user (`default` when unset), if present.
+pub fn user_profile_row<'a>(
+    tables: &'a BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    username: &str,
+) -> Option<&'a BTreeMap<String, String>> {
+    let prof_name = tables
+        .get(HS_USERS)
+        .and_then(|users| {
+            users
+                .iter()
+                .find(|u| u.get("name").map(String::as_str) == Some(username.trim()))
+        })
+        .and_then(|u| u.get("profile"))
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("default");
+    tables
+        .get(HS_USER_PROFILES)?
+        .iter()
+        .find(|p| p.get("name").map(String::as_str) == Some(prof_name))
+}
+
+/// Address list names named by a user profile `address-list` value.
+pub fn profile_address_lists(profile: Option<&BTreeMap<String, String>>) -> Vec<String> {
+    profile
+        .and_then(|p| p.get("address-list"))
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a login should also store a mac-cookie for the device.
+/// RouterOS default is `add-mac-cookie=yes`.
+pub fn add_mac_cookie_enabled(profile: Option<&BTreeMap<String, String>>) -> bool {
+    profile
+        .and_then(|p| p.get("add-mac-cookie"))
+        .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "no" | "false" | "0"))
+}
+
+/// Mac-cookie lifetime in seconds (RouterOS default 3d).
+pub fn mac_cookie_timeout_secs(profile: Option<&BTreeMap<String, String>>) -> u64 {
+    profile
+        .and_then(|p| p.get("mac-cookie-timeout"))
+        .map(|v| parse_duration_secs(v))
+        .filter(|&n| n > 0)
+        .unwrap_or(259_200)
+}
+
+/// User a device may sign in as via `login-by=mac-cookie`: an unexpired
+/// `mac-cookie=yes` cookie row for this MAC whose user still exists and is
+/// enabled. Removing the cookie row revokes the login.
+pub fn mac_cookie_user(
+    tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    client_mac: &str,
+    now: u64,
+) -> Option<String> {
+    if client_mac.trim().is_empty() {
+        return None;
+    }
+    let empty = Vec::new();
+    let cookies = tables.get(HS_COOKIES).unwrap_or(&empty);
+    let users = tables.get(HS_USERS).unwrap_or(&empty);
+    cookies.iter().find_map(|r| {
+        if r.get("mac-cookie").map(String::as_str) != Some("yes") {
+            return None;
+        }
+        let mac = r.get("mac-address")?;
+        if mac.is_empty() || !mac.eq_ignore_ascii_case(client_mac.trim()) {
+            return None;
+        }
+        let expires = r
+            .get("expires-epoch")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        if expires <= now {
+            return None;
+        }
+        let user = r.get("user")?.trim();
+        let enabled = users.iter().any(|u| {
+            u.get("name").map(String::as_str) == Some(user)
+                && u.get("disabled").map(String::as_str) != Some("yes")
+        });
+        enabled.then(|| user.to_string())
+    })
+}
+
 fn html_esc(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -596,6 +687,68 @@ mod tests {
         assert_eq!(parse_duration_secs("bogus"), 0);
         assert_eq!(parse_duration_secs("1x02:00:00"), 0);
     }
+    #[test]
+    fn mac_cookie_login_requires_unexpired_cookie_for_enabled_user() {
+        // Issue #175: login-by=mac-cookie lets a known device sign in again
+        // by MAC until mac-cookie-timeout expires; removing the cookie revokes it.
+        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let mut tables: BTreeMap<String, Vec<BTreeMap<String, String>>> = BTreeMap::new();
+        tables.insert(
+            HS_USERS.into(),
+            vec![row(&[("name", "staff1"), ("profile", "staff")])],
+        );
+        tables.insert(
+            HS_COOKIES.into(),
+            vec![row(&[
+                ("user", "staff1"),
+                ("mac-address", "AA:BB:CC:DD:EE:FF"),
+                ("mac-cookie", "yes"),
+                ("expires-epoch", "2000"),
+            ])],
+        );
+        assert_eq!(
+            mac_cookie_user(&tables, "aa:bb:cc:dd:ee:ff", 1000).as_deref(),
+            Some("staff1")
+        );
+        // Expired cookie no longer logs the device in.
+        assert_eq!(mac_cookie_user(&tables, "AA:BB:CC:DD:EE:FF", 2000), None);
+        // A plain HTTP cookie row is not a mac-cookie.
+        tables.insert(
+            HS_COOKIES.into(),
+            vec![row(&[
+                ("user", "staff1"),
+                ("mac-address", "AA:BB:CC:DD:EE:FF"),
+                ("token", "abc"),
+                ("expires-epoch", "2000"),
+            ])],
+        );
+        assert_eq!(mac_cookie_user(&tables, "AA:BB:CC:DD:EE:FF", 1000), None);
+        // Disabled user is not let in by a leftover cookie.
+        tables.insert(
+            HS_COOKIES.into(),
+            vec![row(&[
+                ("user", "staff1"),
+                ("mac-address", "AA:BB:CC:DD:EE:FF"),
+                ("mac-cookie", "yes"),
+                ("expires-epoch", "2000"),
+            ])],
+        );
+        tables.insert(
+            HS_USERS.into(),
+            vec![row(&[
+                ("name", "staff1"),
+                ("profile", "staff"),
+                ("disabled", "yes"),
+            ])],
+        );
+        assert_eq!(mac_cookie_user(&tables, "AA:BB:CC:DD:EE:FF", 1000), None);
+    }
+
     #[test]
     fn shared_users_unlimited_allows_more_than_one_session() {
         let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
