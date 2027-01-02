@@ -1215,6 +1215,35 @@ fn extract_kv_value<'a>(s: &'a str, key: &str) -> Result<&'a str, String> {
     Ok(&after[..end])
 }
 
+/// True when the `+`/`-` at `idx` is glued between two bare-word characters, as in
+/// `wb-script-ran` or `my-list`. RouterOS treats such a token as a plain string, so it must not
+/// be split as arithmetic. Digits on both sides stay arithmetic (`10-4`); a letter next to a
+/// number counts as a bare word (`a-1`, `1-a`) because RouterOS identifiers may end in a digit.
+/// Spacing always wins: `$a - $b` and `10 - 4` keep their operator because the neighbours are
+/// whitespace, and a `$`-prefixed token is a variable rather than a bare word.
+fn is_bare_word_sign(bytes: &[u8], idx: usize) -> bool {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let Some(&prev) = bytes.get(idx.wrapping_sub(1)) else {
+        return false;
+    };
+    let Some(&next) = bytes.get(idx + 1) else {
+        return false;
+    };
+    if !is_word(prev) || !is_word(next) {
+        return false;
+    }
+    // Both sides numeric -> real arithmetic (`10-4`, `7-3`).
+    if prev.is_ascii_digit() && next.is_ascii_digit() {
+        return false;
+    }
+    // Walk back over the word: a `$` prefix means a variable, so keep the operator.
+    let start = bytes[..idx]
+        .iter()
+        .rposition(|&b| !is_word(b))
+        .map_or(0, |p| p + 1);
+    bytes.get(start.wrapping_sub(1)) != Some(&b'$')
+}
+
 fn split_binary_op<'a>(s: &'a str, ops: &[&'a str]) -> Option<(&'a str, &'a str, &'a str)> {
     let bytes = s.as_bytes();
     let mut paren = 0usize;
@@ -1278,6 +1307,11 @@ fn split_binary_op<'a>(s: &'a str, ops: &[&'a str]) -> Option<(&'a str, &'a str,
                     .next_back()
                     .is_some_and(|b| b"*/%+-=<>!&|(".contains(&b))
             {
+                continue;
+            }
+            // A glued `+`/`-` inside an unquoted bare word is part of the word,
+            // not arithmetic (`wb-script-ran`, `my-list`).
+            if (op == "+" || op == "-") && is_bare_word_sign(bytes, i) {
                 continue;
             }
             best = Some((i, op));
@@ -1463,6 +1497,73 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out, vec!["3", "10", "3", "2", "1"]);
+    }
+
+    #[test]
+    fn hyphenated_bare_words_stay_strings_and_arithmetic_still_works() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        let mut vm = ScriptVm::new();
+
+        // Bare words glued by `-`/`+` are plain strings, not subtraction.
+        let out = vm
+            .eval(
+                ":put wb-script-ran; :put a-b; :put my-list; :put add-src-to-address-list; \
+                 :put a-1; :put 1-a; :put a+b",
+                &mut engine,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "wb-script-ran",
+                "a-b",
+                "my-list",
+                "add-src-to-address-list",
+                "a-1",
+                "1-a",
+                "a+b",
+            ]
+        );
+
+        // Numbers and variables keep arithmetic, spaced or glued.
+        let mut vm = ScriptVm::new();
+        let out = vm
+            .eval(
+                ":global x 10; :global y 4; :put ($x-$y); :put ($x - $y); \
+                 :put (10-4); :put (10 - 4); :put (7+3); :put wb-script-ran",
+                &mut engine,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(out, vec!["6", "6", "6", "6", "10", "wb-script-ran"]);
+
+        // A stored script with a hyphenated message runs and reaches the log (BUG-01).
+        let mut vm = ScriptVm::new();
+        let mut ctx = Vec::new();
+        execute_cli_line(
+            &mut vm,
+            &mut engine,
+            &mut ctx,
+            "/system script add name=demo source=\":log info wb-script-ran\"",
+            "admin",
+        )
+        .unwrap();
+        execute_cli_line(
+            &mut vm,
+            &mut engine,
+            &mut ctx,
+            "/system script run demo",
+            "admin",
+        )
+        .unwrap();
+        let log_out =
+            execute_cli_line(&mut vm, &mut engine, &mut ctx, "/log print", "admin").unwrap();
+        assert!(
+            log_out.text.contains("wb-script-ran"),
+            "hyphenated :log message should reach the log: {}",
+            log_out.text
+        );
     }
 
     #[test]
