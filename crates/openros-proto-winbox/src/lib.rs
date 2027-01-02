@@ -10031,3 +10031,74 @@ mod iface_counter_reset_tests {
         assert_eq!(iface_counter_base_after_reset(base, base), base);
     }
 }
+
+#[cfg(test)]
+mod advertised_command_tests {
+    use super::*;
+
+    /// Every read command a window advertises in its capabilities must be answered rather than
+    /// refused with `ERR_UNSUPPORTED`. `ERR_NO_ITEM` is fine: these requests carry no object id.
+    #[test]
+    fn windows_answer_every_read_command_they_advertise() {
+        // Singleton windows that previously refused a command they advertise. `[23,5]` is the
+        // DHCP Config window that answered LIST with "Unsupported dhcp config command".
+        let paths: &[&[u32]] = &[
+            &[23, 5],
+            &[24, 0],
+            &[24, 33],
+            &[14, 2],
+            &[34],
+            &[47, 1],
+            &[20, 17],
+            &[129, 1],
+            &[28, 0],
+            &[40],
+            &[45, 1],
+            &[97, 1],
+            &[31, 4],
+            &[146, 5],
+            &[100, 1],
+            &[100, 2],
+            &[100, 13],
+        ];
+        let read_cmds = [STD_LIST, STD_GET, STD_ITEM_GET];
+
+        for path in paths {
+            let engine = Arc::new(Mutex::new(Engine::new(openros_sys::MockBackend::new())));
+            let mut session = SessionState::new("admin".into());
+
+            let mut cap_req = M2Message::new();
+            cap_req.add_u32_array(SYS_TO, path.to_vec());
+            cap_req.add_u32(SYS_CMD, STD_CAPABILITIES);
+            let cap_rep = dispatch_message(&mut session, &cap_req, &engine);
+            let advertised: Vec<u32> = cap_rep[0]
+                .fields
+                .iter()
+                .find_map(|(k, v)| match v {
+                    crate::m2::M2Value::MsgArray(arr) if *k == (STD_OBJECTS & 0x00FF_FFFF) => Some(
+                        arr.iter()
+                            .filter_map(|m| m.get_u32(STD_ID))
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default();
+
+            for cmd in read_cmds {
+                if !advertised.contains(&cmd) {
+                    continue;
+                }
+                let mut req = M2Message::new();
+                req.add_u32_array(SYS_TO, path.to_vec());
+                req.add_u32(SYS_CMD, cmd);
+                let rep = dispatch_message(&mut session, &req, &engine);
+                assert_eq!(
+                    rep[0].get_u32(SYS_ERRNO),
+                    None,
+                    "{path:?} advertises command 0x{cmd:x} but refused it: {:?}",
+                    rep[0].get_text(SYS_ERRSTR)
+                );
+            }
+        }
+    }
+}

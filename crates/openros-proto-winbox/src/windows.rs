@@ -3116,6 +3116,9 @@ pub(crate) fn handle_dhcp_config<B: SystemBackend>(
             }
             base_reply(msg)
         }
+        // DHCP Config is a single-row window, but handle_capabilities advertises LIST for every
+        // path, so answer it with an empty table instead of an error.
+        STD_LIST => list_reply(msg, Vec::new()),
         STD_SUBSCRIBE | STD_UNSUBSCRIBE => base_reply(msg),
         _ => error_reply(msg, ERR_UNSUPPORTED, "Unsupported dhcp config command"),
     }
