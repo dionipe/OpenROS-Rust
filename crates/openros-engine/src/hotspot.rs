@@ -401,7 +401,14 @@ pub fn authenticate_guest(
             .iter()
             .find(|p| p.get("name").map(String::as_str) == Some(up_name))
             .and_then(|p| p.get("shared-users"))
-            .and_then(|s| s.parse::<usize>().ok())
+            .map(|s| {
+                let s = s.trim();
+                if s.eq_ignore_ascii_case("unlimited") {
+                    0
+                } else {
+                    s.parse::<usize>().unwrap_or(1)
+                }
+            })
             .unwrap_or(1);
         if shared_limit > 0 {
             let current_sessions = active
@@ -436,16 +443,14 @@ pub fn authenticate_guest(
             .unwrap_or(1812);
         // [F-21] Only use a registered router's secret if it is explicitly for 127.0.0.1;
         // otherwise fall back to the built-in localhost FreeRADIUS client secret.
-        let secret = tables
-            .get(crate::user_manager::UM_ROUTERS)
-            .and_then(|v| {
-                v.iter()
-                    .find(|r| r.get("address").map(String::as_str) == Some("127.0.0.1"))
-            })
-            .and_then(|r| r.get("shared-secret"))
-            .map(String::as_str)
-            .unwrap_or("openros-radius-secret");
-        crate::user_manager::test_radius_auth(username, password, "127.0.0.1", port, secret)
+        let secret = crate::user_manager::local_radius_secret(
+            tables
+                .get(crate::user_manager::UM_ROUTERS)
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        )
+        .ok_or("RADIUS authentication rejected")?;
+        crate::user_manager::test_radius_auth(username, password, "127.0.0.1", port, &secret)
             .map_err(|_| "RADIUS authentication rejected".to_string())?;
         return Ok((server_name, "http-pap".into(), true));
     }
@@ -590,5 +595,46 @@ mod tests {
         assert_eq!(parse_duration_secs("none"), 0);
         assert_eq!(parse_duration_secs("bogus"), 0);
         assert_eq!(parse_duration_secs("1x02:00:00"), 0);
+    }
+    #[test]
+    fn shared_users_unlimited_allows_more_than_one_session() {
+        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let mut tables: BTreeMap<String, Vec<BTreeMap<String, String>>> = BTreeMap::new();
+        tables.insert(
+            HS_USERS.into(),
+            vec![row(&[
+                ("name", "budi"),
+                ("password", "rahasia"),
+                ("profile", "default"),
+            ])],
+        );
+        tables.insert(
+            HS_USER_PROFILES.into(),
+            vec![row(&[("name", "default"), ("shared-users", "unlimited")])],
+        );
+        tables.insert(
+            HS_ACTIVE.into(),
+            vec![
+                row(&[("user", "budi"), ("address", "10.5.50.2")]),
+                row(&[("user", "budi"), ("address", "10.5.50.3")]),
+            ],
+        );
+        let result = authenticate_guest(&tables, "budi", "rahasia", "10.5.50.4", "", false);
+        assert!(
+            result.is_ok(),
+            "unlimited shared-users rejected: {result:?}"
+        );
+
+        // A numeric limit still applies.
+        tables.insert(
+            HS_USER_PROFILES.into(),
+            vec![row(&[("name", "default"), ("shared-users", "2")])],
+        );
+        assert!(authenticate_guest(&tables, "budi", "rahasia", "10.5.50.4", "", false).is_err());
     }
 }

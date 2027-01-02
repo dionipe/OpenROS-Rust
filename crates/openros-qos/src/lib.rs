@@ -144,6 +144,10 @@ pub struct SimpleQueue {
     pub burst_time: String,
     #[serde(default = "default_prio")]
     pub priority: u8,
+    /// Download half of RouterOS `priority=upload/download`;
+    /// 0 = same as `priority` (single value given).
+    #[serde(default)]
+    pub priority_down: u8,
     #[serde(default)]
     pub queue_type: String,
     #[serde(default)]
@@ -221,13 +225,15 @@ pub fn format_rate_bps(bps: u64) -> String {
     }
 }
 
-/// Parse `"upload/download"` or single `"upload"` rate string into `(upload_bps, download_bps)`.
+/// Parse `"upload/download"` rate string into `(upload_bps, download_bps)`.
+/// A single value applies to both directions, as RouterOS paired
+/// properties do (`max-limit=10M` limits upload and download alike).
 pub fn parse_up_down_bps(raw: &str) -> Result<(u64, u64), String> {
     if let Some((up, down)) = raw.split_once('/') {
         Ok((parse_rate_bps(up)?, parse_rate_bps(down)?))
     } else {
-        let up = parse_rate_bps(raw)?;
-        Ok((up, 0))
+        let bps = parse_rate_bps(raw)?;
+        Ok((bps, bps))
     }
 }
 
@@ -592,18 +598,32 @@ pub fn render_tc_batch(
         )
         .map_err(|e| format!("queue '{}': {e}", q.name))?;
 
+        if q.priority_down != 0 && !(1..=8).contains(&q.priority_down) {
+            return Err(format!(
+                "queue '{}' download priority {} out of range (1..=8)",
+                q.name, q.priority_down
+            ));
+        }
+        let prio_down = if q.priority_down == 0 {
+            q.priority
+        } else {
+            q.priority_down
+        };
         let (cid_down, cid_up) = simple_queue_class_ids(idx);
-        let qtype_name = q
-            .queue_type
-            .split('/')
-            .next()
-            .unwrap_or(&q.queue_type)
-            .trim();
-        let leaf = all_types
-            .iter()
-            .find(|t| t.name == qtype_name)
-            .map(render_leaf_qdisc)
-            .unwrap_or_else(|| "fq_codel ecn".to_string());
+        // RouterOS queue=upload-type/download-type; a single type is both.
+        let (qtype_up, qtype_down) = match q.queue_type.split_once('/') {
+            Some((up, down)) => (up.trim(), down.trim()),
+            None => (q.queue_type.trim(), q.queue_type.trim()),
+        };
+        let leaf_for = |name: &str| {
+            all_types
+                .iter()
+                .find(|t| t.name == name)
+                .map(render_leaf_qdisc)
+                .unwrap_or_else(|| "fq_codel ecn".to_string())
+        };
+        let leaf_up = leaf_for(qtype_up);
+        let leaf_down = leaf_for(qtype_down);
 
         let targets: Vec<&str> = q
             .target
@@ -625,7 +645,7 @@ pub fn render_tc_batch(
                 .max(1_000);
                 let burst = if down_bps > 0 { burst_down } else { burst_up };
                 push_class_and_leaf(
-                    &mut lines, iface, "7100:1", cid_down, q.priority, rate, ceil, burst, &leaf,
+                    &mut lines, iface, "7100:1", cid_down, prio_down, rate, ceil, burst, &leaf_down,
                 );
                 lines.push(format!(
                     "filter replace dev {iface} protocol ip parent 7100: prio {filter_prio} u32 match u32 0 0 flowid 7100:{cid_down:x}"
@@ -647,7 +667,8 @@ pub fn render_tc_batch(
                     .max(1_000);
                     let burst = if down_bps > 0 { burst_down } else { burst_up };
                     push_class_and_leaf(
-                        &mut lines, iface, "7100:1", cid_down, q.priority, rate, ceil, burst, &leaf,
+                        &mut lines, iface, "7100:1", cid_down, prio_down, rate, ceil, burst,
+                        &leaf_down,
                     );
                     lines.push(format!(
                         "filter replace dev {iface} protocol {proto} parent 7100: prio {filter_prio} u32 match {ip_kw} dst {cidr} flowid 7100:{cid_down:x}"
@@ -665,8 +686,8 @@ pub fn render_tc_batch(
                         }
                         .max(1_000);
                         push_class_and_leaf(
-                            &mut lines, iface, "7100:1", cid_down, q.priority, rate, ceil,
-                            burst_down, &leaf,
+                            &mut lines, iface, "7100:1", cid_down, prio_down, rate, ceil,
+                            burst_down, &leaf_down,
                         );
                         let extra_dst = match &dst_cidr {
                             Some((d, dv6)) if *dv6 == is_v6 => format!(" match {ip_kw} src {d}"),
@@ -683,7 +704,7 @@ pub fn render_tc_batch(
                         let rate = if lat_up > 0 { lat_up.min(ceil) } else { ceil }.max(1_000);
                         push_class_and_leaf(
                             &mut lines, iface, "7100:1", cid_up, q.priority, rate, ceil, burst_up,
-                            &leaf,
+                            &leaf_up,
                         );
                         let extra_dst = match &dst_cidr {
                             Some((d, dv6)) if *dv6 == is_v6 => format!(" match {ip_kw} dst {d}"),
@@ -1309,6 +1330,7 @@ mod tests {
             burst_threshold: String::new(),
             burst_time: String::new(),
             priority: 4,
+            priority_down: 0,
             queue_type: "wan-cake".into(),
             disabled: false,
         };
@@ -1320,6 +1342,53 @@ mod tests {
         assert!(batch.contains("class replace dev ether1 parent 7100:1 classid 7100:11 htb rate 20000000bit ceil 20000000bit prio 4"));
         assert!(batch.contains("u32 match ip src 192.168.88.0/24 flowid 7100:11"));
         assert!(batch.contains("cake diffserv4 triple-isolate rtt 50ms"));
+    }
+
+    #[test]
+    fn single_max_limit_and_paired_queue_type_apply_to_both_directions() {
+        // RouterOS paired properties given one value apply to upload and
+        // download alike; max-limit=10M must not leave download unlimited.
+        assert_eq!(parse_up_down_bps("10M").unwrap(), (10_000_000, 10_000_000));
+
+        let sq = SimpleQueue {
+            name: "single".into(),
+            target: "192.168.88.10/32".into(),
+            dst: String::new(),
+            max_limit: "10M".into(),
+            limit_at: String::new(),
+            burst_limit: String::new(),
+            burst_threshold: String::new(),
+            burst_time: String::new(),
+            priority: 4,
+            priority_down: 2,
+            queue_type: "default-small/pcq-download-default".into(),
+            disabled: false,
+        };
+        let batch = render_tc_batch("ether1", &[sq], &[], &[]).unwrap();
+        assert!(
+            batch.contains("u32 match ip dst 192.168.88.10/32 flowid 7100:10"),
+            "download class missing:\n{batch}"
+        );
+        assert!(
+            batch.contains("u32 match ip src 192.168.88.10/32 flowid 7100:11"),
+            "upload class missing:\n{batch}"
+        );
+        assert_eq!(batch.matches("ceil 10000000bit").count(), 2, "{batch}");
+        // priority=4/2: download class prio 2, upload class prio 4.
+        assert!(
+            batch.contains("classid 7100:10 htb rate 10000000bit ceil 10000000bit prio 2"),
+            "{batch}"
+        );
+        assert!(
+            batch.contains("classid 7100:11 htb rate 10000000bit ceil 10000000bit prio 4"),
+            "{batch}"
+        );
+        // queue=upload-type/download-type: the download leaf must use the
+        // second type (pcq-download-default), not the upload type.
+        assert!(
+            batch.contains("fq_codel flows 1024"),
+            "download queue type ignored:\n{batch}"
+        );
     }
 
     #[test]
@@ -1439,6 +1508,7 @@ table inet openros {
             burst_threshold: "2M/2M".into(),
             burst_time: "8s/8s".into(),
             priority: 8,
+            priority_down: 0,
             queue_type: "default-small".into(),
             disabled: false,
         }

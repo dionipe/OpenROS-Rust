@@ -21,5 +21,9 @@ tokio-rustls = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 
+[dev-dependencies.openros-engine]
+path = "../openros-engine"
+features = ["test-paths"]
+
 [lints]
 workspace = true
