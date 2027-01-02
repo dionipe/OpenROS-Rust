@@ -892,6 +892,120 @@ pub fn compute_pool_stats(pool: &IpPoolRecord, used_records: &[PoolUsedRecord]) 
     }
 }
 
+/// One live claim on an IPv4 address, from any service (DHCP, hotspot,
+/// PPPoE/L2TP/SSTP/... PPP sessions, runtime pool allocations).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolClaim {
+    pub address: String,
+    pub service: String,
+    pub interface: String,
+    pub user: String,
+    pub mac_address: String,
+}
+
+/// Read-only inventory of one pool: unique totals plus compressed free ranges.
+/// Computed with interval arithmetic only, so huge pools never expand per-IP.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolInventory {
+    pub pool: String,
+    pub total: u64,
+    pub used: u64,
+    pub free: u64,
+    /// Addresses inside the pool claimed by more than one distinct claim.
+    pub conflicts: u64,
+    /// Compressed free ranges, e.g. `10.0.0.12-10.0.0.20,10.0.0.30`.
+    pub free_ranges: String,
+}
+
+fn merge_intervals(mut iv: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    iv.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (s, e) in iv {
+        if let Some(last) = out.last_mut()
+            && s <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(e);
+            continue;
+        }
+        out.push((s, e));
+    }
+    out
+}
+
+/// Build per-pool inventory from live claims. Overlapping pool ranges count
+/// once, duplicate claims on one address count once for `used` and surface
+/// in `conflicts`, and claims outside a pool never inflate its numbers.
+pub fn build_pool_inventory(pools: &[IpPoolRecord], claims: &[PoolClaim]) -> Vec<PoolInventory> {
+    // Distinct claims per address (identical service+user+mac merged by caller
+    // enrichment; here exact duplicates collapse too).
+    let mut by_addr: std::collections::BTreeMap<
+        u32,
+        std::collections::BTreeSet<(String, String, String)>,
+    > = std::collections::BTreeMap::new();
+    for c in claims {
+        if let Ok(ip) = Ipv4Addr::from_str(c.address.trim()) {
+            by_addr.entry(u32::from(ip)).or_default().insert((
+                c.service.clone(),
+                c.user.clone(),
+                c.mac_address.to_ascii_lowercase(),
+            ));
+        }
+    }
+    pools
+        .iter()
+        .map(|pool| {
+            let ranges = merge_intervals(
+                pool.ranges
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .filter_map(|part| linux::parse_pool_range(part).ok())
+                    .map(|(s, e)| (u32::from(s), u32::from(e)))
+                    .collect(),
+            );
+            let total: u64 = ranges
+                .iter()
+                .map(|(s, e)| u64::from(*e) - u64::from(*s) + 1)
+                .sum();
+            let mut used = 0u64;
+            let mut conflicts = 0u64;
+            let mut free_parts: Vec<String> = Vec::new();
+            for (s, e) in &ranges {
+                let mut cur = *s;
+                for (addr, owners) in by_addr.range(*s..=*e) {
+                    used += 1;
+                    if owners.len() > 1 {
+                        conflicts += 1;
+                    }
+                    if *addr > cur {
+                        free_parts.push(fmt_ip_range(cur, addr - 1));
+                    }
+                    cur = addr.saturating_add(1);
+                }
+                if cur <= *e {
+                    free_parts.push(fmt_ip_range(cur, *e));
+                }
+            }
+            PoolInventory {
+                pool: pool.name.clone(),
+                total,
+                used,
+                free: total.saturating_sub(used),
+                conflicts,
+                free_ranges: free_parts.join(","),
+            }
+        })
+        .collect()
+}
+
+fn fmt_ip_range(start: u32, end: u32) -> String {
+    if start == end {
+        Ipv4Addr::from(start).to_string()
+    } else {
+        format!("{}-{}", Ipv4Addr::from(start), Ipv4Addr::from(end))
+    }
+}
+
 /// Allocate the next free IPv4 address from `pool_name` (following `next-pool` chain if exhausted).
 pub fn allocate_from_pool(
     pools: &[IpPoolRecord],
@@ -5184,6 +5298,37 @@ fn sync_etc_resolv_conf(servers: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_inventory_counts_unique_used_free_and_conflicts() {
+        let pools = vec![IpPoolRecord {
+            id: "*1".into(),
+            name: "pool1".into(),
+            ranges: "10.0.0.10-10.0.0.19,10.0.0.15-10.0.0.20".into(),
+            next_pool: String::new(),
+            comment: String::new(),
+        }];
+        let claim = |addr: &str, svc: &str, user: &str| PoolClaim {
+            address: addr.into(),
+            service: svc.into(),
+            interface: String::new(),
+            user: user.into(),
+            mac_address: String::new(),
+        };
+        let claims = vec![
+            claim("10.0.0.10", "dhcp", "aa:bb"),
+            claim("10.0.0.11", "pppoe", "budi"),
+            claim("10.0.0.11", "hotspot", "sari"),
+            claim("10.0.0.99", "l2tp", "luar"),
+        ];
+        let inv = build_pool_inventory(&pools, &claims);
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0].total, 11);
+        assert_eq!(inv[0].used, 2);
+        assert_eq!(inv[0].free, 9);
+        assert_eq!(inv[0].conflicts, 1);
+        assert_eq!(inv[0].free_ranges, "10.0.0.12-10.0.0.20");
+    }
 
     #[test]
     fn restore_does_not_count_reserved_builtin_ids() {

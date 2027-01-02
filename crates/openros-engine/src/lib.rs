@@ -8481,15 +8481,15 @@ impl<B: SystemBackend> Engine<B> {
             // ---- IP Pool, DHCP Client/Server/Network/Lease, DNS ----
             ("ip/pool", "print") => {
                 let pools = self.backend.list_pools();
-                let leases = self.backend.list_dhcp_leases();
-                let used_all = openros_sys::list_all_pool_used(&pools, &leases);
+                let claims = collect_pool_claims(&self.backend);
+                let inventory = openros_sys::build_pool_inventory(&pools, &claims);
                 let mut rows = Vec::new();
                 let mut lines = vec![
                     " #  NAME          RANGES                         NEXT-POOL    USED/TOTAL  COMMENT"
                         .to_string(),
                 ];
                 for (i, p) in pools.iter().enumerate() {
-                    let st = openros_sys::compute_pool_stats(p, &used_all);
+                    let st = &inventory[i];
                     lines.push(format!(
                         " {:<2} {:<13} {:<30} {:<12} {}/{:<9} {}",
                         i, p.name, p.ranges, p.next_pool, st.used, st.total, p.comment
@@ -8501,7 +8501,10 @@ impl<B: SystemBackend> Engine<B> {
                     row.insert("next-pool".into(), p.next_pool.clone());
                     row.insert("total".into(), st.total.to_string());
                     row.insert("used".into(), st.used.to_string());
-                    row.insert("available".into(), st.available.to_string());
+                    row.insert("available".into(), st.free.to_string());
+                    row.insert("free".into(), st.free.to_string());
+                    row.insert("conflicts".into(), st.conflicts.to_string());
+                    row.insert("free-ranges".into(), st.free_ranges.clone());
                     row.insert("comment".into(), p.comment.clone());
                     rows.push(row);
                 }
@@ -8560,22 +8563,94 @@ impl<B: SystemBackend> Engine<B> {
             }
             ("ip/pool/used", "print") => {
                 let pools = self.backend.list_pools();
-                let leases = self.backend.list_dhcp_leases();
-                let used = openros_sys::list_all_pool_used(&pools, &leases);
+                let claims = collect_pool_claims(&self.backend);
+                let mut owners: BTreeMap<
+                    String,
+                    std::collections::BTreeSet<(String, String, String)>,
+                > = BTreeMap::new();
+                for c in &claims {
+                    owners.entry(c.address.clone()).or_default().insert((
+                        c.service.clone(),
+                        c.user.clone(),
+                        c.mac_address.to_ascii_lowercase(),
+                    ));
+                }
                 let mut rows = Vec::new();
-                let mut lines =
-                    vec![" #  POOL          ADDRESS          OWNER          INFO".to_string()];
-                for (i, u) in used.iter().enumerate() {
+                let mut lines = vec![
+                    " #  POOL          ADDRESS          SERVICE   INTERFACE     USER             MAC-ADDRESS        CONFLICT"
+                        .to_string(),
+                ];
+                for (i, c) in claims.iter().enumerate() {
+                    let pool_name = pools
+                        .iter()
+                        .find(|p| {
+                            openros_sys::expand_pool_ranges(&pools, &p.name, false)
+                                .iter()
+                                .any(|(_, s, e)| {
+                                    c.address
+                                        .parse::<std::net::Ipv4Addr>()
+                                        .map(|ip| ip >= *s && ip <= *e)
+                                        .unwrap_or(false)
+                                })
+                        })
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default();
+                    let conflict = owners.get(&c.address).map(|o| o.len() > 1).unwrap_or(false);
                     lines.push(format!(
-                        " {:<2} {:<13} {:<16} {:<14} {}",
-                        i, u.pool, u.address, u.owner, u.info
+                        " {:<2} {:<13} {:<16} {:<9} {:<13} {:<16} {:<18} {}",
+                        i,
+                        pool_name,
+                        c.address,
+                        c.service,
+                        c.interface,
+                        c.user,
+                        c.mac_address,
+                        if conflict { "yes" } else { "no" }
                     ));
                     let mut row = BTreeMap::new();
-                    row.insert(".id".into(), u.id.clone());
-                    row.insert("pool".into(), u.pool.clone());
-                    row.insert("address".into(), u.address.clone());
-                    row.insert("owner".into(), u.owner.clone());
-                    row.insert("info".into(), u.info.clone());
+                    row.insert(".id".into(), format!("*PU{}", i + 1));
+                    row.insert("pool".into(), pool_name);
+                    row.insert("address".into(), c.address.clone());
+                    row.insert("owner".into(), format!("{}:{}", c.service, c.user));
+                    row.insert("info".into(), c.mac_address.clone());
+                    row.insert("service".into(), c.service.clone());
+                    row.insert("interface".into(), c.interface.clone());
+                    row.insert("user".into(), c.user.clone());
+                    row.insert("mac-address".into(), c.mac_address.clone());
+                    row.insert(
+                        "conflict".into(),
+                        if conflict { "yes" } else { "no" }.into(),
+                    );
+                    rows.push(row);
+                }
+                Ok(CommandOutput {
+                    text: format!("{}\n", lines.join("\n")),
+                    rows,
+                })
+            }
+            ("ip/pool/inventory", "print") => {
+                let pools = self.backend.list_pools();
+                let claims = collect_pool_claims(&self.backend);
+                let inventory = openros_sys::build_pool_inventory(&pools, &claims);
+                let mut rows = Vec::new();
+                let mut lines = vec![
+                    " #  POOL          TOTAL    USED     FREE     CONFLICTS  FREE-RANGES"
+                        .to_string(),
+                ];
+                for (i, inv) in inventory.iter().enumerate() {
+                    lines.push(format!(
+                        " {:<2} {:<13} {:<8} {:<8} {:<8} {:<10} {}",
+                        i, inv.pool, inv.total, inv.used, inv.free, inv.conflicts, inv.free_ranges
+                    ));
+                    let mut row = BTreeMap::new();
+                    row.insert(".id".into(), format!("*PI{}", i + 1));
+                    row.insert("pool".into(), inv.pool.clone());
+                    row.insert("total".into(), inv.total.to_string());
+                    row.insert("used".into(), inv.used.to_string());
+                    row.insert("free".into(), inv.free.to_string());
+                    row.insert("available".into(), inv.free.to_string());
+                    row.insert("conflicts".into(), inv.conflicts.to_string());
+                    row.insert("free-ranges".into(), inv.free_ranges.clone());
                     rows.push(row);
                 }
                 Ok(CommandOutput {
@@ -16416,6 +16491,142 @@ fn read_xfrm_installed_sa() -> Vec<BTreeMap<String, String>> {
         rows.push(r);
     }
     rows
+}
+
+/// Gather live IP claims from every service for pool inventory: runtime pool
+/// allocations, DHCP leases (static + dynamic), PPP active sessions
+/// (PPPoE/L2TP/SSTP/...), and hotspot active sessions. Identical claims
+/// (e.g. a runtime PPPoE allocation and its ppp/active row) merge into one,
+/// keeping the interface/MAC whichever source knows.
+pub fn collect_pool_claims<B: SystemBackend>(backend: &B) -> Vec<openros_sys::PoolClaim> {
+    let mut claims: Vec<openros_sys::PoolClaim> = Vec::new();
+    let push = |claims: &mut Vec<openros_sys::PoolClaim>, c: openros_sys::PoolClaim| {
+        if c.address.trim().is_empty() {
+            return;
+        }
+        if let Some(existing) = claims
+            .iter_mut()
+            .find(|e| e.address == c.address && e.service == c.service && e.user == c.user)
+        {
+            if existing.interface.is_empty() {
+                existing.interface = c.interface;
+            }
+            if existing.mac_address.is_empty() {
+                existing.mac_address = c.mac_address;
+            }
+            return;
+        }
+        claims.push(c);
+    };
+    let dhcp_iface: BTreeMap<String, String> = backend
+        .list_generic("ip/dhcp-server")
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r.get("name")?.clone(),
+                r.get("interface").cloned().unwrap_or_default(),
+            ))
+        })
+        .collect();
+    let hs_iface: BTreeMap<String, String> = backend
+        .list_generic(hotspot::HS_SERVERS)
+        .iter()
+        .filter_map(|r| {
+            Some((
+                r.get("name")?.clone(),
+                r.get("interface").cloned().unwrap_or_default(),
+            ))
+        })
+        .collect();
+
+    for u in openros_sys::read_runtime_pool_used() {
+        let (service, user) = match u.owner.split_once(':') {
+            Some((svc, usr)) => (svc.to_string(), usr.to_string()),
+            None => (u.owner.clone(), u.info.clone()),
+        };
+        push(
+            &mut claims,
+            openros_sys::PoolClaim {
+                address: u.address,
+                service,
+                interface: String::new(),
+                user,
+                mac_address: String::new(),
+            },
+        );
+    }
+    for lease in backend.list_dhcp_leases() {
+        if lease.disabled {
+            continue;
+        }
+        push(
+            &mut claims,
+            openros_sys::PoolClaim {
+                address: lease.address,
+                service: "dhcp".into(),
+                interface: dhcp_iface.get(&lease.server).cloned().unwrap_or_default(),
+                user: lease.mac_address.clone(),
+                mac_address: lease.mac_address,
+            },
+        );
+    }
+    if let Ok(tsv) = std::fs::read_to_string("/run/openros-dhcp-leases.tsv") {
+        for line in tsv.lines() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 3 {
+                continue;
+            }
+            push(
+                &mut claims,
+                openros_sys::PoolClaim {
+                    address: cols[0].into(),
+                    service: "dhcp".into(),
+                    interface: dhcp_iface.get(cols[2]).cloned().unwrap_or_default(),
+                    user: cols[1].into(),
+                    mac_address: cols[1].into(),
+                },
+            );
+        }
+    }
+    for r in read_active_ppp_sessions() {
+        push(
+            &mut claims,
+            openros_sys::PoolClaim {
+                address: r.get("address").cloned().unwrap_or_default(),
+                service: r.get("service").cloned().unwrap_or_else(|| "pppoe".into()),
+                interface: r.get("interface").cloned().unwrap_or_default(),
+                user: r.get("name").cloned().unwrap_or_default(),
+                mac_address: r.get("caller-id").cloned().unwrap_or_default(),
+            },
+        );
+    }
+    for r in backend.list_generic(hotspot::HS_ACTIVE) {
+        let server = r.get("server").cloned().unwrap_or_default();
+        push(
+            &mut claims,
+            openros_sys::PoolClaim {
+                address: r.get("address").cloned().unwrap_or_default(),
+                service: "hotspot".into(),
+                interface: hs_iface.get(&server).cloned().unwrap_or_default(),
+                user: r.get("user").cloned().unwrap_or_default(),
+                mac_address: r.get("mac-address").cloned().unwrap_or_default(),
+            },
+        );
+    }
+    claims.sort_by(|a, b| {
+        let ka = a
+            .address
+            .parse::<std::net::Ipv4Addr>()
+            .map(u32::from)
+            .unwrap_or(0);
+        let kb = b
+            .address
+            .parse::<std::net::Ipv4Addr>()
+            .map(u32::from)
+            .unwrap_or(0);
+        ka.cmp(&kb).then(a.service.cmp(&b.service))
+    });
+    claims
 }
 
 pub fn read_active_ppp_sessions() -> Vec<BTreeMap<String, String>> {
