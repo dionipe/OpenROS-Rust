@@ -190,24 +190,52 @@ fn decode_basic_auth(header: &str) -> Option<(String, String)> {
     Some((user.to_string(), pass.to_string()))
 }
 
-fn read_proc_net_dev() -> BTreeMap<String, (u64, u64, u64, u64)> {
+#[derive(Clone, Copy, Default)]
+struct ProcNetDevCounters {
+    rx_bytes: u64,
+    rx_packets: u64,
+    rx_errors: u64,
+    rx_drops: u64,
+    tx_bytes: u64,
+    tx_packets: u64,
+    tx_errors: u64,
+    tx_drops: u64,
+}
+
+fn read_proc_net_dev() -> BTreeMap<String, ProcNetDevCounters> {
+    match std::fs::read_to_string("/proc/net/dev") {
+        Ok(txt) => parse_proc_net_dev(&txt),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+fn parse_proc_net_dev(txt: &str) -> BTreeMap<String, ProcNetDevCounters> {
     let mut map = BTreeMap::new();
-    let Ok(txt) = std::fs::read_to_string("/proc/net/dev") else {
-        return map;
-    };
     for line in txt.lines().skip(2) {
         let Some((name_part, rest)) = line.split_once(':') else {
             continue;
         };
-        let cols: Vec<u64> = rest
-            .split_whitespace()
-            .filter_map(|s| s.parse::<u64>().ok())
-            .collect();
-        if cols.len() >= 10 {
-            map.insert(
-                name_part.trim().to_string(),
-                (cols[0], cols[1], cols[8], cols[9]),
-            );
+        // Parse positionally: filtering out a non-numeric column would
+        // shift every later column into the wrong counter.
+        let cols: Vec<&str> = rest.split_whitespace().collect();
+        if cols.len() < 12 {
+            continue;
+        }
+        let parse = |idx: usize| cols[idx].parse::<u64>().ok();
+        let counters = (|| {
+            Some(ProcNetDevCounters {
+                rx_bytes: parse(0)?,
+                rx_packets: parse(1)?,
+                rx_errors: parse(2)?,
+                rx_drops: parse(3)?,
+                tx_bytes: parse(8)?,
+                tx_packets: parse(9)?,
+                tx_errors: parse(10)?,
+                tx_drops: parse(11)?,
+            })
+        })();
+        if let Some(counters) = counters {
+            map.insert(name_part.trim().to_string(), counters);
         }
     }
     map
@@ -839,7 +867,13 @@ fn authorize_rest_request<B: SystemBackend>(
         Ok((canonical, stored_hash)) if openros_auth::verify_password(&pass, &stored_hash) => {
             Ok(canonical)
         }
-        _ => Err(()),
+        Ok(_) => Err(()),
+        Err(_) => {
+            if !pass.is_empty() {
+                openros_auth::dummy_verify_password(&pass);
+            }
+            Err(())
+        }
     };
     let actor = {
         let mut guard = auth.lock().expect("auth mutex poisoned");
@@ -1064,6 +1098,21 @@ fn validate_host_and_origin<B: SystemBackend>(
     Ok(())
 }
 
+/// First words of anything shown with parts left out.
+const HIDDEN_MARKER: &str = "# Hidden by OpenROS-Rust";
+
+/// Blank the credentials that reach the generated routing configuration. In routing tables
+/// `community` is a BGP community, not an SNMP one, so it stays.
+fn hide_routing_secrets(tables: &mut BTreeMap<String, Vec<BTreeMap<String, String>>>) {
+    for row in tables.values_mut().flatten() {
+        for (key, value) in row.iter_mut() {
+            if key != "community" && !value.is_empty() && openros_engine::is_secret_param_key(key) {
+                *value = "***".into();
+            }
+        }
+    }
+}
+
 /// Handle a single REST / WebFig HTTP request against `engine` and `auth`.
 pub fn handle_http_request<B: SystemBackend + 'static>(
     req: &HttpRequest,
@@ -1134,8 +1183,7 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
         let iface_json: Vec<JsonValue> = ifaces
             .into_iter()
             .map(|i| {
-                let (rx_b, rx_p, tx_b, tx_p) =
-                    counters.get(&i.name).copied().unwrap_or((0, 0, 0, 0));
+                let c = counters.get(&i.name).copied().unwrap_or_default();
                 json!({
                     "name": i.name,
                     "type": i.kind,
@@ -1144,10 +1192,14 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
                     "mac": i.mac,
                     "running": i.running,
                     "disabled": i.disabled,
-                    "rx_bytes": rx_b,
-                    "rx_packets": rx_p,
-                    "tx_bytes": tx_b,
-                    "tx_packets": tx_p,
+                    "rx_bytes": c.rx_bytes,
+                    "rx_packets": c.rx_packets,
+                    "rx_errors": c.rx_errors,
+                    "rx_drops": c.rx_drops,
+                    "tx_bytes": c.tx_bytes,
+                    "tx_packets": c.tx_packets,
+                    "tx_errors": c.tx_errors,
+                    "tx_drops": c.tx_drops,
                 })
             })
             .collect();
@@ -1448,13 +1500,18 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
 
     // User Manager (FreeRADIUS 3.x) live telemetry, reload & radtest endpoints for WebFig
     if menu_path == "user-manager/status" && req.method == "GET" {
-        let (live, tables) = {
+        let (live, mut tables, sensitive) = {
             let guard = engine.lock().expect("engine mutex poisoned");
             (
                 guard.files_dir() == std::path::Path::new("/rw/files"),
                 guard.backend().snapshot().generic_tables,
+                guard.actor_has_policy(&actor, Policy::Sensitive),
             )
         };
+        // The rendered clients.conf and users files carry secrets and passwords.
+        if !sensitive {
+            openros_engine::mask_secret_values(&mut tables);
+        }
         let st = openros_engine::user_manager::collect_status(&tables, live);
         return HttpResponse::json(200, "OK", &json!(st));
     }
@@ -1530,26 +1587,52 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
         };
     }
 
+    // Saving a view that had parts hidden would overwrite the real file with it.
+    if req.method == "POST"
+        && matches!(
+            menu_path,
+            "routing/bird/custom-config" | "tool/proxy-lb/raw-config"
+        )
+        && serde_json::from_slice::<JsonValue>(&req.body).is_ok_and(|v| {
+            v["content"]
+                .as_str()
+                .is_some_and(|c| c.contains(HIDDEN_MARKER))
+        })
+    {
+        return HttpResponse::json(
+            400,
+            "Bad Request",
+            &json!({"error": 400, "message": "content is a view with parts hidden; saving it needs the sensitive policy"}),
+        );
+    }
+
     // Hybrid Routing (BIRD 3 BGP + FRR MPLS/OSPF) live telemetry & control endpoints for WebFig
     if menu_path == "routing/bird/status" && req.method == "GET" {
-        let (live, tables, tz_offset) = {
+        let (live, mut tables, tz_offset, sensitive) = {
             let guard = engine.lock().expect("engine mutex poisoned");
             (
                 guard.files_dir() == std::path::Path::new("/rw/files"),
                 guard.backend().snapshot().generic_tables,
                 guard.system_tz_offset_secs(),
+                guard.actor_has_policy(&actor, Policy::Sensitive),
             )
         };
+        if !sensitive {
+            hide_routing_secrets(&mut tables);
+        }
         let cfg = openros_routing::routing_config_from_tables(&tables);
         let rendered =
             openros_routing::render_bird_config(&cfg, Some(openros_routing::BIRD_CUSTOM_CONF_PATH))
                 .unwrap_or_else(|e| format!("# render error: {e}\n"));
-        let active_conf = if live {
+        // The files on disk carry the TCP MD5 passwords and whatever was typed by hand.
+        let active_conf = if live && sensitive {
             std::fs::read_to_string(openros_routing::BIRD_CONF_PATH).unwrap_or(rendered)
         } else {
             rendered
         };
-        let custom_conf = if live {
+        let custom_conf = if !sensitive {
+            format!("{HIDDEN_MARKER}: the custom configuration needs the sensitive policy\n")
+        } else if live {
             std::fs::read_to_string(openros_routing::BIRD_CUSTOM_CONF_PATH).unwrap_or_else(|_| {
                 "# OpenROS-Rust custom BIRD 3 configuration (preserved across reloads)\n".into()
             })
@@ -1676,17 +1759,19 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
     }
 
     if menu_path == "routing/frr/status" && req.method == "GET" {
-        let (live, tables) = {
+        let (live, tables, sensitive) = {
             let guard = engine.lock().expect("engine mutex poisoned");
             (
                 guard.files_dir() == std::path::Path::new("/rw/files"),
                 guard.backend().snapshot().generic_tables,
+                guard.actor_has_policy(&actor, Policy::Sensitive),
             )
         };
         let cfg = openros_routing::routing_config_from_tables(&tables);
         let rendered = openros_routing::render_frr_config(&cfg)
             .unwrap_or_else(|e| format!("! render error: {e}\n"));
-        let active_conf = if live {
+        // Lines added to the file by hand are kept on reload and may hold passwords.
+        let active_conf = if live && sensitive {
             std::fs::read_to_string("/etc/frr/frr.conf").unwrap_or(rendered)
         } else {
             rendered
@@ -2150,12 +2235,17 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
 
     // Accel-PPP (BRAS PPPoE Server) live status & actions
     if menu_path == "ppp/accel/status" && req.method == "GET" {
-        let snap = engine
-            .lock()
-            .expect("engine mutex poisoned")
-            .backend()
-            .snapshot();
-        let st = openros_engine::accel_ppp::collect_status(&snap);
+        let (snap, sensitive) = {
+            let guard = engine.lock().expect("engine mutex poisoned");
+            (
+                guard.backend().snapshot(),
+                guard.actor_has_policy(&actor, Policy::Sensitive),
+            )
+        };
+        let mut st = openros_engine::accel_ppp::collect_status(&snap);
+        if !sensitive {
+            st.config_text = openros_engine::accel_ppp::config_without_secrets(snap);
+        }
         let sessions = openros_engine::accel_ppp::list_accel_sessions();
         return HttpResponse::json(
             200,
@@ -2501,7 +2591,7 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
     // Proxy-LB raw haproxy.cfg GET/POST endpoint for WebFig editor
     if menu_path == "tool/proxy-lb/raw-config" {
         if req.method == "GET" {
-            let (cfg_path, rendered) = {
+            let (cfg_path, rendered, sensitive) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 let path = openros_engine::proxy_lb::config_path_for(guard.files_dir());
                 let s = guard
@@ -2515,9 +2605,15 @@ pub fn handle_http_request<B: SystemBackend + 'static>(
                 (
                     path,
                     openros_engine::proxy_lb::render_haproxy_cfg(&s, &fe, &be),
+                    guard.actor_has_policy(&actor, Policy::Sensitive),
                 )
             };
-            let content = std::fs::read_to_string(&cfg_path).unwrap_or(rendered);
+            // A hand-edited file may hold passwords; the generated one does not.
+            let content = if sensitive {
+                std::fs::read_to_string(&cfg_path).unwrap_or(rendered)
+            } else {
+                format!("{HIDDEN_MARKER}: manual edits need the sensitive policy\n{rendered}")
+            };
             return HttpResponse::json(
                 200,
                 "OK",
@@ -2938,11 +3034,13 @@ fn handle_generic_rest<B: SystemBackend>(
 ) -> HttpResponse {
     match method {
         "GET" => {
-            let (mut rows, live) = {
+            let (mut rows, live, hide_env_values) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 (
                     guard.backend().list_generic(rest_table),
                     guard.files_dir() == std::path::Path::new("/rw/files"),
+                    rest_table == "container/envs"
+                        && !guard.actor_has_policy(actor, Policy::Sensitive),
                 )
             };
             // Never echo credential-shaped fields back over REST on ANY table -- this project's
@@ -2953,6 +3051,9 @@ fn handle_generic_rest<B: SystemBackend>(
             // already redacted against), not per-table, so a new table with a secret-shaped
             // field is covered automatically instead of needing its own special case.
             for r in &mut rows {
+                if hide_env_values {
+                    r.remove("value");
+                }
                 let secret_keys: Vec<String> = r
                     .keys()
                     .filter(|k| openros_engine::is_secret_param_key(k))
@@ -3395,30 +3496,40 @@ where
                         .eq_ignore_ascii_case("authorization")
                         .then(|| v.trim().to_string())
                 });
-                let preauth_ok = auth_hdr.as_deref().and_then(decode_basic_auth).is_some_and(
-                    |(u, p)| {
-                        // OR-36: Verify password outside `AuthStore` mutex.
-                        let lookup = {
-                            let guard = auth.lock().expect("auth mutex poisoned");
-                            if guard.is_ip_locked(&peer_addr).is_some() {
-                                Err("locked".to_string())
-                            } else {
-                                guard.lookup_credentials(&u, &p, Policy::RestApi)
+                let preauth_ok =
+                    auth_hdr
+                        .as_deref()
+                        .and_then(decode_basic_auth)
+                        .is_some_and(|(u, p)| {
+                            // OR-36: Verify password outside `AuthStore` mutex.
+                            let lookup = {
+                                let guard = auth.lock().expect("auth mutex poisoned");
+                                if guard.is_ip_locked(&peer_addr).is_some() {
+                                    Err("locked".to_string())
+                                } else {
+                                    guard.lookup_credentials(&u, &p, Policy::RestApi)
+                                }
+                            };
+                            if matches!(&lookup, Err(e) if e == "locked") {
+                                return false;
                             }
-                        };
-                        if matches!(&lookup, Err(e) if e == "locked") {
-                            return false;
-                        }
-                        let ok = matches!(lookup, Ok((_, hash)) if openros_auth::verify_password(&p, &hash));
-                        // A guess refused here never reaches the normal login path.
-                        if !ok {
-                            auth.lock()
-                                .expect("auth mutex poisoned")
-                                .record_login_failure(&peer_addr);
-                        }
-                        ok
-                    },
-                );
+                            let ok = match lookup {
+                                Ok((_, hash)) => openros_auth::verify_password(&p, &hash),
+                                Err(_) => {
+                                    if !p.is_empty() {
+                                        openros_auth::dummy_verify_password(&p);
+                                    }
+                                    false
+                                }
+                            };
+                            // A guess refused here never reaches the normal login path.
+                            if !ok {
+                                auth.lock()
+                                    .expect("auth mutex poisoned")
+                                    .record_login_failure(&peer_addr);
+                            }
+                            ok
+                        });
                 if !preauth_ok {
                     let resp = HttpResponse::unauthorized();
                     let _ = stream.write_all(&resp.to_wire_bytes()).await;
@@ -3524,6 +3635,11 @@ async fn handle_streaming_exec<B: SystemBackend + 'static, S: AsyncWriteExt + Un
     engine: &Arc<Mutex<Engine<B>>>,
     auth: &Arc<Mutex<AuthStore>>,
 ) -> io::Result<()> {
+    // This endpoint does not go through `handle_http_request`, so it repeats its Host check.
+    if let Err(resp) = validate_host_and_origin(req, engine) {
+        stream.write_all(&resp.to_wire_bytes()).await?;
+        return stream.flush().await;
+    }
     let actor = match authorize_rest_request(req, engine, auth, true) {
         Ok(canonical) => canonical,
         Err(resp) => {
@@ -4677,6 +4793,59 @@ mod tests {
     }
 
     #[test]
+    fn streaming_exec_rejects_foreign_host_and_origin() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+            engine
+                .lock()
+                .unwrap()
+                .execute("/system identity set name=edge1", "admin")
+                .unwrap();
+            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("secret123")));
+            for (host, origin, allowed) in [
+                ("192.168.88.1", Some("http://192.168.88.1"), true),
+                ("[fd00::1]", Some("http://[fd00::1]"), true),
+                ("[fd00::1]:8080", Some("http://[fd00::1]:8080"), true),
+                ("edge1", Some("http://edge1"), true),
+                ("192.168.88.1", None, true),
+                ("evil.example", Some("http://evil.example"), false),
+                ("evil.example", None, false),
+                ("192.168.88.1", Some("http://evil.example"), false),
+            ] {
+                let mut headers = BTreeMap::new();
+                headers.insert("host".into(), host.into());
+                if let Some(origin) = origin {
+                    headers.insert("origin".into(), origin.into());
+                }
+                // admin:secret123
+                headers.insert("authorization".into(), "Basic YWRtaW46c2VjcmV0MTIz".into());
+                headers.insert("x-openros-request".into(), "1".into());
+                let req = HttpRequest {
+                    method: "POST".into(),
+                    path: "/rest/exec/stream".into(),
+                    headers,
+                    body: br#"{"command":"/system identity print"}"#.to_vec(),
+                };
+                let mut buf = Vec::new();
+                handle_streaming_exec(&req, &mut buf, &engine, &auth)
+                    .await
+                    .unwrap();
+                let wire = String::from_utf8_lossy(&buf);
+                let status = if allowed {
+                    "HTTP/1.1 200 "
+                } else {
+                    "HTTP/1.1 403 "
+                };
+                assert!(wire.starts_with(status), "{host} {origin:?}: {wire}");
+            }
+        });
+    }
+
+    #[test]
     fn webfig_xhr_suppresses_basic_auth_popup_header() {
         let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
         let auth = Arc::new(Mutex::new(AuthStore::default()));
@@ -4935,6 +5104,55 @@ mod tests {
             !body2.contains("radsec123"),
             "shared-secret leaked over REST GET on a table with no prior special case: {body2}"
         );
+    }
+
+    #[test]
+    fn status_pages_hide_credentials_without_sensitive_policy() {
+        let mut eng = Engine::new(MockBackend::new());
+        for command in [
+            "/user group add name=viewer policy=read,web,api,rest-api",
+            "/user add name=looker group=viewer password=lookpw",
+            "/user add name=boss group=full password=bosspw",
+            "/user-manager router add name=nas1 address=192.0.2.9 shared-secret=NasSecret1",
+            "/user-manager user add name=budi password=UserPass1",
+            "/radius add address=203.0.113.5 secret=RadSecret1 service=ppp",
+            "/ppp aaa set use-radius=yes",
+        ] {
+            eng.execute(command, "admin").unwrap();
+        }
+        let mut auth_store = AuthStore::with_admin_password("adminpw");
+        auth_store.sync_from_tables(
+            &eng.backend().list_generic("user/group"),
+            &eng.backend().list_generic("user"),
+        );
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(auth_store));
+
+        let get = |user: &str, password: &str, path: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".into(), basic_hdr(user, password));
+            let req = HttpRequest {
+                method: "GET".into(),
+                path: path.into(),
+                headers,
+                body: Vec::new(),
+            };
+            let resp = handle_http_request(&req, &engine, &auth);
+            assert_eq!(resp.status, 200, "{path}");
+            String::from_utf8_lossy(&resp.body).into_owned()
+        };
+        for path in ["/rest/user-manager/status", "/rest/ppp/accel/status"] {
+            let full = get("boss", "bosspw", path);
+            let hidden = get("looker", "lookpw", path);
+            assert!(hidden.contains("***"), "{hidden}");
+            for secret in ["NasSecret1", "UserPass1", "RadSecret1"] {
+                assert!(!hidden.contains(secret), "{path}: {hidden}");
+            }
+            assert!(
+                full.contains("NasSecret1") || full.contains("RadSecret1"),
+                "{full}"
+            );
+        }
     }
 
     #[test]
@@ -5283,6 +5501,74 @@ mod tests {
     }
 
     #[test]
+    fn proc_net_dev_parser_keeps_columns_aligned_and_reads_drops_errors() {
+        let txt = "Inter-|   Receive                                                |  Transmit\n\
+                     face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n\
+                       eth0: 1000 10 1 2 0 0 0 0 2000 20 3 4 0 0 0 0\n\
+                       eth1: 1000 xx 1 2 0 0 0 0 2000 20 3 4 0 0 0 0\n";
+        let map = parse_proc_net_dev(txt);
+        let eth0 = map.get("eth0").expect("eth0 counters");
+        assert_eq!(
+            (
+                eth0.rx_bytes,
+                eth0.rx_packets,
+                eth0.rx_errors,
+                eth0.rx_drops
+            ),
+            (1000, 10, 1, 2)
+        );
+        assert_eq!(
+            (
+                eth0.tx_bytes,
+                eth0.tx_packets,
+                eth0.tx_errors,
+                eth0.tx_drops
+            ),
+            (2000, 20, 3, 4)
+        );
+        // A non-numeric column must not shift the remaining columns into
+        // the wrong counters; the malformed line is skipped instead.
+        assert!(!map.contains_key("eth1"));
+    }
+
+    #[test]
+    fn container_env_values_are_not_listed_without_sensitive() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+        for line in [
+            "/user add name=viewer group=read password=ViewPass!1",
+            "/container envs add name=app key=DB_PASSWORD value=EnvSecret!42",
+        ] {
+            engine.lock().unwrap().execute(line, "admin").unwrap();
+        }
+        auth.lock()
+            .unwrap()
+            .add_user("viewer", "read", "ViewPass!1", "")
+            .unwrap();
+        for path in ["/rest/container/envs", "/rest/generic/container/envs"] {
+            for (user, pass, visible) in [("viewer", "ViewPass!1", false), ("admin", "pw123", true)]
+            {
+                let mut headers = BTreeMap::new();
+                headers.insert("authorization".into(), basic_hdr(user, pass));
+                let req = HttpRequest {
+                    method: "GET".into(),
+                    path: path.into(),
+                    headers,
+                    body: Vec::new(),
+                };
+                let resp = handle_http_request(&req, &engine, &auth);
+                assert_eq!(resp.status, 200, "{user} {path}");
+                let body = String::from_utf8_lossy(&resp.body);
+                assert_eq!(
+                    body.contains("EnvSecret!42"),
+                    visible,
+                    "{user} {path}: {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn routeros_style_rest_get_never_echoes_secrets() {
         let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
         let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
@@ -5320,5 +5606,81 @@ mod tests {
         // A query on a secret must not confirm a guessed value.
         let body = get("/rest/ip/ipsec/identity?secret=rahasia-uji-123");
         assert!(!body.contains("cabang"), "{body}");
+    }
+
+    #[test]
+    fn routing_and_proxy_views_hide_credentials_without_sensitive_policy() {
+        let mut eng = Engine::new(MockBackend::new());
+        for command in [
+            "/user group add name=viewer policy=read,web,api,rest-api,write,policy",
+            "/user add name=looker group=viewer password=lookpw",
+            "/user add name=boss group=full password=bosspw",
+            "/routing bgp connection add name=p1 remote.address=192.0.2.2 remote.as=65002 as=65001 tcp-md5-key=Md5Secret1",
+            "/routing filter rule add chain=out rule=\"set bgp-communities 65001:100; accept\" community=65001:100",
+        ] {
+            eng.execute(command, "admin").unwrap();
+        }
+        let mut auth_store = AuthStore::with_admin_password("adminpw");
+        auth_store.sync_from_tables(
+            &eng.backend().list_generic("user/group"),
+            &eng.backend().list_generic("user"),
+        );
+        let engine = Arc::new(Mutex::new(eng));
+        let auth = Arc::new(Mutex::new(auth_store));
+
+        let call = |user: &str, password: &str, method: &str, path: &str, body: &str| {
+            let mut headers = BTreeMap::new();
+            headers.insert("authorization".into(), basic_hdr(user, password));
+            headers.insert("x-openros-request".into(), "1".into());
+            let req = HttpRequest {
+                method: method.into(),
+                path: path.into(),
+                headers,
+                body: body.as_bytes().to_vec(),
+            };
+            let resp = handle_http_request(&req, &engine, &auth);
+            (
+                resp.status,
+                String::from_utf8_lossy(&resp.body).into_owned(),
+            )
+        };
+        for path in [
+            "/rest/routing/bird/status",
+            "/rest/generic/routing/bgp/connection",
+        ] {
+            let (status, hidden) = call("looker", "lookpw", "GET", path, "");
+            assert_eq!(status, 200, "{path}");
+            assert!(!hidden.contains("Md5Secret1"), "{path}: {hidden}");
+        }
+        let (_, full) = call("boss", "bosspw", "GET", "/rest/routing/bird/status", "");
+        assert!(full.contains("Md5Secret1"), "{full}");
+        let (_, hidden) = call("looker", "lookpw", "GET", "/rest/routing/bird/status", "");
+        assert!(hidden.contains("password \\\"***\\\""), "{hidden}");
+        let view: JsonValue = serde_json::from_str(&hidden).unwrap();
+        let conf = view["rendered_config"].as_str().unwrap();
+        assert!(conf.contains("bgp_community.add((65001, 100));"), "{conf}");
+        let custom = view["custom_config"].as_str().unwrap();
+        assert!(custom.contains(HIDDEN_MARKER), "{custom}");
+
+        // What was shown with parts hidden cannot be saved back over the real file.
+        for path in [
+            "/rest/routing/bird/custom-config",
+            "/rest/tool/proxy-lb/raw-config",
+        ] {
+            let body = format!("{{\"content\": \"{HIDDEN_MARKER}\"}}");
+            assert_eq!(
+                call("looker", "lookpw", "POST", path, &body).0,
+                400,
+                "{path}"
+            );
+        }
+        let (_, proxy) = call(
+            "looker",
+            "lookpw",
+            "GET",
+            "/rest/tool/proxy-lb/raw-config",
+            "",
+        );
+        assert!(proxy.contains(HIDDEN_MARKER), "{proxy}");
     }
 }

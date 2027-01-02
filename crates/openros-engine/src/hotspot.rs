@@ -401,7 +401,14 @@ pub fn authenticate_guest(
             .iter()
             .find(|p| p.get("name").map(String::as_str) == Some(up_name))
             .and_then(|p| p.get("shared-users"))
-            .and_then(|s| s.parse::<usize>().ok())
+            .map(|s| {
+                let s = s.trim();
+                if s.eq_ignore_ascii_case("unlimited") {
+                    0
+                } else {
+                    s.parse::<usize>().unwrap_or(1)
+                }
+            })
             .unwrap_or(1);
         if shared_limit > 0 {
             let current_sessions = active
@@ -588,5 +595,46 @@ mod tests {
         assert_eq!(parse_duration_secs("none"), 0);
         assert_eq!(parse_duration_secs("bogus"), 0);
         assert_eq!(parse_duration_secs("1x02:00:00"), 0);
+    }
+    #[test]
+    fn shared_users_unlimited_allows_more_than_one_session() {
+        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let mut tables: BTreeMap<String, Vec<BTreeMap<String, String>>> = BTreeMap::new();
+        tables.insert(
+            HS_USERS.into(),
+            vec![row(&[
+                ("name", "budi"),
+                ("password", "rahasia"),
+                ("profile", "default"),
+            ])],
+        );
+        tables.insert(
+            HS_USER_PROFILES.into(),
+            vec![row(&[("name", "default"), ("shared-users", "unlimited")])],
+        );
+        tables.insert(
+            HS_ACTIVE.into(),
+            vec![
+                row(&[("user", "budi"), ("address", "10.5.50.2")]),
+                row(&[("user", "budi"), ("address", "10.5.50.3")]),
+            ],
+        );
+        let result = authenticate_guest(&tables, "budi", "rahasia", "10.5.50.4", "", false);
+        assert!(
+            result.is_ok(),
+            "unlimited shared-users rejected: {result:?}"
+        );
+
+        // A numeric limit still applies.
+        tables.insert(
+            HS_USER_PROFILES.into(),
+            vec![row(&[("name", "default"), ("shared-users", "2")])],
+        );
+        assert!(authenticate_guest(&tables, "budi", "rahasia", "10.5.50.4", "", false).is_err());
     }
 }

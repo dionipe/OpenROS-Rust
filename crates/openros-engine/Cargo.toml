@@ -9,11 +9,13 @@ license.workspace = true
 test-paths = []
 
 [dependencies]
+libc = "0.2"
 openros-auth = { path = "../openros-auth" }
 openros-backup = { path = "../openros-backup" }
 openros-daemons = { path = "../openros-daemons" }
 openros-firewall = { path = "../openros-firewall" }
 openros-model = { path = "../openros-model" }
+openros-pkgsig = { path = "../openros-pkgsig" }
 openros-qos = { path = "../openros-qos" }
 openros-routing = { path = "../openros-routing" }
 openros-store = { path = "../openros-store" }

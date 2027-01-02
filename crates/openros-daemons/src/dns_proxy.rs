@@ -152,6 +152,13 @@ pub fn build_servfail(query_pkt: &[u8], q: &DnsQuestion) -> Vec<u8> {
     build_error_response(query_pkt, q, 2)
 }
 
+/// True for server-error RCODEs (FORMERR, SERVFAIL, NOTIMP, REFUSED): the
+/// upstream failed to answer, so the next upstream should be tried and the
+/// response must never be cached. NOERROR and NXDOMAIN are definitive.
+fn is_server_error_response(raw: &[u8]) -> bool {
+    raw.len() >= 12 && matches!(raw[3] & 0x0F, 1 | 2 | 4 | 5)
+}
+
 fn build_error_response(query_pkt: &[u8], q: &DnsQuestion, rcode: u16) -> Vec<u8> {
     let mut resp = Vec::with_capacity(q.question_end);
     resp.extend_from_slice(&q.id.to_be_bytes());
@@ -661,6 +668,11 @@ impl DnsResolver {
         raw_response: Vec<u8>,
         ttl: Duration,
     ) {
+        // Never cache a server-error response: it would shadow a later
+        // successful answer from another upstream until the TTL expires.
+        if is_server_error_response(&raw_response) {
+            return;
+        }
         let now = Instant::now();
         // OR-72: Evict expired entries first, then oldest 10% — never wipe the entire cache.
         if self.cache.len() >= 8192 {
@@ -771,6 +783,7 @@ async fn resolve_with_upstream(
         let guard = resolver.lock().expect("dns resolver mutex poisoned");
         guard.upstreams_for(&q.qname)
     };
+    let mut last_error: Option<Vec<u8>> = None;
     for upstream in upstreams {
         let bind_addr = if upstream.is_ipv6() {
             "[::]:0"
@@ -803,6 +816,12 @@ async fn resolve_with_upstream(
                     let mut resp_vec = up_buf[..un].to_vec();
                     // Restore client's original TXID before returning and caching
                     resp_vec[0..2].copy_from_slice(&q.id.to_be_bytes());
+                    if is_server_error_response(&resp_vec) {
+                        // This upstream failed to answer; try the next one
+                        // instead of returning (and caching) its error.
+                        last_error = Some(resp_vec);
+                        break;
+                    }
                     // [G-10] Cache using the response's minimum RR TTL (skip caching when TTL is 0)
                     let ttl_secs = extract_min_ttl(&resp_vec).unwrap_or(60).min(86_400);
                     if ttl_secs > 0 {
@@ -820,8 +839,10 @@ async fn resolve_with_upstream(
             }
         }
     }
-    // [G-11] Return SERVFAIL (RCODE 2) instead of NXDOMAIN when upstreams are unreachable
-    Some(build_servfail(&query, &q))
+    // Every upstream either timed out or returned a server error. Surface
+    // the last upstream error if there was one; otherwise [G-11] SERVFAIL
+    // (RCODE 2) instead of NXDOMAIN when upstreams are unreachable.
+    Some(last_error.unwrap_or_else(|| build_servfail(&query, &q)))
 }
 
 pub async fn serve_udp_on_socket(
@@ -1041,6 +1062,18 @@ mod tests {
             drop(cli);
             srv.await.unwrap().unwrap();
         });
+    }
+
+    #[test]
+    fn servfail_response_is_not_cached() {
+        let mut res = DnsResolver::default();
+        let q = build_query(0x3333, "flaky.test", QTYPE_A);
+        let pq = parse_query(&q).unwrap();
+        let sf = build_servfail(&q, &pq);
+        res.insert_cache("flaky.test".into(), QTYPE_A, sf, Duration::from_secs(60));
+        // A cached SERVFAIL would shadow a later successful upstream answer.
+        assert!(res.resolve_local(&q, Instant::now()).is_none());
+        assert!(res.cache_snapshot(Instant::now()).is_empty());
     }
 
     #[test]

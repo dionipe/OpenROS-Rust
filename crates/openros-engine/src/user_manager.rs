@@ -236,19 +236,18 @@ pub fn render_freeradius_clients(routers: &[BTreeMap<String, String>]) -> String
         }
         let mut secret = r
             .get("shared-secret")
-            .map(|s| s.replace('"', ""))
+            .map(|s| radius_escape(&s.replace('"', ""), '"'))
             .unwrap_or_default();
         if secret.is_empty()
             && (cname == "localhost" || ip == "127.0.0.1")
             && let Some(local) = local_radius_secret(routers)
         {
-            secret = local;
+            secret = radius_escape(&local, '"');
         }
         // A remote router without a secret gets no client entry.
         if secret.is_empty() {
             continue;
         }
-        let secret = radius_escape(&secret, '"');
         out.push_str(&format!(
             "client {cname} {{\n    ipaddr = {ip}\n    secret = \"{secret}\"\n    nas_type = mikrotik\n}}\n\n"
         ));
@@ -286,23 +285,26 @@ pub fn render_freeradius_users(
             continue;
         }
         let uname = u.get("name").map(String::as_str).unwrap_or("").trim();
-        if uname.is_empty() {
-            continue;
-        }
-        let Some(user_token) = radius_user_token(uname) else {
-            continue;
-        };
-        let pass = u.get("password").map(String::as_str).unwrap_or("");
         // Control characters are dropped from the file, so such a password is empty too.
-        if pass.chars().all(char::is_control) {
+        let password = u.get("password").map(String::as_str).unwrap_or("");
+        if !uname.is_empty() && password.chars().all(char::is_control) {
             eprintln!(
                 "warning: user-manager user '{}' not enabled: it has no password",
                 uname.escape_debug()
             );
             continue;
         }
-        let pass = radius_value(pass);
-        let shared = parse_u32_field(u, "shared-users", 1);
+        if uname.is_empty() {
+            continue;
+        }
+        let Some(user_token) = radius_user_token(uname) else {
+            continue;
+        };
+        let pass = radius_value(u.get("password").map(String::as_str).unwrap_or(""));
+        let shared = match u.get("shared-users").map(|s| s.trim()) {
+            Some(s) if s.eq_ignore_ascii_case("unlimited") => 0,
+            _ => parse_u32_field(u, "shared-users", 1),
+        };
         let caller_id = u.get("caller-id").map(String::as_str).unwrap_or("").trim();
 
         let mut check_items = vec![format!("Cleartext-Password := {pass}")];
@@ -854,6 +856,18 @@ mod tests {
             true,
             "Sent Access-Request Id 1 from 0.0.0.0:12345 to 127.0.0.1:1812\nReceived Access-Accept Id 1 from 127.0.0.1:1812"
         ));
+    }
+    #[test]
+    fn shared_users_unlimited_omits_simultaneous_use() {
+        let mut u = BTreeMap::new();
+        u.insert("name".into(), "carol".into());
+        u.insert("password".into(), "secret".into());
+        u.insert("shared-users".into(), "unlimited".into());
+        let cfg = render_freeradius_users(&[u], &[], &[], &[], &[]);
+        assert!(
+            !cfg.contains("Simultaneous-Use"),
+            "unlimited shared-users rendered a session cap: {cfg}"
+        );
     }
 
     #[test]

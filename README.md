@@ -23,7 +23,7 @@
 
 ## What's New (`v0.6.x`–`v0.9.0`)
 
-- **Security Baseline & Major Feature Update (`v0.9.0` — 80/80 Security Audit Remediation + Community PRs [#38](https://github.com/dionipe/OpenROS-Rust/pull/38)–[#83](https://github.com/dionipe/OpenROS-Rust/pull/83))**:
+- **Security Baseline & Major Feature Update (`v0.9.0` — 80/80 Security Audit Remediation + Community PRs [#38](https://github.com/dionipe/OpenROS-Rust/pull/38)–[#152](https://github.com/dionipe/OpenROS-Rust/pull/152))**:
   - **Ed25519 Signed Packages & Plaintext LAN Gate (PR [#54](https://github.com/dionipe/OpenROS-Rust/pull/54) & [#81](https://github.com/dionipe/OpenROS-Rust/pull/81), by @betmenxsec & @dulcode)**: Added `openros-pkgsig` + static `openros-verify` binary; core and extra `.orospkg` archives carry Ed25519 `SHA256SUMS.sig` verified fail-closed in initramfs, plus a first-boot plaintext LAN provisioning gate for `www`/`api`/`winbox`.
   - **Authentication, RBAC & Management Plane Hardening (Stages 1–3 + GHSA-2v52-v4c2-932j + PR [#55](https://github.com/dionipe/OpenROS-Rust/pull/55), [#61](https://github.com/dionipe/OpenROS-Rust/pull/61), [#63](https://github.com/dionipe/OpenROS-Rust/pull/63), [#64](https://github.com/dionipe/OpenROS-Rust/pull/64), [#70](https://github.com/dionipe/OpenROS-Rust/pull/70), [#75](https://github.com/dionipe/OpenROS-Rust/pull/75))**: Blank passwords rejected across all network services (console-only), stable non-reused SSH UIDs & disabled legacy `scp` in container shell, `Policy::Sensitive` redaction across CLI/REST/ROSAPI/export, per-device random `.device-backup.key`, `SO_PEERCRED` IPC auth, centralized input/path/URL validation, generic REST username validation preventing `/etc/passwd` injection, and HAProxy `proxy-lb` host:port allowlisting.
   - **Fail-Closed Firewall, IPv6 & Network Services Hardening (Stages 4–6, 9 + PR [#56](https://github.com/dionipe/OpenROS-Rust/pull/56), [#60](https://github.com/dionipe/OpenROS-Rust/pull/60), [#62](https://github.com/dionipe/OpenROS-Rust/pull/62), [#67](https://github.com/dionipe/OpenROS-Rust/pull/67), [#71](https://github.com/dionipe/OpenROS-Rust/pull/71), [#77](https://github.com/dionipe/OpenROS-Rust/pull/77), [#78](https://github.com/dionipe/OpenROS-Rust/pull/78), [#82](https://github.com/dionipe/OpenROS-Rust/pull/82))**: `nft -c` pre-validation with last-known-good & emergency fail-closed ruleset, default WAN input firewall scoped to new/reset multi-port routers, full IPv6 `mangle`/`raw` chain rendering & all 8 `reject-with` variants, DNS upstream TXID/question/peer validation + `QR=1` loop guard, DHCPv4 `DECLINE`/`RELEASE`/static-lease checks & cross-interface relay fix, SNTP connected-socket + originate nonce check, RoMON/MNDP/CAPsMAN table caps & debounced disk flushes, non-root hardened containers with upgrade migration (PR [#59](https://github.com/dionipe/OpenROS-Rust/pull/59)), and strict `pppd`/`swanctl.conf`/`frr.conf`/`accel-chap-secrets` injection validation (PR [#43](https://github.com/dionipe/OpenROS-Rust/pull/43), [#58](https://github.com/dionipe/OpenROS-Rust/pull/58), [#71](https://github.com/dionipe/OpenROS-Rust/pull/71), [#78](https://github.com/dionipe/OpenROS-Rust/pull/78)).
@@ -206,7 +206,7 @@
 - **In-Place System Package Updater (`.orospkg`) & Automatic Rollback**:
   - Upgrade installed routers without re-flashing the ISO while preserving 100% of persistent `/rw` configuration, keys, certificates, and files.
   - **Online updates** via GitHub Releases (`dionipe/OpenROS-Rust`, with custom mirror override via `OPENROS_UPDATE_URL`) from CLI (`/system package update check-for-updates | download | install`) and **WinBox 4** (**System → Packages** & **Check For Updates**).
-  - **Offline updates** by uploading `.orospkg` (or raw `system.sqfs`) into `/rw/files/` via WinBox Files, SCP, or `/tool fetch`, then clicking **Apply Changes** (or `/system reboot`).
+  - **Offline updates** by uploading `.orospkg` into `/rw/files/` via WinBox Files, SCP, or `/tool fetch`, then clicking **Apply Changes** (or `/system package apply-changes`). Uploaded packages must carry a valid release signature.
   - SHA-256 verification before atomic swap on boot, automatic rollback to `system.sqfs.bak` if a new image fails to mount, and one-click **Downgrade** (`/system package downgrade`).
 - **Modular Optional Extra Packages (OverlayFS Multi-Lowerdir)**:
   - Install, enable, disable, or uninstall optional `.orospkg` packages independently on top of the read-only base `system.sqfs`, with automatic startup hooks in `/etc/openros/packages.d/`.
@@ -550,6 +550,26 @@ Thank you to our sponsors for supporting the development of **OpenROS-Rust**:
       <strong>Paymenku</strong><br />
       <a href="https://paymenku.com">paymenku.com</a>
     </td>
+  </tr>
+  <tr>
+    <td align="center" width="25%">
+      <a href="https://ljn.net.id" target="_blank">
+        <img src="sponsor/ljn.png" alt="PT. Lintas Jaringan Nusantara (LJN)" height="60" />
+      </a>
+      <br />
+      <strong>Lintas Jaringan Nusantara</strong><br />
+      <a href="https://ljn.net.id">ljn.net.id</a>
+    </td>
+    <td align="center" width="25%">
+      <a href="https://www.arvocloud.net" target="_blank">
+        <img src="sponsor/arvocloud.png" alt="ArvoCloud" height="60" />
+      </a>
+      <br />
+      <strong>ArvoCloud</strong><br />
+      <a href="https://www.arvocloud.net">arvocloud.net</a>
+    </td>
+    <td align="center" width="25%"></td>
+    <td align="center" width="25%"></td>
   </tr>
 </table>
 
