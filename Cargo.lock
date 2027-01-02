@@ -867,6 +867,7 @@ dependencies = [
 name = "openrosd"
 version = "0.8.15"
 dependencies = [
+ "num-bigint",
  "openros-auth",
  "openros-backup",
  "openros-cli",
@@ -884,6 +885,7 @@ dependencies = [
  "openros-sys",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 
