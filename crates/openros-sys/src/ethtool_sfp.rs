@@ -140,7 +140,15 @@ const SFF8472_MIN_LEN: usize = 96;
 /// - byte 63: base-ID checksum = `sum(bytes[0..63]) mod 256`
 /// - bytes 68..84: vendor serial number (ASCII, space-padded)
 /// - bytes 84..90: manufacturing date `YYMMDD` (ASCII digits)
-/// - byte 92 bit 6: "digital diagnostic monitoring implemented"
+/// - byte 92 bit 6: "digital diagnostic monitoring implemented"; bit 4:
+///   externally calibrated (raw A/D counts, host applies the A2h
+///   calibration constants below) as opposed to bit 5, internally
+///   calibrated (values already in the units below)
+/// - `A2h` bytes 56..76: external-calibration Rx power polynomial
+///   coefficients `Rx_PWR(4..=0)`, big-endian IEEE-754 `f32`
+/// - `A2h` bytes 76..92: external-calibration slope (unsigned 8.8 fixed
+///   point) / offset (signed) pairs for Tx bias, Tx power, temperature,
+///   and supply voltage, in that order
 /// - byte 93 bit 4 / bit 5: "soft RX_LOS monitoring" / "soft TX_FAULT
 ///   monitoring" implemented -- gates whether byte 110 below means anything
 /// - `A2h` bytes 96..98: temperature, big-endian `i16`, units of 1/256 °C
@@ -268,26 +276,57 @@ pub fn decode_sff8472(a0h: &[u8], a2h: Option<&[u8]>) -> Option<SfpDiagnostics> 
             Some(a2h) => {
                 let u16_at = |o: usize| u16::from_be_bytes([a2h[o], a2h[o + 1]]);
                 let i16_at = |o: usize| i16::from_be_bytes([a2h[o], a2h[o + 1]]);
-                // Register units are 0.1 uW; `raw / 10_000.0` folds in
+                // Register units are 0.1 uW; `counts / 10_000.0` folds in
                 // both the x0.1 uW->uW scaling and the uW->mW conversion
                 // before the dBm log. RouterOS itself reports Tx/Rx
                 // power in dBm, not raw register units.
-                let reg_to_dbm = |raw: u16| {
+                let counts_to_dbm = |counts: f64| {
                     // 0 (module laser off / Rx loss) has no finite dB
                     // value; report it as a hard floor instead of -inf.
-                    if raw == 0 {
+                    if counts <= 0.0 {
                         -40.0
                     } else {
-                        10.0 * (raw as f64 / 10_000.0).log10()
+                        10.0 * (counts / 10_000.0).log10()
                     }
+                };
+                // Externally calibrated modules (byte 92 bit 4) report raw
+                // A/D counts; the host must apply the calibration
+                // constants at A2h 56..92 before the unit conversions
+                // above mean anything. Calibrated values stay in register
+                // units, clamped to the field range so a hostile or
+                // corrupt EEPROM cannot wrap a reading around.
+                let externally_calibrated = a0h[92] & 0x10 != 0;
+                let calibrate = |raw: f64, slope_at: usize, min: f64, max: f64| -> f64 {
+                    if !externally_calibrated {
+                        return raw;
+                    }
+                    let slope = u16_at(slope_at) as f64 / 256.0;
+                    let offset = i16_at(slope_at + 2) as f64;
+                    (slope * raw + offset).clamp(min, max)
+                };
+                let temp_counts = calibrate(i16_at(96) as f64, 84, -32768.0, 32767.0);
+                let voltage_counts = calibrate(u16_at(98) as f64, 88, 0.0, 65535.0);
+                let bias_counts = calibrate(u16_at(100) as f64, 76, 0.0, 65535.0);
+                let tx_counts = calibrate(u16_at(102) as f64, 80, 0.0, 65535.0);
+                let rx_counts = if externally_calibrated {
+                    let coeff = |o: usize| {
+                        f32::from_be_bytes([a2h[o], a2h[o + 1], a2h[o + 2], a2h[o + 3]]) as f64
+                    };
+                    let x = u16_at(104) as f64;
+                    // Rx_PWR(4)*x^4 + ... + Rx_PWR(0), Horner form.
+                    let value = (((coeff(56) * x + coeff(60)) * x + coeff(64)) * x + coeff(68)) * x
+                        + coeff(72);
+                    value.is_finite().then_some(value.clamp(0.0, 65535.0))
+                } else {
+                    Some(u16_at(104) as f64)
                 };
                 let status = a2h[110];
                 (
-                    Some(i16_at(96) as f64 / 256.0),
-                    Some(u16_at(98) as f64 * 0.0001),
-                    Some(u16_at(100) as f64 * 0.002),
-                    Some(reg_to_dbm(u16_at(102))),
-                    Some(reg_to_dbm(u16_at(104))),
+                    Some(temp_counts / 256.0),
+                    Some(voltage_counts * 0.0001),
+                    Some(bias_counts * 0.002),
+                    Some(counts_to_dbm(tx_counts)),
+                    rx_counts.map(counts_to_dbm),
                     soft_rx_los_capable.then_some(status & 0x02 != 0),
                     soft_tx_fault_capable.then_some(status & 0x04 != 0),
                 )
@@ -760,6 +799,62 @@ mod tests {
             d.temperature_c, None,
             "DDM not implemented -> never report readings"
         );
+    }
+
+    #[test]
+    fn decode_externally_calibrated_ddm_applies_slope_offset_and_rx_polynomial() {
+        let mut a0h = fixture_a0h();
+        a0h[92] = 0x50; // DDM implemented + externally calibrated (bit 4)
+        let checksum = a0h[..63].iter().fold(0u8, |acc, x| acc.wrapping_add(*x));
+        a0h[63] = checksum;
+
+        let mut a2h = fixture_a2h();
+        // Rx_PWR(1) = 3.0, Rx_PWR(0) = 52.0: 3 * 316 + 52 = 1000 counts
+        // (0.1 mW, -10 dBm), not the raw 316 counts (-15 dBm).
+        a2h[68..72].copy_from_slice(&3.0f32.to_be_bytes());
+        a2h[72..76].copy_from_slice(&52.0f32.to_be_bytes());
+        // Slope/offset pairs (slope is unsigned 8.8 fixed point):
+        // Tx bias: 0.5 * 16000 + 500 = 8500 counts = 17.0 mA.
+        a2h[76..78].copy_from_slice(&128u16.to_be_bytes());
+        a2h[78..80].copy_from_slice(&500i16.to_be_bytes());
+        // Tx power: 2.0 * 500 + 100 = 1100 counts = 0.11 mW.
+        a2h[80..82].copy_from_slice(&512u16.to_be_bytes());
+        a2h[82..84].copy_from_slice(&100i16.to_be_bytes());
+        // Temperature: 0.5 * 6400 + 256 = 3456 counts = 13.5 C.
+        a2h[84..86].copy_from_slice(&128u16.to_be_bytes());
+        a2h[86..88].copy_from_slice(&256i16.to_be_bytes());
+        // Voltage: 0.5 * 32700 + 100 = 16450 counts = 1.645 V.
+        a2h[88..90].copy_from_slice(&128u16.to_be_bytes());
+        a2h[90..92].copy_from_slice(&100i16.to_be_bytes());
+
+        let d = decode_sff8472(&a0h, Some(&a2h)).expect("decodes");
+        assert_eq!(d.temperature_c, Some(13.5));
+        assert!((d.supply_voltage_v.unwrap() - 1.645).abs() < 1e-9);
+        assert!((d.tx_bias_ma.unwrap() - 17.0).abs() < 1e-9);
+        assert!((d.tx_power_dbm.unwrap() - 10.0 * 0.11f64.log10()).abs() < 1e-9);
+        assert!((d.rx_power_dbm.unwrap() - (-10.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decode_externally_calibrated_ddm_saturates_instead_of_wrapping() {
+        let mut a0h = fixture_a0h();
+        a0h[92] = 0x50; // DDM implemented + externally calibrated
+        let checksum = a0h[..63].iter().fold(0u8, |acc, x| acc.wrapping_add(*x));
+        a0h[63] = checksum;
+
+        let mut a2h = fixture_a2h();
+        // Bias slope 255.996 with a large negative offset on a small raw
+        // reading must clamp at zero, never wrap to a huge current.
+        a2h[100..102].copy_from_slice(&100u16.to_be_bytes());
+        a2h[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        a2h[78..80].copy_from_slice(&(-32768i16).to_be_bytes());
+        // A non-finite Rx coefficient is garbage EEPROM data: report no
+        // Rx reading rather than NaN dBm.
+        a2h[68..72].copy_from_slice(&f32::NAN.to_be_bytes());
+
+        let d = decode_sff8472(&a0h, Some(&a2h)).expect("decodes");
+        assert_eq!(d.tx_bias_ma, Some(0.0));
+        assert_eq!(d.rx_power_dbm, None);
     }
 
     #[test]

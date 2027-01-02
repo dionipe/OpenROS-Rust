@@ -206,7 +206,7 @@
 - **In-Place System Package Updater (`.orospkg`) & Automatic Rollback**:
   - Upgrade installed routers without re-flashing the ISO while preserving 100% of persistent `/rw` configuration, keys, certificates, and files.
   - **Online updates** via GitHub Releases (`dionipe/OpenROS-Rust`, with custom mirror override via `OPENROS_UPDATE_URL`) from CLI (`/system package update check-for-updates | download | install`) and **WinBox 4** (**System → Packages** & **Check For Updates**).
-  - **Offline updates** by uploading `.orospkg` (or raw `system.sqfs`) into `/rw/files/` via WinBox Files, SCP, or `/tool fetch`, then clicking **Apply Changes** (or `/system reboot`).
+  - **Offline updates** by uploading `.orospkg` into `/rw/files/` via WinBox Files, SCP, or `/tool fetch`, then clicking **Apply Changes** (or `/system package apply-changes`). Uploaded packages must carry a valid release signature.
   - SHA-256 verification before atomic swap on boot, automatic rollback to `system.sqfs.bak` if a new image fails to mount, and one-click **Downgrade** (`/system package downgrade`).
 - **Modular Optional Extra Packages (OverlayFS Multi-Lowerdir)**:
   - Install, enable, disable, or uninstall optional `.orospkg` packages independently on top of the read-only base `system.sqfs`, with automatic startup hooks in `/etc/openros/packages.d/`.
