@@ -404,8 +404,9 @@ pub fn tree_queue_burst(
 /// its `rate`, refilling the buckets whenever usage drops below
 /// `max-limit`. The configured leaf qdisc (fq_codel, sfq, ...) stays under
 /// the queue class so queue-type behaviour is preserved. The parent class
-/// minor ID is the queue class ID + 0x2000, outside the simple/tree ranges
-/// in use, so per-queue statistics keep reading the queue class itself.
+/// minor ID comes from its own reserved range (see `burst_parent_class_id`),
+/// outside the simple/tree ranges, so per-queue statistics keep reading the
+/// queue class itself.
 #[allow(clippy::too_many_arguments)]
 fn push_class_and_leaf(
     lines: &mut Vec<String>,
@@ -429,7 +430,7 @@ fn push_class_and_leaf(
         }
         Some(b) => {
             let bucket = b.bucket_bytes(max_bps);
-            let parent_cid = cid.wrapping_add(0x2000);
+            let parent_cid = burst_parent_class_id(cid);
             lines.push(format!(
                 "class replace dev {iface} parent {parent_class} classid 7100:{parent_cid:x} htb rate {max_bps}bit ceil {max_bps}bit burst {} cburst {} prio {priority}",
                 bucket / 2,
@@ -446,15 +447,43 @@ fn push_class_and_leaf(
     }
 }
 
+/// Reserved HTB class minor-ID ranges. The ranges must stay disjoint:
+/// with the old layout (simple `0x10 + idx*2`, tree `0x400 + idx`, burst
+/// parent `cid + 0x2000`) simple queue 504 landed on the first tree class
+/// and burst parents landed on later queue classes, so `tc class replace`
+/// silently overwrote another queue's shaping on ordinary per-client ISP
+/// setups. Each range now holds 8192 queues (simple queues use two IDs
+/// each, download + upload, and one burst parent per direction).
+const MAX_SIMPLE_QUEUES: usize = 8192;
+const MAX_TREE_QUEUES: usize = 8192;
+const SIMPLE_CLASS_BASE: u16 = 0x0010;
+const TREE_CLASS_BASE: u16 = 0x4010;
+const SIMPLE_BURST_PARENT_BASE: u16 = 0x8010;
+const TREE_BURST_PARENT_BASE: u16 = 0xc010;
+
 /// Deterministic HTB class minor IDs for Simple Queues (`0x10 + idx*2` download, `+1` upload).
+/// Indexes past the reserved range clamp to the last queue instead of
+/// truncating/saturating into another range; `render_tc_batch` rejects
+/// configs past the range before anything is applied.
 pub fn simple_queue_class_ids(idx: usize) -> (u16, u16) {
-    let base = 0x0010u16.saturating_add((idx as u16).saturating_mul(2));
-    (base, base.saturating_add(1))
+    let idx = idx.min(MAX_SIMPLE_QUEUES - 1) as u16;
+    let base = SIMPLE_CLASS_BASE + idx * 2;
+    (base, base + 1)
 }
 
-/// Deterministic HTB class minor ID for Queue Tree (`0x400 + idx`).
+/// Deterministic HTB class minor ID for Queue Tree (`0x4010 + idx`).
 pub fn tree_queue_class_id(idx: usize) -> u16 {
-    0x0400u16.saturating_add(idx as u16)
+    TREE_CLASS_BASE + idx.min(MAX_TREE_QUEUES - 1) as u16
+}
+
+/// Burst token-bucket parent class ID for a queue class ID, from the
+/// reserved burst ranges above the simple/tree ranges.
+fn burst_parent_class_id(cid: u16) -> u16 {
+    if cid < TREE_CLASS_BASE {
+        SIMPLE_BURST_PARENT_BASE + (cid - SIMPLE_CLASS_BASE)
+    } else {
+        TREE_BURST_PARENT_BASE + (cid - TREE_CLASS_BASE)
+    }
 }
 
 /// Render a leaf `tc qdisc` specification for a [`QueueType`].
@@ -552,6 +581,18 @@ pub fn render_tc_batch(
     tree: &[TreeQueue],
     types: &[QueueType],
 ) -> Result<String, String> {
+    if simple.len() > MAX_SIMPLE_QUEUES {
+        return Err(format!(
+            "too many simple queues: {} (max {MAX_SIMPLE_QUEUES})",
+            simple.len()
+        ));
+    }
+    if tree.len() > MAX_TREE_QUEUES {
+        return Err(format!(
+            "too many tree queues: {} (max {MAX_TREE_QUEUES})",
+            tree.len()
+        ));
+    }
     let mut all_types = default_queue_types();
     for t in types {
         if let Some(slot) = all_types.iter_mut().find(|x| x.name == t.name) {
@@ -1573,18 +1614,18 @@ table inet openros {
         // cburst buckets summing to the 1.5MB burst bucket.
         assert!(
             batch.contains(
-                "parent 7100:1 classid 7100:2010 htb rate 2000000bit ceil 2000000bit burst 750000 cburst 750000"
+                "parent 7100:1 classid 7100:8010 htb rate 2000000bit ceil 2000000bit burst 750000 cburst 750000"
             ),
             "{batch}"
         );
-        assert!(batch.contains("classid 7100:2011 htb rate 2000000bit ceil 2000000bit"));
+        assert!(batch.contains("classid 7100:8011 htb rate 2000000bit ceil 2000000bit"));
         // Queue classes below them carry the burst ceiling...
         assert!(
-            batch.contains("parent 7100:2010 classid 7100:10 htb rate 2000000bit ceil 8000000bit"),
+            batch.contains("parent 7100:8010 classid 7100:10 htb rate 2000000bit ceil 8000000bit"),
             "{batch}"
         );
         assert!(
-            batch.contains("parent 7100:2011 classid 7100:11 htb rate 2000000bit ceil 8000000bit")
+            batch.contains("parent 7100:8011 classid 7100:11 htb rate 2000000bit ceil 8000000bit")
         );
         // ...and the queue-type leaf stays under the queue class.
         assert!(
@@ -1615,7 +1656,7 @@ table inet openros {
         let batch = render_tc_batch("ether2", &[], std::slice::from_ref(&leaf), &[]).unwrap();
         assert!(batch.contains("ceil 8000000bit"), "{batch}");
         assert!(
-            batch.contains("classid 7100:2400 htb rate 2000000bit ceil 2000000bit"),
+            batch.contains("classid 7100:c010 htb rate 2000000bit ceil 2000000bit"),
             "{batch}"
         );
 
@@ -1649,6 +1690,58 @@ table inet openros {
                 .contains("police rate 2000000bit burst 1500000 peakrate 8000000bit mtu 1540 drop"),
             "{burst}"
         );
+    }
+
+    #[test]
+    fn queue_class_ids_never_collide_across_simple_tree_and_burst() {
+        // 505 simple queues is an ordinary per-client ISP setup; the old
+        // ranges put simple queue 504 on the first tree class and burst
+        // parents on top of later queue classes, so `tc class replace`
+        // silently overwrote another queue's shaping.
+        let simple: Vec<SimpleQueue> = (0..505)
+            .map(|i| {
+                let mut q = burst_simple_queue();
+                q.name = format!("client-{i}");
+                q.target = format!("10.{}.{}.2/32", i / 256, i % 256);
+                q
+            })
+            .collect();
+        let tree = TreeQueue {
+            name: "leaf".into(),
+            parent: "global".into(),
+            packet_mark: "mark1".into(),
+            max_limit: "2M".into(),
+            limit_at: String::new(),
+            burst_limit: "8M".into(),
+            burst_threshold: "2M".into(),
+            burst_time: "8s".into(),
+            priority: 8,
+            queue_type: "default-small".into(),
+            disabled: false,
+        };
+        let batch = render_tc_batch("ether2", &simple, &[tree], &[]).unwrap();
+        let mut class_ids: Vec<&str> = Vec::new();
+        let mut words = batch.split_whitespace().peekable();
+        while let Some(word) = words.next() {
+            if word == "classid" {
+                class_ids.push(words.next().unwrap());
+            }
+        }
+        let unique: std::collections::BTreeSet<&&str> = class_ids.iter().collect();
+        assert_eq!(
+            unique.len(),
+            class_ids.len(),
+            "duplicate tc class ids in batch"
+        );
+
+        // Beyond the reserved ranges the render must fail closed with a
+        // clear error instead of saturating/truncating into another queue.
+        let mut too_many = vec![burst_simple_queue(); 8193];
+        for q in &mut too_many {
+            q.disabled = true;
+        }
+        let err = render_tc_batch("ether2", &too_many, &[], &[]).unwrap_err();
+        assert!(err.contains("8192"), "{err}");
     }
 
     #[test]
