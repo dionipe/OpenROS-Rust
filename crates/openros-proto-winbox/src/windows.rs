@@ -14328,7 +14328,7 @@ pub(crate) fn handle_system_package_update<B: SystemBackend + 'static>(
         5 => {
             // Apply Changes (reboot to apply staged .orospkg and scheduled enable/disable/uninstall)
             let mut g = engine.lock().expect("engine mutex poisoned");
-            match g.execute("/system reboot", &session.username) {
+            match g.execute("/system package apply-changes", &session.username) {
                 Ok(_) => base_reply(msg),
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }

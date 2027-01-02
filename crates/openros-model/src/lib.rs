@@ -521,6 +521,7 @@ pub const MENUS: &[MenuSpec] = &[
             "uninstall",
             "unschedule",
             "downgrade",
+            "apply-changes",
             "find",
         ],
         description: "Installed base and modular extra packages (.orospkg)",
