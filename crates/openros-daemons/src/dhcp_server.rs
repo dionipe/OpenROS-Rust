@@ -84,9 +84,9 @@ pub struct ActiveLease {
 #[derive(Debug, Default)]
 pub struct DhcpServerState {
     pub configs: Vec<DhcpServerConfig>,
-    pub leases: BTreeMap<[u8; 6], ActiveLease>,
+    pub leases: BTreeMap<(String, [u8; 6]), ActiveLease>,
     /// [G-05] Temporarily quarantined IPs after `DHCPDECLINE`.
-    pub declined: BTreeMap<Ipv4Addr, Instant>,
+    pub declined: BTreeMap<(String, Ipv4Addr), Instant>,
     pub relays: Vec<DhcpRelayConfig>,
     pub relay_counters: BTreeMap<String, DhcpRelayCounters>,
 }
@@ -103,20 +103,22 @@ pub fn parse_lease_time_strict(raw: &str) -> Result<u32, String> {
     }
     if s.contains(':') {
         let parts: Vec<&str> = s.split(':').collect();
+        // Canonical RouterOS form prefixes whole weeks/days to the clock
+        // part, e.g. `1w2d03:04:05`.
         if parts.len() == 3
-            && let (Ok(h), Ok(m), Ok(sec)) = (
-                parts[0].parse::<u32>(),
-                parts[1].parse::<u32>(),
-                parts[2].parse::<u32>(),
+            && let (Some((prefix, h)), Ok(m), Ok(sec)) = (
+                crate::scheduler::parse_clock_prefix(parts[0]),
+                parts[1].parse::<u64>(),
+                parts[2].parse::<u64>(),
             )
             && m < 60
             && sec < 60
         {
-            return Ok(h
-                .saturating_mul(3600)
+            let total = prefix
+                .saturating_add(h.saturating_mul(3600))
                 .saturating_add(m.saturating_mul(60))
-                .saturating_add(sec)
-                .max(60));
+                .saturating_add(sec);
+            return Ok(u32::try_from(total).unwrap_or(u32::MAX).max(60));
         }
         return Err(format!("invalid lease-time '{raw}'"));
     }
@@ -610,15 +612,18 @@ impl DhcpServerState {
             return Some(ip);
         }
         // 2. Existing active lease for this MAC if still in range
-        if let Some(existing) = self.leases.get(&mac)
+        if let Some(existing) = self.leases.get(&(cfg.name.clone(), mac))
             && Self::ip_in_config(cfg, existing.ip)
         {
             return Some(existing.ip);
         }
         // Collect IPs already held by other MACs, reserved statically, or quarantined via DHCPDECLINE
         let is_taken = |cand: Ipv4Addr| -> bool {
-            self.declined.contains_key(&cand)
-                || self.leases.iter().any(|(m, l)| *m != mac && l.ip == cand)
+            self.declined.contains_key(&(cfg.name.clone(), cand))
+                || self
+                    .leases
+                    .iter()
+                    .any(|((server, m), l)| server == &cfg.name && *m != mac && l.ip == cand)
                 || cfg
                     .static_leases
                     .iter()
@@ -687,11 +692,10 @@ impl DhcpServerState {
                 let assigned = match desired {
                     Some(ip) => {
                         let static_ok = cfg.static_leases.get(&req.chaddr) == Some(&ip);
-                        let taken_by_other = self.declined.contains_key(&ip)
-                            || self
-                                .leases
-                                .iter()
-                                .any(|(m, l)| *m != req.chaddr && l.ip == ip)
+                        let taken_by_other = self.declined.contains_key(&(cfg.name.clone(), ip))
+                            || self.leases.iter().any(|((server, m), l)| {
+                                server == &cfg.name && *m != req.chaddr && l.ip == ip
+                            })
                             || cfg
                                 .static_leases
                                 .iter()
@@ -706,7 +710,7 @@ impl DhcpServerState {
                 };
                 if let Some(ip) = assigned {
                     self.leases.insert(
-                        req.chaddr,
+                        (cfg.name.clone(), req.chaddr),
                         ActiveLease {
                             ip,
                             mac: req.chaddr,
@@ -723,17 +727,19 @@ impl DhcpServerState {
             DHCPDECLINE => {
                 // [G-05] & OR-66: Only honor DHCPDECLINE when the sender MAC actually holds an
                 // active lease matching the declined IP (prevents pool exhaustion & unbounded map).
-                if let Some(existing) = self.leases.get(&req.chaddr)
+                if let Some(existing) = self.leases.get(&(cfg.name.clone(), req.chaddr))
                     && now < existing.expires_at
                 {
                     let lease_ip = existing.ip;
                     let matches_ip = req.requested_ip.is_none_or(|rip| rip == lease_ip);
                     if matches_ip {
-                        self.leases.remove(&req.chaddr);
+                        self.leases.remove(&(cfg.name.clone(), req.chaddr));
                         self.declined.retain(|_, exp| now < *exp);
                         if self.declined.len() < 4096 {
-                            self.declined
-                                .insert(lease_ip, now + Duration::from_secs(600));
+                            self.declined.insert(
+                                (cfg.name.clone(), lease_ip),
+                                now + Duration::from_secs(600),
+                            );
                         }
                     }
                 }
@@ -741,10 +747,10 @@ impl DhcpServerState {
             }
             DHCPRELEASE => {
                 // OR-66: Only release the lease when `ciaddr` matches the active lease for `chaddr`.
-                if let Some(existing) = self.leases.get(&req.chaddr)
+                if let Some(existing) = self.leases.get(&(cfg.name.clone(), req.chaddr))
                     && (req.ciaddr == existing.ip || req.ciaddr.is_unspecified())
                 {
-                    self.leases.remove(&req.chaddr);
+                    self.leases.remove(&(cfg.name.clone(), req.chaddr));
                 }
                 None
             }
@@ -811,7 +817,7 @@ impl DhcpServerState {
             }
             let rem = exp_epoch - epoch_now;
             self.leases.insert(
-                mac,
+                (cols[2].to_string(), mac),
                 ActiveLease {
                     ip,
                     mac,
@@ -1235,6 +1241,59 @@ mod tests {
     }
 
     #[test]
+    fn same_mac_keeps_independent_leases_per_dhcp_server() {
+        let cfg = |name: &str, interface: &str, server_id: Ipv4Addr| DhcpServerConfig {
+            name: name.into(),
+            interface: interface.into(),
+            server_id,
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            router: Some(server_id),
+            dns_servers: vec![server_id],
+            domain: None,
+            lease_secs: 600,
+            ranges: vec![(
+                Ipv4Addr::new(192, 168, 88, 100),
+                Ipv4Addr::new(192, 168, 88, 110),
+            )],
+            static_leases: BTreeMap::new(),
+            custom_options: vec![],
+        };
+        let mut state = DhcpServerState::default();
+        state.reconfigure(vec![
+            cfg("vlan10", "ether2", Ipv4Addr::new(192, 168, 88, 1)),
+            cfg("vlan20", "ether3", Ipv4Addr::new(192, 168, 88, 2)),
+        ]);
+        let now = Instant::now();
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let ip = Ipv4Addr::new(192, 168, 88, 100);
+        for iface in ["ether2", "ether3"] {
+            let ack = state
+                .handle_packet_on_iface(
+                    &make_client_packet(DHCPREQUEST, mac, Some(ip)),
+                    now,
+                    Some(iface),
+                )
+                .unwrap();
+            assert_eq!(extract_reply_type_and_ip(&ack), (DHCPACK, ip));
+        }
+        assert_eq!(state.active_leases(now).len(), 2);
+
+        // Releasing on one server must not drop the other server's lease.
+        assert!(
+            state
+                .handle_packet_on_iface(
+                    &make_client_packet(DHCPRELEASE, mac, None),
+                    now,
+                    Some("ether2"),
+                )
+                .is_none()
+        );
+        let leases = state.active_leases(now);
+        assert_eq!(leases.len(), 1);
+        assert_eq!(leases[0].server, "vlan20");
+    }
+
+    #[test]
     fn dhcp_request_cannot_take_static_reservation_of_another_mac() {
         let mut state = DhcpServerState::default();
         let static_mac = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
@@ -1380,6 +1439,10 @@ mod tests {
         assert_eq!(parse_lease_time_strict("1h30m").unwrap(), 5400);
         assert_eq!(parse_lease_time_strict("1w").unwrap(), 604_800);
         assert_eq!(parse_lease_time_strict("00:10:00").unwrap(), 600);
+        assert_eq!(parse_lease_time_strict("1d02:00:00").unwrap(), 93_600);
+        assert_eq!(parse_lease_time_strict("1w2d03:04:05").unwrap(), 788_645);
+        assert!(parse_lease_time_strict("1x02:00:00").is_err());
+        assert!(parse_lease_time_strict("1d02:75:00").is_err());
         assert!(parse_lease_time_strict("bogus").is_err());
         assert_eq!(parse_dhcp_option_value("1500").unwrap(), vec![0x05, 0xDC]);
         assert_eq!(parse_dhcp_option_value("'lan'").unwrap(), b"lan".to_vec());

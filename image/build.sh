@@ -677,8 +677,7 @@ if command -v python3 >/dev/null 2>&1 && [ -f "$ROOT/scripts/cve_kev_audit.py" ]
     cp "$ROOTFS_DIR/etc/openros/sbom.json" "$OUT/sbom-${PKG_VERSION}.cdx.json" 2>/dev/null || true
 fi
 
-# OR-74: Do NOT bake a shared WebFig TLS private key into the release image;
-# a unique per-device key/certificate is generated on first boot in /rw/etc/openros/.
+# No TLS certificate goes into the image: openrosd makes a key for each router on first boot.
 
 # Minimal /etc files for Dropbear SSH + BusyBox (root UID 0 locked; RouterOS users use UID 1000+)
 cat > "$ROOTFS_DIR/etc/passwd" <<'EOF'
@@ -715,7 +714,12 @@ export OPENROS_IPC_SOCKET=/run/openrosd.sock
 if [ "$1" = "-c" ] && [ -n "$2" ]; then
     case "$2" in
         /usr/libexec/sftp-server|/usr/lib/openssh/sftp-server|/usr/lib/sftp-server|internal-sftp)
-            exec /usr/lib/sftp-server -d /rw/files
+            # Accounts without the write policy get a read-only server. Any failure to ask the
+            # daemon counts as no.
+            if /bin/openrosd may-write </dev/null >/dev/null 2>&1; then
+                exec /usr/lib/sftp-server -d /rw/files
+            fi
+            exec /usr/lib/sftp-server -R -d /rw/files
             ;;
         scp\ *|/usr/bin/scp\ *)
             # OR-02: Legacy scp passthrough is disabled to prevent `scp -S` / `scp -o` command execution.
@@ -1043,15 +1047,8 @@ if [ -d /etc/openros/packages.d ]; then
     done
 fi
 
-# OR-74: Generate unique per-device WebFig HTTPS TLS key & cert on first boot
-if [ ! -f /rw/etc/openros/webfig.key ] && command -v openssl >/dev/null 2>&1; then
-    mkdir -p /rw/etc/openros
-    chmod 700 /rw/etc/openros
-    (umask 077 && openssl req -x509 -newkey rsa:2048 -nodes \
-        -keyout /rw/etc/openros/webfig.key \
-        -out /rw/etc/openros/webfig.crt \
-        -days 3650 -subj "/CN=OpenROS-Rust" >/dev/null 2>&1) || true
-fi
+# The directory with this router's keys is for root only.
+mkdir -p /rw/etc/openros && chmod 700 /rw/etc/openros
 
 # Start unified OpenROS runtime daemon:
 # - Local CLI IPC (/run/openrosd.sock)

@@ -982,15 +982,19 @@ pub(crate) fn handle_bgp_sessions<B: SystemBackend>(
         STD_LIST => {
             let mut objs = Vec::new();
             if live {
-                let cfg = {
+                let (cfg, tz_offset) = {
                     let g = engine.lock().expect("engine mutex poisoned");
-                    openros_routing::routing_config_from_tables(
-                        &g.backend().snapshot().generic_tables,
+                    (
+                        openros_routing::routing_config_from_tables(
+                            &g.backend().snapshot().generic_tables,
+                        ),
+                        g.system_tz_offset_secs(),
                     )
                 };
                 let chains = openros_routing::configured_chain_names(&cfg);
                 let mut sessions = openros_routing::live_bird_bgp_sessions();
                 openros_routing::humanize_session_filters(&mut sessions, &cfg);
+                openros_routing::localize_session_times(&mut sessions, tz_offset);
                 for (idx, sess) in sessions.into_iter().enumerate() {
                     let mut o = M2Message::new();
                     o.add_u32(STD_ID, (idx + 1) as u32);

@@ -135,8 +135,19 @@ pub struct SimpleQueue {
     pub max_limit: String, // "upload/download" e.g. "10M/50M"
     #[serde(default)]
     pub limit_at: String,
+    /// RouterOS burst properties, `"upload/download"` pairs (empty = unset).
+    #[serde(default)]
+    pub burst_limit: String,
+    #[serde(default)]
+    pub burst_threshold: String,
+    #[serde(default)]
+    pub burst_time: String,
     #[serde(default = "default_prio")]
     pub priority: u8,
+    /// Download half of RouterOS `priority=upload/download`;
+    /// 0 = same as `priority` (single value given).
+    #[serde(default)]
+    pub priority_down: u8,
     #[serde(default)]
     pub queue_type: String,
     #[serde(default)]
@@ -151,6 +162,13 @@ pub struct TreeQueue {
     pub max_limit: String,
     #[serde(default)]
     pub limit_at: String,
+    /// RouterOS burst properties, single-direction values (empty = unset).
+    #[serde(default)]
+    pub burst_limit: String,
+    #[serde(default)]
+    pub burst_threshold: String,
+    #[serde(default)]
+    pub burst_time: String,
     #[serde(default = "default_prio")]
     pub priority: u8,
     #[serde(default)]
@@ -207,13 +225,224 @@ pub fn format_rate_bps(bps: u64) -> String {
     }
 }
 
-/// Parse `"upload/download"` or single `"upload"` rate string into `(upload_bps, download_bps)`.
+/// Parse `"upload/download"` rate string into `(upload_bps, download_bps)`.
+/// A single value applies to both directions, as RouterOS paired
+/// properties do (`max-limit=10M` limits upload and download alike).
 pub fn parse_up_down_bps(raw: &str) -> Result<(u64, u64), String> {
     if let Some((up, down)) = raw.split_once('/') {
         Ok((parse_rate_bps(up)?, parse_rate_bps(down)?))
     } else {
-        let up = parse_rate_bps(raw)?;
-        Ok((up, 0))
+        let bps = parse_rate_bps(raw)?;
+        Ok((bps, bps))
+    }
+}
+
+/// RouterOS queue burst for one direction: while the average rate over
+/// `time_secs` stays below `threshold_bps`, traffic may reach `limit_bps`
+/// instead of `max-limit` (see the RouterOS "Queue Burst" manual page; the
+/// longest possible burst lasts `threshold * time / limit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Burst {
+    pub limit_bps: u64,
+    pub threshold_bps: u64,
+    pub time_secs: u64,
+}
+
+impl Burst {
+    /// Token-bucket size (bytes) that reproduces the RouterOS burst volume
+    /// on the Linux HTB token bucket described at `push_class_and_leaf`:
+    /// RouterOS lets `threshold * time` bits through during the longest
+    /// burst, of which the bucket must supply the part above `max-limit`,
+    /// i.e. `threshold * time * (limit - max) / limit` bits. The bucket
+    /// refills at `max-limit`, so sustained traffic settles at `max-limit`
+    /// and cannot re-burst until usage drops, matching RouterOS for
+    /// `threshold <= max-limit`. Capped so extreme `burst-time` values
+    /// cannot produce an unbounded kernel queue.
+    pub fn bucket_bytes(&self, max_bps: u64) -> u64 {
+        let bits = (self.threshold_bps as u128)
+            * (self.time_secs as u128)
+            * (self.limit_bps.saturating_sub(max_bps) as u128)
+            / (self.limit_bps.max(1) as u128);
+        ((bits / 8) as u64).clamp(4_096, 64 * 1024 * 1024)
+    }
+}
+
+/// Parse a RouterOS burst-time value (`10`, `10s`, `2m`, `1h`, `00:00:10`)
+/// into seconds. Empty means unset (0).
+pub fn parse_burst_time_secs(raw: &str) -> Result<u64, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(0);
+    }
+    if t.contains(':') {
+        let mut secs: u64 = 0;
+        for part in t.split(':') {
+            let n: u64 = part
+                .parse()
+                .map_err(|_| format!("invalid burst-time '{raw}'"))?;
+            secs = secs
+                .checked_mul(60)
+                .and_then(|v| v.checked_add(n))
+                .ok_or_else(|| format!("invalid burst-time '{raw}'"))?;
+        }
+        return Ok(secs);
+    }
+    let (num, mult) = match t.chars().last() {
+        Some('s' | 'S') => (&t[..t.len() - 1], 1u64),
+        Some('m' | 'M') => (&t[..t.len() - 1], 60),
+        Some('h' | 'H') => (&t[..t.len() - 1], 3600),
+        _ => (t, 1),
+    };
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("invalid burst-time '{raw}'"))?;
+    Ok(n.saturating_mul(mult))
+}
+
+/// Parse `"upload/download"` burst-time into `(upload_secs, download_secs)`.
+pub fn parse_burst_time_pair(raw: &str) -> Result<(u64, u64), String> {
+    if let Some((up, down)) = raw.split_once('/') {
+        Ok((parse_burst_time_secs(up)?, parse_burst_time_secs(down)?))
+    } else {
+        Ok((parse_burst_time_secs(raw)?, 0))
+    }
+}
+
+/// Validate one direction of burst configuration against its `max-limit`.
+/// Returns `Ok(None)` when burst is unset (`burst-limit` 0/empty).
+/// Unsupported combinations are refused instead of silently mis-shaped:
+/// a burst needs a non-zero `max-limit` below `burst-limit`, a non-zero
+/// `burst-threshold` no higher than `max-limit` (a higher threshold would
+/// re-burst under sustained load and average above `max-limit`, which the
+/// token-bucket mapping cannot reproduce), and a non-zero `burst-time`
+/// (RouterOS likewise refuses `burst-limit` without `burst-time`).
+pub fn validate_burst_direction(
+    max_bps: u64,
+    limit_bps: u64,
+    threshold_bps: u64,
+    time_secs: u64,
+    direction: &str,
+) -> Result<Option<Burst>, String> {
+    if limit_bps == 0 {
+        return Ok(None);
+    }
+    let dir = if direction.is_empty() {
+        String::new()
+    } else {
+        format!(" ({direction})")
+    };
+    if max_bps == 0 {
+        return Err(format!("burst-limit requires a non-zero max-limit{dir}"));
+    }
+    if limit_bps <= max_bps {
+        return Err(format!("burst-limit must be greater than max-limit{dir}"));
+    }
+    if threshold_bps == 0 {
+        return Err(format!(
+            "burst-limit requires a non-zero burst-threshold{dir}"
+        ));
+    }
+    if threshold_bps > max_bps {
+        return Err(format!(
+            "burst-threshold must not exceed max-limit{dir}: a higher threshold would average above max-limit under sustained load, which this backend cannot reproduce"
+        ));
+    }
+    if time_secs == 0 {
+        return Err(format!("burst-limit requires a non-zero burst-time{dir}"));
+    }
+    Ok(Some(Burst {
+        limit_bps,
+        threshold_bps,
+        time_secs,
+    }))
+}
+
+/// Validate a simple queue's burst properties; returns `(upload, download)`.
+pub fn simple_queue_burst(
+    max_limit: &str,
+    burst_limit: &str,
+    burst_threshold: &str,
+    burst_time: &str,
+) -> Result<(Option<Burst>, Option<Burst>), String> {
+    let (max_up, max_down) = parse_up_down_bps(max_limit)?;
+    let (lim_up, lim_down) = parse_up_down_bps(burst_limit)?;
+    let (thr_up, thr_down) = parse_up_down_bps(burst_threshold)?;
+    let (time_up, time_down) = parse_burst_time_pair(burst_time)?;
+    Ok((
+        validate_burst_direction(max_up, lim_up, thr_up, time_up, "upload")?,
+        validate_burst_direction(max_down, lim_down, thr_down, time_down, "download")?,
+    ))
+}
+
+/// Validate a queue tree entry's burst properties (single direction).
+pub fn tree_queue_burst(
+    max_limit: &str,
+    burst_limit: &str,
+    burst_threshold: &str,
+    burst_time: &str,
+) -> Result<Option<Burst>, String> {
+    validate_burst_direction(
+        parse_rate_bps(max_limit)?,
+        parse_rate_bps(burst_limit)?,
+        parse_rate_bps(burst_threshold)?,
+        parse_burst_time_secs(burst_time)?,
+        "",
+    )
+}
+
+/// Emit one HTB class plus its leaf qdisc. Without burst this is exactly the
+/// historical `rate = limit-at|max-limit, ceil = max-limit` class.
+///
+/// With burst, a plain `ceil = burst-limit` class would sustain the ceiling
+/// forever (HTB borrowing), and the shipped kernel has no `sch_tbf`, so the
+/// burst token bucket is built from two HTB levels: an intermediate parent
+/// class with `rate = ceil = max-limit` and `burst`/`cburst` buckets summing
+/// to [`Burst::bucket_bytes`], and the queue's own class below it with
+/// `ceil = burst-limit`. While the parent buckets hold tokens the child may
+/// borrow up to `burst-limit`; once they drain (net rate
+/// `burst-limit - max-limit`) the parent turns red and the child settles at
+/// its `rate`, refilling the buckets whenever usage drops below
+/// `max-limit`. The configured leaf qdisc (fq_codel, sfq, ...) stays under
+/// the queue class so queue-type behaviour is preserved. The parent class
+/// minor ID is the queue class ID + 0x2000, outside the simple/tree ranges
+/// in use, so per-queue statistics keep reading the queue class itself.
+#[allow(clippy::too_many_arguments)]
+fn push_class_and_leaf(
+    lines: &mut Vec<String>,
+    iface: &str,
+    parent_class: &str,
+    cid: u16,
+    priority: u8,
+    guaranteed_bps: u64,
+    max_bps: u64,
+    burst: Option<Burst>,
+    leaf: &str,
+) {
+    match burst {
+        None => {
+            lines.push(format!(
+                "class replace dev {iface} parent {parent_class} classid 7100:{cid:x} htb rate {guaranteed_bps}bit ceil {max_bps}bit prio {priority}"
+            ));
+            lines.push(format!(
+                "qdisc replace dev {iface} parent 7100:{cid:x} handle {cid:x}: {leaf}"
+            ));
+        }
+        Some(b) => {
+            let bucket = b.bucket_bytes(max_bps);
+            let parent_cid = cid.wrapping_add(0x2000);
+            lines.push(format!(
+                "class replace dev {iface} parent {parent_class} classid 7100:{parent_cid:x} htb rate {max_bps}bit ceil {max_bps}bit burst {} cburst {} prio {priority}",
+                bucket / 2,
+                bucket - bucket / 2
+            ));
+            lines.push(format!(
+                "class replace dev {iface} parent 7100:{parent_cid:x} classid 7100:{cid:x} htb rate {guaranteed_bps}bit ceil {}bit prio {priority}",
+                b.limit_bps
+            ));
+            lines.push(format!(
+                "qdisc replace dev {iface} parent 7100:{cid:x} handle {cid:x}: {leaf}"
+            ));
+        }
     }
 }
 
@@ -361,19 +590,40 @@ pub fn render_tc_batch(
         } else {
             parse_up_down_bps(&q.limit_at).unwrap_or((0, 0))
         };
+        let (burst_up, burst_down) = simple_queue_burst(
+            &q.max_limit,
+            &q.burst_limit,
+            &q.burst_threshold,
+            &q.burst_time,
+        )
+        .map_err(|e| format!("queue '{}': {e}", q.name))?;
 
+        if q.priority_down != 0 && !(1..=8).contains(&q.priority_down) {
+            return Err(format!(
+                "queue '{}' download priority {} out of range (1..=8)",
+                q.name, q.priority_down
+            ));
+        }
+        let prio_down = if q.priority_down == 0 {
+            q.priority
+        } else {
+            q.priority_down
+        };
         let (cid_down, cid_up) = simple_queue_class_ids(idx);
-        let qtype_name = q
-            .queue_type
-            .split('/')
-            .next()
-            .unwrap_or(&q.queue_type)
-            .trim();
-        let leaf = all_types
-            .iter()
-            .find(|t| t.name == qtype_name)
-            .map(render_leaf_qdisc)
-            .unwrap_or_else(|| "fq_codel ecn".to_string());
+        // RouterOS queue=upload-type/download-type; a single type is both.
+        let (qtype_up, qtype_down) = match q.queue_type.split_once('/') {
+            Some((up, down)) => (up.trim(), down.trim()),
+            None => (q.queue_type.trim(), q.queue_type.trim()),
+        };
+        let leaf_for = |name: &str| {
+            all_types
+                .iter()
+                .find(|t| t.name == name)
+                .map(render_leaf_qdisc)
+                .unwrap_or_else(|| "fq_codel ecn".to_string())
+        };
+        let leaf_up = leaf_for(qtype_up);
+        let leaf_down = leaf_for(qtype_down);
 
         let targets: Vec<&str> = q
             .target
@@ -393,13 +643,10 @@ pub fn render_tc_batch(
                     ceil
                 }
                 .max(1_000);
-                lines.push(format!(
-                    "class replace dev {iface} parent 7100:1 classid 7100:{cid_down:x} htb rate {rate}bit ceil {ceil}bit prio {}",
-                    q.priority
-                ));
-                lines.push(format!(
-                    "qdisc replace dev {iface} parent 7100:{cid_down:x} handle {cid_down:x}: {leaf}"
-                ));
+                let burst = if down_bps > 0 { burst_down } else { burst_up };
+                push_class_and_leaf(
+                    &mut lines, iface, "7100:1", cid_down, prio_down, rate, ceil, burst, &leaf_down,
+                );
                 lines.push(format!(
                     "filter replace dev {iface} protocol ip parent 7100: prio {filter_prio} u32 match u32 0 0 flowid 7100:{cid_down:x}"
                 ));
@@ -418,13 +665,11 @@ pub fn render_tc_batch(
                         ceil
                     }
                     .max(1_000);
-                    lines.push(format!(
-                        "class replace dev {iface} parent 7100:1 classid 7100:{cid_down:x} htb rate {rate}bit ceil {ceil}bit prio {}",
-                        q.priority
-                    ));
-                    lines.push(format!(
-                        "qdisc replace dev {iface} parent 7100:{cid_down:x} handle {cid_down:x}: {leaf}"
-                    ));
+                    let burst = if down_bps > 0 { burst_down } else { burst_up };
+                    push_class_and_leaf(
+                        &mut lines, iface, "7100:1", cid_down, prio_down, rate, ceil, burst,
+                        &leaf_down,
+                    );
                     lines.push(format!(
                         "filter replace dev {iface} protocol {proto} parent 7100: prio {filter_prio} u32 match {ip_kw} dst {cidr} flowid 7100:{cid_down:x}"
                     ));
@@ -440,13 +685,10 @@ pub fn render_tc_batch(
                             ceil
                         }
                         .max(1_000);
-                        lines.push(format!(
-                            "class replace dev {iface} parent 7100:1 classid 7100:{cid_down:x} htb rate {rate}bit ceil {ceil}bit prio {}",
-                            q.priority
-                        ));
-                        lines.push(format!(
-                            "qdisc replace dev {iface} parent 7100:{cid_down:x} handle {cid_down:x}: {leaf}"
-                        ));
+                        push_class_and_leaf(
+                            &mut lines, iface, "7100:1", cid_down, prio_down, rate, ceil,
+                            burst_down, &leaf_down,
+                        );
                         let extra_dst = match &dst_cidr {
                             Some((d, dv6)) if *dv6 == is_v6 => format!(" match {ip_kw} src {d}"),
                             _ => String::new(),
@@ -460,13 +702,10 @@ pub fn render_tc_batch(
                     if up_bps > 0 {
                         let ceil = up_bps.max(1_000);
                         let rate = if lat_up > 0 { lat_up.min(ceil) } else { ceil }.max(1_000);
-                        lines.push(format!(
-                            "class replace dev {iface} parent 7100:1 classid 7100:{cid_up:x} htb rate {rate}bit ceil {ceil}bit prio {}",
-                            q.priority
-                        ));
-                        lines.push(format!(
-                            "qdisc replace dev {iface} parent 7100:{cid_up:x} handle {cid_up:x}: {leaf}"
-                        ));
+                        push_class_and_leaf(
+                            &mut lines, iface, "7100:1", cid_up, q.priority, rate, ceil, burst_up,
+                            &leaf_up,
+                        );
                         let extra_dst = match &dst_cidr {
                             Some((d, dv6)) if *dv6 == is_v6 => format!(" match {ip_kw} dst {d}"),
                             _ => String::new(),
@@ -551,6 +790,21 @@ pub fn render_tc_batch(
         };
         let ceil = ceil.max(1_000);
         let rate = if lat > 0 { lat.min(ceil) } else { ceil }.max(1_000);
+        let burst = tree_queue_burst(
+            &q.max_limit,
+            &q.burst_limit,
+            &q.burst_threshold,
+            &q.burst_time,
+        )
+        .map_err(|e| format!("tree queue '{}': {e}", q.name))?;
+        if burst.is_some() && has_children.contains(&t_idx) {
+            // A parent class has no leaf qdisc to hang the burst token
+            // bucket on; refuse rather than silently cap at max-limit.
+            return Err(format!(
+                "tree queue '{}': burst-limit on a queue with child queues is not supported; set burst on the leaf queues instead",
+                q.name
+            ));
+        }
         let cid = tree_queue_class_id(t_idx);
         let parent_class = if let Some(&pidx) = name_to_idx.get(q.parent.as_str()) {
             format!("7100:{:x}", tree_queue_class_id(pidx))
@@ -562,14 +816,23 @@ pub fn render_tc_batch(
             .find(|t| t.name == q.queue_type)
             .map(render_leaf_qdisc)
             .unwrap_or_else(|| "sfq perturb 5".to_string());
-        lines.push(format!(
-            "class replace dev {iface} parent {parent_class} classid 7100:{cid:x} htb rate {rate}bit ceil {ceil}bit prio {}",
-            q.priority
-        ));
-        if !has_children.contains(&t_idx) {
+        if has_children.contains(&t_idx) {
             lines.push(format!(
-                "qdisc replace dev {iface} parent 7100:{cid:x} handle {cid:x}: {leaf}"
+                "class replace dev {iface} parent {parent_class} classid 7100:{cid:x} htb rate {rate}bit ceil {ceil}bit prio {}",
+                q.priority
             ));
+        } else {
+            push_class_and_leaf(
+                &mut lines,
+                iface,
+                &parent_class,
+                cid,
+                q.priority,
+                rate,
+                ceil,
+                burst,
+                &leaf,
+            );
         }
         if !q.packet_mark.trim().is_empty() {
             for mark in q
@@ -675,38 +938,21 @@ pub fn apply_tc_qos(
             if let Ok((up_bps, _)) = parse_up_down_bps(&q.max_limit)
                 && up_bps > 0
             {
-                let burst = (up_bps / 8 / 10).clamp(16_384, 1_048_576);
+                let burst_up = simple_queue_burst(
+                    &q.max_limit,
+                    &q.burst_limit,
+                    &q.burst_threshold,
+                    &q.burst_time,
+                )
+                .ok()
+                .and_then(|(up, _)| up);
                 let _ = Command::new(tc)
                     .args([
                         "qdisc", "replace", "dev", iface, "handle", "ffff:", "ingress",
                     ])
                     .output();
                 let _ = Command::new(tc)
-                    .args([
-                        "filter",
-                        "replace",
-                        "dev",
-                        iface,
-                        "parent",
-                        "ffff:",
-                        "protocol",
-                        "ip",
-                        "prio",
-                        "1",
-                        "u32",
-                        "match",
-                        "u32",
-                        "0",
-                        "0",
-                        "police",
-                        "rate",
-                        &format!("{up_bps}bit"),
-                        "burst",
-                        &burst.to_string(),
-                        "drop",
-                        "flowid",
-                        ":1",
-                    ])
+                    .args(ingress_police_args(iface, up_bps, burst_up))
                     .output();
             }
         }
@@ -814,6 +1060,39 @@ pub fn read_tc_class_stats(ifaces: &[String]) -> BTreeMap<u16, TcClassStats> {
     }
     apply_rate_samples(&mut totals);
     totals
+}
+
+/// `tc filter ... police` arguments for interface-target upload limiting.
+/// With burst configured the policer token bucket uses the same bucket size
+/// as the egress HTB burst bucket and `peakrate = burst-limit`; without burst it
+/// keeps the historical small bucket (0.1 s of `max-limit`).
+fn ingress_police_args(iface: &str, up_bps: u64, burst: Option<Burst>) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "filter", "replace", "dev", iface, "parent", "ffff:", "protocol", "ip", "prio", "1", "u32",
+        "match", "u32", "0", "0", "police", "rate",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.push(format!("{up_bps}bit"));
+    match burst {
+        Some(b) => {
+            args.push("burst".into());
+            args.push(b.bucket_bytes(up_bps).to_string());
+            args.push("peakrate".into());
+            args.push(format!("{}bit", b.limit_bps));
+            args.push("mtu".into());
+            args.push("1540".into());
+        }
+        None => {
+            args.push("burst".into());
+            args.push((up_bps / 8 / 10).clamp(16_384, 1_048_576).to_string());
+        }
+    }
+    args.push("drop".into());
+    args.push("flowid".into());
+    args.push(":1".into());
+    args
 }
 
 type QueueCounters = (BTreeMap<u16, (u64, u64)>, BTreeMap<u16, (u64, u64)>);
@@ -1047,7 +1326,11 @@ mod tests {
             dst: String::new(),
             max_limit: "20M/100M".into(),
             limit_at: String::new(),
+            burst_limit: String::new(),
+            burst_threshold: String::new(),
+            burst_time: String::new(),
             priority: 4,
+            priority_down: 0,
             queue_type: "wan-cake".into(),
             disabled: false,
         };
@@ -1059,6 +1342,53 @@ mod tests {
         assert!(batch.contains("class replace dev ether1 parent 7100:1 classid 7100:11 htb rate 20000000bit ceil 20000000bit prio 4"));
         assert!(batch.contains("u32 match ip src 192.168.88.0/24 flowid 7100:11"));
         assert!(batch.contains("cake diffserv4 triple-isolate rtt 50ms"));
+    }
+
+    #[test]
+    fn single_max_limit_and_paired_queue_type_apply_to_both_directions() {
+        // RouterOS paired properties given one value apply to upload and
+        // download alike; max-limit=10M must not leave download unlimited.
+        assert_eq!(parse_up_down_bps("10M").unwrap(), (10_000_000, 10_000_000));
+
+        let sq = SimpleQueue {
+            name: "single".into(),
+            target: "192.168.88.10/32".into(),
+            dst: String::new(),
+            max_limit: "10M".into(),
+            limit_at: String::new(),
+            burst_limit: String::new(),
+            burst_threshold: String::new(),
+            burst_time: String::new(),
+            priority: 4,
+            priority_down: 2,
+            queue_type: "default-small/pcq-download-default".into(),
+            disabled: false,
+        };
+        let batch = render_tc_batch("ether1", &[sq], &[], &[]).unwrap();
+        assert!(
+            batch.contains("u32 match ip dst 192.168.88.10/32 flowid 7100:10"),
+            "download class missing:\n{batch}"
+        );
+        assert!(
+            batch.contains("u32 match ip src 192.168.88.10/32 flowid 7100:11"),
+            "upload class missing:\n{batch}"
+        );
+        assert_eq!(batch.matches("ceil 10000000bit").count(), 2, "{batch}");
+        // priority=4/2: download class prio 2, upload class prio 4.
+        assert!(
+            batch.contains("classid 7100:10 htb rate 10000000bit ceil 10000000bit prio 2"),
+            "{batch}"
+        );
+        assert!(
+            batch.contains("classid 7100:11 htb rate 10000000bit ceil 10000000bit prio 4"),
+            "{batch}"
+        );
+        // queue=upload-type/download-type: the download leaf must use the
+        // second type (pcq-download-default), not the upload type.
+        assert!(
+            batch.contains("fq_codel flows 1024"),
+            "download queue type ignored:\n{batch}"
+        );
     }
 
     #[test]
@@ -1165,6 +1495,160 @@ table inet openros {
         assert_eq!(totals[&0x10].queued_packets, 6);
         assert_eq!(totals[&0x11].bytes, 1_578);
         assert_eq!(totals[&0x11].queued_bytes, 0);
+    }
+
+    fn burst_simple_queue() -> SimpleQueue {
+        SimpleQueue {
+            name: "burstq".into(),
+            target: "192.168.88.0/24".into(),
+            dst: String::new(),
+            max_limit: "2M/2M".into(),
+            limit_at: String::new(),
+            burst_limit: "8M/8M".into(),
+            burst_threshold: "2M/2M".into(),
+            burst_time: "8s/8s".into(),
+            priority: 8,
+            priority_down: 0,
+            queue_type: "default-small".into(),
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn burst_validation_accepts_routeros_shape_and_refuses_bad_combos() {
+        let (up, down) = simple_queue_burst("5M/5M", "8M/8M", "4M/4M", "10s/10s").unwrap();
+        assert_eq!(up.unwrap().limit_bps, 8_000_000);
+        assert_eq!(down.unwrap().time_secs, 10);
+        // Unset burst is fine, including stored threshold/time alone.
+        assert_eq!(
+            simple_queue_burst("5M/5M", "", "", "").unwrap(),
+            (None, None)
+        );
+        assert_eq!(
+            simple_queue_burst("5M/5M", "0/0", "4M/4M", "10s/10s").unwrap(),
+            (None, None)
+        );
+        // burst-limit without burst-time / burst-threshold (RouterOS refuses too).
+        assert!(simple_queue_burst("5M/5M", "8M/8M", "4M/4M", "").is_err());
+        assert!(simple_queue_burst("5M/5M", "8M/8M", "", "10s/10s").is_err());
+        // Per-direction: download burst without download burst-time.
+        let err = simple_queue_burst("5M/5M", "0/8M", "0/4M", "10s/0s").unwrap_err();
+        assert!(err.contains("download"), "{err}");
+        // burst-limit must exceed max-limit; threshold must not exceed max-limit.
+        assert!(simple_queue_burst("5M/5M", "5M/5M", "4M/4M", "10s/10s").is_err());
+        assert!(simple_queue_burst("5M/5M", "8M/8M", "6M/6M", "10s/10s").is_err());
+        assert!(simple_queue_burst("5M/5M", "8M/8M", "8M/8M", "10s/10s").is_err());
+        // Burst without a max-limit to settle back to.
+        assert!(simple_queue_burst("0/0", "8M/8M", "4M/4M", "10s/10s").is_err());
+        // Tree single-direction values and time formats.
+        assert!(tree_queue_burst("2M", "8M", "1500k", "00:00:08").is_ok());
+        assert_eq!(parse_burst_time_secs("2m").unwrap(), 120);
+        assert!(parse_burst_time_secs("soon").is_err());
+    }
+
+    #[test]
+    fn burst_bucket_matches_routeros_longest_burst_volume() {
+        // max 2M, burst 8M, threshold 2M, time 8s: RouterOS longest burst
+        // is threshold*time/burst = 2s at 8M = 16Mbit total, of which the
+        // bucket supplies (8-2)M * 2s = 12Mbit = 1.5MB.
+        let b = Burst {
+            limit_bps: 8_000_000,
+            threshold_bps: 2_000_000,
+            time_secs: 8,
+        };
+        assert_eq!(b.bucket_bytes(2_000_000), 1_500_000);
+        // Extreme values stay bounded.
+        let huge = Burst {
+            limit_bps: 10_000_000_000,
+            threshold_bps: 1_000_000_000,
+            time_secs: 3600,
+        };
+        assert_eq!(huge.bucket_bytes(1_000_000_000), 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn burst_simple_queue_renders_two_level_htb_bucket() {
+        let batch = render_tc_batch("ether2", &[burst_simple_queue()], &[], &[]).unwrap();
+        // Intermediate bucket parents: rate = ceil = max-limit, burst and
+        // cburst buckets summing to the 1.5MB burst bucket.
+        assert!(
+            batch.contains(
+                "parent 7100:1 classid 7100:2010 htb rate 2000000bit ceil 2000000bit burst 750000 cburst 750000"
+            ),
+            "{batch}"
+        );
+        assert!(batch.contains("classid 7100:2011 htb rate 2000000bit ceil 2000000bit"));
+        // Queue classes below them carry the burst ceiling...
+        assert!(
+            batch.contains("parent 7100:2010 classid 7100:10 htb rate 2000000bit ceil 8000000bit"),
+            "{batch}"
+        );
+        assert!(
+            batch.contains("parent 7100:2011 classid 7100:11 htb rate 2000000bit ceil 8000000bit")
+        );
+        // ...and the queue-type leaf stays under the queue class.
+        assert!(
+            batch.contains("qdisc replace dev ether2 parent 7100:10 handle 10: fq_codel"),
+            "{batch}"
+        );
+        assert!(
+            batch.contains("qdisc replace dev ether2 parent 7100:11 handle 11: fq_codel"),
+            "{batch}"
+        );
+    }
+
+    #[test]
+    fn burst_tree_leaf_renders_and_parent_burst_is_refused() {
+        let leaf = TreeQueue {
+            name: "leaf".into(),
+            parent: "global".into(),
+            packet_mark: "mark1".into(),
+            max_limit: "2M".into(),
+            limit_at: String::new(),
+            burst_limit: "8M".into(),
+            burst_threshold: "2M".into(),
+            burst_time: "8s".into(),
+            priority: 8,
+            queue_type: "default-small".into(),
+            disabled: false,
+        };
+        let batch = render_tc_batch("ether2", &[], std::slice::from_ref(&leaf), &[]).unwrap();
+        assert!(batch.contains("ceil 8000000bit"), "{batch}");
+        assert!(
+            batch.contains("classid 7100:2400 htb rate 2000000bit ceil 2000000bit"),
+            "{batch}"
+        );
+
+        let mut parent = leaf.clone();
+        parent.name = "parent".into();
+        let mut child = leaf;
+        child.name = "child".into();
+        child.parent = "parent".into();
+        child.burst_limit = String::new();
+        child.burst_threshold = String::new();
+        child.burst_time = String::new();
+        let err = render_tc_batch("ether2", &[], &[parent, child], &[]).unwrap_err();
+        assert!(err.contains("child queues"), "{err}");
+    }
+
+    #[test]
+    fn ingress_police_args_carry_burst_peakrate() {
+        let plain = ingress_police_args("ether1", 2_000_000, None).join(" ");
+        assert!(
+            plain.contains("police rate 2000000bit burst 25000 drop"),
+            "{plain}"
+        );
+        let b = Burst {
+            limit_bps: 8_000_000,
+            threshold_bps: 2_000_000,
+            time_secs: 8,
+        };
+        let burst = ingress_police_args("ether1", 2_000_000, Some(b)).join(" ");
+        assert!(
+            burst
+                .contains("police rate 2000000bit burst 1500000 peakrate 8000000bit mtu 1540 drop"),
+            "{burst}"
+        );
     }
 
     #[test]

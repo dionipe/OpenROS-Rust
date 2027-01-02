@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use openros_auth::{AuthStore, Policy};
 use openros_engine::Engine;
+use openros_engine::conn_limit::{ConnLimiter, PRE_AUTH_LIMIT, WRITE_STALL_LIMIT};
 use openros_sys::SystemBackend;
 pub use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
@@ -255,7 +256,7 @@ pub async fn serve_async<B: SystemBackend + 'static>(
     );
     let svc_name = if acceptor.is_some() { "api-ssl" } else { "api" };
     // OR-17: Cap concurrent ROSAPI connections and recover on transient accept errors (EMFILE/ENFILE).
-    let sem = Arc::new(tokio::sync::Semaphore::new(128));
+    let limiter = ConnLimiter::default();
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(v) => v,
@@ -265,18 +266,35 @@ pub async fn serve_async<B: SystemBackend + 'static>(
                 continue;
             }
         };
-        let allowed = {
+        let (listed, allowed, tls_only) = {
             let g = engine.lock().expect("engine mutex poisoned");
             let svcs = g.backend().list_generic("ip/service");
-            openros_engine::service_allows_peer(&svcs, svc_name, peer.ip())
-                && (acceptor.is_some()
-                    || openros_engine::plaintext_lan_allowed(&svcs, svc_name, peer.ip()))
+            let tls_only = g.management_tls_only();
+            let listed = openros_engine::service_allows_peer(&svcs, svc_name, peer.ip());
+            let open = acceptor.is_some()
+                || openros_engine::plaintext_lan_allowed(&svcs, svc_name, peer.ip(), tls_only);
+            (listed, listed && open, tls_only)
         };
         if !allowed {
-            drop(stream);
+            if listed && tls_only {
+                // Say why before closing, without reading anything from the client.
+                let mut stream = stream;
+                tokio::spawn(async move {
+                    let mut reply = Vec::new();
+                    for word in [
+                        "!fatal",
+                        "plain API is not accepted from the network; use api-ssl",
+                    ] {
+                        reply.push(word.len() as u8);
+                        reply.extend_from_slice(word.as_bytes());
+                    }
+                    reply.push(0);
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, &reply).await;
+                });
+            }
             continue;
         }
-        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+        let Some(permit) = limiter.try_acquire(peer.ip()) else {
             drop(stream);
             continue;
         };
@@ -371,6 +389,9 @@ fn process_sentence<B: SystemBackend>(
             }
             Err((record_fail, msg)) => {
                 if record_fail {
+                    if !pass.is_empty() {
+                        openros_auth::dummy_verify_password(pass);
+                    }
                     auth.lock()
                         .expect("auth mutex poisoned")
                         .record_login_failure(&state.peer_ip);
@@ -708,6 +729,7 @@ where
         actor: String::from("anonymous"),
         peer_ip: peer_ip.to_string(),
     };
+    let login_deadline = tokio::time::Instant::now() + PRE_AUTH_LIMIT;
     loop {
         // OR-18: Tight pre-auth sentence caps (8 words, 1 KiB each, 15s login timeout).
         let (max_w, max_len, timeout_secs) = if state.logged_in {
@@ -715,18 +737,29 @@ where
         } else {
             (8, 1024, 15)
         };
-        let words = match tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            read_sentence_async_bounded(reader, max_w, max_len),
-        )
-        .await
-        {
-            Ok(Ok(Some(w))) => w,
-            Ok(Ok(None)) => break,
-            _ => break,
-        };
+        let mut wait = std::time::Duration::from_secs(timeout_secs);
+        if !state.logged_in {
+            // Sentences that arrive in time must not keep an anonymous session open.
+            wait = wait.min(login_deadline.saturating_duration_since(tokio::time::Instant::now()));
+            if wait.is_zero() {
+                break;
+            }
+        }
+        let words =
+            match tokio::time::timeout(wait, read_sentence_async_bounded(reader, max_w, max_len))
+                .await
+            {
+                Ok(Ok(Some(w))) => w,
+                Ok(Ok(None)) => break,
+                _ => break,
+            };
         for frame in process_sentence(&words, &mut state, &engine, &auth) {
-            writer.write_all(&frame).await?;
+            tokio::time::timeout(WRITE_STALL_LIMIT, async {
+                writer.write_all(&frame).await?;
+                writer.flush().await
+            })
+            .await
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         }
     }
     Ok(())
@@ -984,5 +1017,65 @@ VRBXxqwszc80jfhtff4ua0W0T/YSrl+j1q2+XC/QnVjFIM7zJ81Hlp2c\n\
         );
         assert_eq!(replies[8], vec!["!done", ".tag=6"]);
         assert_eq!(replies[9], vec!["!done", ".tag=7"]);
+    }
+
+    #[test]
+    fn api_commands_keep_container_env_values_out_of_the_log() {
+        use openros_sys::MockBackend;
+
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let mut input = encode_sentence(&["/login", "=name=admin", "=password=pw123"]);
+        input.extend(encode_sentence(&[
+            "/container/envs/add",
+            "=name=a",
+            "=key=A",
+            "=value=ApiSecret!1",
+        ]));
+        let mut output = Vec::new();
+        handle_session(
+            &mut Cursor::new(input),
+            &mut output,
+            engine.clone(),
+            "pw123",
+        )
+        .unwrap();
+
+        let mut engine = engine.lock().unwrap();
+        let envs = engine.backend().list_generic("container/envs");
+        assert_eq!(
+            envs[0].get("value").map(String::as_str),
+            Some("ApiSecret!1")
+        );
+        let log = engine.execute("/log print", "admin").unwrap().text;
+        assert!(log.contains("/container/envs/add"), "{log}");
+        assert!(!log.contains("ApiSecret!1"), "{log}");
+    }
+
+    #[test]
+    fn sentences_do_not_keep_an_anonymous_session_open() {
+        use tokio::io::AsyncWriteExt as _;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let backend = openros_sys::MockBackend::new();
+            let engine = Arc::new(Mutex::new(Engine::new(backend)));
+            let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("secret123")));
+            let (mut client, server) = tokio::io::duplex(65536);
+            let (mut reader, mut writer) = tokio::io::split(server);
+            let session = handle_session_async(&mut reader, &mut writer, engine, auth);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    if client.write_all(&[2, b'/', b'x', 0]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(60), session).await;
+            assert!(ended.is_ok(), "anonymous session still open after 60 s");
+        });
     }
 }

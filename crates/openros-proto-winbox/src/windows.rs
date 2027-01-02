@@ -1,9 +1,11 @@
 //! Tier 2 WinBox 4 live window handlers (Bridge, VLAN, Firewall, Address-List, DHCP,
 //! IP Pools, DNS Settings & Static, Scripts, Scheduler, Log, Files, Users).
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 
 use openros_engine::Engine;
 use openros_script::{ScriptVm, execute_cli_line};
@@ -8891,6 +8893,149 @@ pub(crate) fn handle_torch<B: SystemBackend>(
 
 // ---- Tier 5: Firewall Connections ([20, 32] / [20, 59]), Routing Rules ([44, 18]), IPsec Active Peers ([85, 9]) ----
 
+#[derive(Clone, Copy)]
+struct ConnSample {
+    at: Instant,
+    orig_bytes: u64,
+    repl_bytes: u64,
+    orig_bps: u64,
+    repl_bps: u64,
+}
+
+type ConnRateCache = HashMap<String, ConnSample>;
+
+fn connection_key(r: &BTreeMap<String, String>) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        r.get("protocol").map(String::as_str).unwrap_or(""),
+        r.get("src-address").map(String::as_str).unwrap_or(""),
+        r.get("dst-address").map(String::as_str).unwrap_or(""),
+        r.get("icmp-id").map(String::as_str).unwrap_or("")
+    )
+}
+
+fn connection_sample_rates(
+    prev: Option<&ConnSample>,
+    now: Instant,
+    orig_bytes: u64,
+    repl_bytes: u64,
+) -> (u64, u64) {
+    let Some(p) = prev else {
+        return (0, 0);
+    };
+    let dt = now.saturating_duration_since(p.at).as_secs_f64();
+    if dt <= 0.05 {
+        return (p.orig_bps, p.repl_bps);
+    }
+    let orig_bps = (orig_bytes.saturating_sub(p.orig_bytes) as f64 * 8.0 / dt) as u64;
+    let repl_bps = (repl_bytes.saturating_sub(p.repl_bytes) as f64 * 8.0 / dt) as u64;
+    (orig_bps, repl_bps)
+}
+
+fn encode_connection_obj(
+    idx: usize,
+    r: &BTreeMap<String, String>,
+    now: Instant,
+    prev: Option<&ConnSample>,
+) -> (M2Message, ConnSample) {
+    let mut o = M2Message::new();
+    o.add_u32(STD_ID, (idx + 1) as u32);
+    let proto_num = match r.get("protocol").map(String::as_str) {
+        Some("tcp") => 6,
+        Some("udp") => 17,
+        Some("icmp") => 1,
+        _ => 0,
+    };
+    o.add_u32(0x01, proto_num);
+    if let Some(src) = r.get("src-address") {
+        let (ip_s, port_s) = src.rsplit_once(':').unwrap_or((src, ""));
+        if let Ok(ip) = Ipv4Addr::from_str(ip_s) {
+            o.add_u32(0x07, ipv4_to_le_u32(ip));
+        }
+        if let Ok(p) = port_s.parse::<u32>() {
+            o.add_u32(0x09, p);
+        }
+    }
+    if let Some(dst) = r.get("dst-address") {
+        let (ip_s, port_s) = dst.rsplit_once(':').unwrap_or((dst, ""));
+        if let Ok(ip) = Ipv4Addr::from_str(ip_s) {
+            o.add_u32(0x08, ipv4_to_le_u32(ip));
+        }
+        if let Ok(p) = port_s.parse::<u32>() {
+            o.add_u32(0x0A, p);
+        }
+    }
+    let reply_src = r.get("reply-src-address").or_else(|| r.get("dst-address"));
+    if let Some(src) = reply_src {
+        let (ip_s, port_s) = src.rsplit_once(':').unwrap_or((src, ""));
+        if let Ok(ip) = Ipv4Addr::from_str(ip_s) {
+            o.add_u32(0x0B, ipv4_to_le_u32(ip));
+        }
+        if let Ok(p) = port_s.parse::<u32>() {
+            o.add_u32(0x0D, p);
+        }
+    }
+    let reply_dst = r.get("reply-dst-address").or_else(|| r.get("src-address"));
+    if let Some(dst) = reply_dst {
+        let (ip_s, port_s) = dst.rsplit_once(':').unwrap_or((dst, ""));
+        if let Ok(ip) = Ipv4Addr::from_str(ip_s) {
+            o.add_u32(0x0C, ipv4_to_le_u32(ip));
+        }
+        if let Ok(p) = port_s.parse::<u32>() {
+            o.add_u32(0x0E, p);
+        }
+    }
+    if let Some(st) = r.get("state") {
+        o.add_string(0x16, st);
+        let tcp_code = match st.to_ascii_lowercase().as_str() {
+            "syn_sent" => 1,
+            "syn_recv" => 2,
+            "established" => 3,
+            "fin_wait" => 4,
+            "close_wait" => 5,
+            "last_ack" => 6,
+            "time_wait" => 7,
+            "close" => 8,
+            "listen" => 9,
+            _ => 0,
+        };
+        if tcp_code > 0 {
+            o.add_u32(0x0F, tcp_code);
+        }
+    }
+    if let Some(t) = r
+        .get("timeout")
+        .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+    {
+        o.add_u32(0x17, t);
+    }
+    let num = |key: &str| r.get(key).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let orig_bytes = num("orig-bytes");
+    let repl_bytes = num("repl-bytes");
+    let orig_packets = num("orig-packets");
+    let repl_packets = num("repl-packets");
+    let (orig_bps, repl_bps) = connection_sample_rates(prev, now, orig_bytes, repl_bytes);
+    o.add_u64(0x20, orig_bytes);
+    o.add_u64(0x24, repl_bytes);
+    o.add_u64(0x1F, orig_packets);
+    o.add_u64(0x23, repl_packets);
+    o.add_u64(0x29, orig_bps);
+    o.add_u64(0x2A, repl_bps);
+    o.add_bool(0x03, true); // seen-reply
+    o.add_bool(0x04, true); // assured
+    o.add_bool(0x05, true); // confirmed
+    (
+        o,
+        ConnSample {
+            at: now,
+            orig_bytes,
+            repl_bytes,
+            orig_bps,
+            repl_bps,
+        },
+    )
+}
+
 pub(crate) fn handle_firewall_connections<B: SystemBackend>(
     session: &SessionState,
     msg: &M2Message,
@@ -8906,68 +9051,20 @@ pub(crate) fn handle_firewall_connections<B: SystemBackend>(
             .map(|o| o.rows)
             .unwrap_or_default()
     };
+    static CONN_RATES: OnceLock<Mutex<ConnRateCache>> = OnceLock::new();
+    let now = Instant::now();
+    let cache = CONN_RATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache_guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seen = HashSet::with_capacity(rows.len());
     let mut objs = Vec::new();
     for (idx, r) in rows.iter().enumerate() {
-        let mut o = M2Message::new();
-        o.add_u32(STD_ID, (idx + 1) as u32);
-        let proto_num = match r.get("protocol").map(String::as_str) {
-            Some("tcp") => 6,
-            Some("udp") => 17,
-            Some("icmp") => 1,
-            _ => 0,
-        };
-        o.add_u32(0x01, proto_num);
-        if let Some(src) = r.get("src-address") {
-            let (ip_s, port_s) = src.rsplit_once(':').unwrap_or((src, ""));
-            if let Ok(ip) = Ipv4Addr::from_str(ip_s) {
-                o.add_u32(0x07, ipv4_to_le_u32(ip));
-                o.add_u32(0x0C, ipv4_to_le_u32(ip));
-            }
-            if let Ok(p) = port_s.parse::<u32>() {
-                o.add_u32(0x09, p);
-                o.add_u32(0x0E, p);
-            }
-        }
-        if let Some(dst) = r.get("dst-address") {
-            let (ip_s, port_s) = dst.rsplit_once(':').unwrap_or((dst, ""));
-            if let Ok(ip) = Ipv4Addr::from_str(ip_s) {
-                o.add_u32(0x08, ipv4_to_le_u32(ip));
-                o.add_u32(0x0B, ipv4_to_le_u32(ip));
-            }
-            if let Ok(p) = port_s.parse::<u32>() {
-                o.add_u32(0x0A, p);
-                o.add_u32(0x0D, p);
-            }
-        }
-        if let Some(st) = r.get("state") {
-            o.add_string(0x16, st);
-            let tcp_code = match st.to_ascii_lowercase().as_str() {
-                "syn_sent" => 1,
-                "syn_recv" => 2,
-                "established" => 3,
-                "fin_wait" => 4,
-                "close_wait" => 5,
-                "last_ack" => 6,
-                "time_wait" => 7,
-                "close" => 8,
-                "listen" => 9,
-                _ => 0,
-            };
-            if tcp_code > 0 {
-                o.add_u32(0x0F, tcp_code);
-            }
-        }
-        if let Some(t) = r
-            .get("timeout")
-            .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
-        {
-            o.add_u32(0x17, t);
-        }
-        o.add_bool(0x03, true); // seen-reply
-        o.add_bool(0x04, true); // assured
-        o.add_bool(0x05, true); // confirmed
+        let key = connection_key(r);
+        let (o, sample) = encode_connection_obj(idx, r, now, cache_guard.get(&key));
+        cache_guard.insert(key.clone(), sample);
+        seen.insert(key);
         objs.push(o);
     }
+    cache_guard.retain(|k, _| seen.contains(k));
     list_reply(msg, objs)
 }
 
@@ -13566,9 +13663,16 @@ auth SHA256\n\
 remote-cert-tls server\n\
 verb 3\n"
             );
+            if !openros_engine::is_plain_name(sname) || !openros_engine::is_plain_name(cert_name) {
+                return error_reply(
+                    msg,
+                    ERR_FAILED,
+                    "server or certificate name contains a path",
+                );
+            }
             let crt_candidates = [
                 g.files_dir().join("certs").join(format!("{cert_name}.crt")),
-                std::path::PathBuf::from("/etc/openros/webfig.crt"),
+                std::path::PathBuf::from(openros_engine::resolve_vpn_cert_paths("none").0),
             ];
             if let Some(pem) = crt_candidates
                 .iter()
@@ -14106,8 +14210,11 @@ pub(crate) fn handle_system_package_update<B: SystemBackend + 'static>(
             let (mut st, username) = {
                 let mut g = engine.lock().expect("engine mutex poisoned");
                 let mut st = g.package_update_state();
-                apply_update_fields_from_msg(msg, &mut st);
-                let _ = g.save_package_update_state(&st);
+                // The request may carry a new channel; only the policy right moves it.
+                if g.actor_has_policy(&session.username, openros_auth::Policy::Policy) {
+                    apply_update_fields_from_msg(msg, &mut st);
+                    let _ = g.save_package_update_state(&st);
+                }
                 (st, session.username.clone())
             };
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -14231,7 +14338,7 @@ pub(crate) fn handle_system_package_update<B: SystemBackend + 'static>(
         5 => {
             // Apply Changes (reboot to apply staged .orospkg and scheduled enable/disable/uninstall)
             let mut g = engine.lock().expect("engine mutex poisoned");
-            match g.execute("/system reboot", &session.username) {
+            match g.execute("/system package apply-changes", &session.username) {
                 Ok(_) => base_reply(msg),
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
@@ -15070,68 +15177,36 @@ pub(crate) fn handle_email<B: SystemBackend>(
             let subject = msg.get_text(0x04).unwrap_or_default();
             let body = msg.get_text(0x05).unwrap_or_default();
 
-            let scheme = if tls == "yes" { "smtps" } else { "smtp" };
-            let url = format!("{scheme}://{server}:{port}");
-            let mut args = vec![
-                "--silent".into(),
-                "--show-error".into(),
-                "--connect-timeout".into(),
-                "15".into(),
-                "--max-time".into(),
-                "30".into(),
-                "--url".into(),
-                url,
-                "--mail-from".into(),
-                from.clone(),
-            ];
-            for rcpt in to_list.iter().chain(cc_list.iter()) {
-                if !rcpt.trim().is_empty() {
-                    args.push("--mail-rcpt".into());
-                    args.push(rcpt.trim().to_string());
-                }
-            }
-            if matches!(tls, "start-tls" | "starttls") {
-                args.push("--ssl-reqd".into());
-            }
-            if !cert_verify {
-                args.push("-k".into());
-            }
-            if !user.is_empty() {
-                args.push("--user".into());
-                args.push(format!("{user}:{pass}"));
-            }
-            args.push("--upload-file".into());
-            args.push("-".into());
-
             let mut rfc5322 = format!("From: {from}\r\nTo: {}\r\n", to_list.join(", "));
             if !cc_list.is_empty() {
                 rfc5322.push_str(&format!("Cc: {}\r\n", cc_list.join(", ")));
             }
             rfc5322.push_str(&format!("Subject: {subject}\r\n\r\n{body}\r\n"));
 
-            let curl_bin = if std::path::Path::new("/usr/bin/curl").exists() {
-                "/usr/bin/curl"
-            } else {
-                "curl"
-            };
-            let send_res = std::process::Command::new(curl_bin)
-                .args(&args)
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        use std::io::Write;
-                        let _ = stdin.write_all(rfc5322.as_bytes());
-                    }
-                    child.wait_with_output()
-                });
+            let recipients: Vec<&str> = to_list
+                .iter()
+                .chain(cc_list.iter())
+                .map(|r| r.trim())
+                .filter(|r| !r.is_empty())
+                .collect();
+            let port_text = port.to_string();
+            let send_res = openros_engine::send_mail(&openros_engine::Mail {
+                server: &server,
+                port: &port_text,
+                implicit_tls: tls == "yes",
+                starttls: matches!(tls, "start-tls" | "starttls"),
+                verify_certificate: cert_verify,
+                from: &from,
+                recipients: &recipients,
+                user: &user,
+                password: &pass,
+                message: rfc5322.as_bytes(),
+            });
 
             let mut g = engine.lock().expect("engine mutex poisoned");
             let mut updated = saved;
             match send_res {
-                Ok(out) if out.status.success() => {
+                Ok(()) => {
                     updated.insert("last-status".into(), "4".into()); // Succeeded
                     if let Ok(ip) = server.parse::<Ipv4Addr>() {
                         updated.insert("last-address".into(), ip.to_string());
@@ -15149,16 +15224,10 @@ pub(crate) fn handle_email<B: SystemBackend>(
                     );
                     base_reply(msg)
                 }
-                Ok(out) => {
-                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                Err(err) => {
                     updated.insert("last-status".into(), "3".into()); // Failed
                     let _ = g.set_generic_singleton(TABLE, updated);
                     error_reply(msg, ERR_FAILED, &format!("SMTP send failed: {err}"))
-                }
-                Err(e) => {
-                    updated.insert("last-status".into(), "3".into()); // Failed
-                    let _ = g.set_generic_singleton(TABLE, updated);
-                    error_reply(msg, ERR_FAILED, &format!("SMTP client failed: {e}"))
                 }
             }
         }
@@ -17099,4 +17168,85 @@ pub(crate) fn handle_romon_discovery<B: SystemBackend>(
     }
 
     list_reply(msg, objs)
+}
+
+#[cfg(test)]
+mod firewall_connection_tests {
+    use super::{connection_key, encode_connection_obj};
+    use crate::ipv4_to_le_u32;
+    use std::collections::BTreeMap;
+    use std::net::Ipv4Addr;
+    use std::time::{Duration, Instant};
+
+    fn sample_row() -> BTreeMap<String, String> {
+        [
+            ("protocol", "udp"),
+            ("src-address", "172.18.0.3:36798"),
+            ("dst-address", "8.8.8.8:53"),
+            ("reply-src-address", "8.8.8.8:53"),
+            ("reply-dst-address", "172.18.0.3:36798"),
+            ("state", "ESTABLISHED"),
+            ("timeout", "29s"),
+            ("orig-bytes", "1000"),
+            ("repl-bytes", "500"),
+            ("orig-packets", "10"),
+            ("repl-packets", "5"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    }
+
+    #[test]
+    fn encodes_counters_and_computes_rate_from_delta() {
+        let mut row = sample_row();
+        let t0 = Instant::now();
+        let (m0, s0) = encode_connection_obj(0, &row, t0, None);
+        assert_eq!(
+            m0.get_u32(0x07),
+            Some(ipv4_to_le_u32(Ipv4Addr::new(172, 18, 0, 3)))
+        );
+        assert_eq!(m0.get_u32(0x09), Some(36798));
+        assert_eq!(
+            m0.get_u32(0x08),
+            Some(ipv4_to_le_u32(Ipv4Addr::new(8, 8, 8, 8)))
+        );
+        assert_eq!(m0.get_u32(0x0A), Some(53));
+        assert_eq!(
+            m0.get_u32(0x0B),
+            Some(ipv4_to_le_u32(Ipv4Addr::new(8, 8, 8, 8)))
+        );
+        assert_eq!(m0.get_u32(0x0D), Some(53));
+        assert_eq!(
+            m0.get_u32(0x0C),
+            Some(ipv4_to_le_u32(Ipv4Addr::new(172, 18, 0, 3)))
+        );
+        assert_eq!(m0.get_u32(0x0E), Some(36798));
+        assert_eq!(m0.get_u64(0x20), Some(1000));
+        assert_eq!(m0.get_u64(0x24), Some(500));
+        assert_eq!(m0.get_u64(0x1F), Some(10));
+        assert_eq!(m0.get_u64(0x23), Some(5));
+        assert_eq!(m0.get_u64(0x29), Some(0));
+        assert_eq!(m0.get_u64(0x2A), Some(0));
+
+        row.insert("orig-bytes".into(), "2000".into());
+        row.insert("repl-bytes".into(), "1500".into());
+        let (m1, _) = encode_connection_obj(0, &row, t0 + Duration::from_secs(1), Some(&s0));
+        assert_eq!(m1.get_u64(0x20), Some(2000));
+        assert_eq!(m1.get_u64(0x24), Some(1500));
+        assert_eq!(m1.get_u64(0x29), Some(8000));
+        assert_eq!(m1.get_u64(0x2A), Some(8000));
+    }
+
+    #[test]
+    fn icmp_key_includes_echo_id() {
+        let mut a = BTreeMap::new();
+        a.insert("protocol".into(), "icmp".into());
+        a.insert("src-address".into(), "192.168.44.2".into());
+        a.insert("dst-address".into(), "192.168.44.1".into());
+        a.insert("icmp-id".into(), "1".into());
+        let mut b = a.clone();
+        b.insert("icmp-id".into(), "2".into());
+        assert_ne!(connection_key(&a), connection_key(&b));
+    }
 }

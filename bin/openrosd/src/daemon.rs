@@ -441,14 +441,20 @@ fn collect_iface_aliases(snap: &openros_sys::StateSnapshot) -> BTreeMap<String, 
 }
 
 fn sync_runtime_services(rt: &SharedRuntime) {
-    let (snap, users, groups) = {
+    let (snap, users, groups, is_live) = {
         let eng = rt.engine.lock().expect("engine mutex poisoned");
         (
             eng.backend().snapshot(),
             eng.backend().list_generic("user"),
             eng.backend().list_generic("user/group"),
+            eng.backend().backend_name() != "mock",
         )
     };
+
+    // Switches forwarding on once a rejected ruleset has been repaired.
+    if is_live {
+        openros_engine::apply_forwarding(&snap);
+    }
 
     // 1. Sync RBAC AuthStore (REST, ROSAPI, CLI)
     {
@@ -468,7 +474,19 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         .get("user/ssh-keys")
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    sync_ssh_passwd(&users, ssh_key_rows);
+    // The same rights that a download through WinBox asks for.
+    let backup_readers: Vec<&str> = {
+        let auth = rt.auth.lock().expect("auth mutex poisoned");
+        users
+            .iter()
+            .filter_map(|u| u.get("name").map(String::as_str))
+            .filter(|name| {
+                auth.has_policy(name, openros_auth::Policy::Ftp)
+                    && auth.has_policy(name, openros_auth::Policy::Sensitive)
+            })
+            .collect()
+    };
+    sync_ssh_passwd(&backup_readers, &users, ssh_key_rows);
 
     // 3. Sync live DNS caching proxy
     {
@@ -1066,6 +1084,40 @@ fn ssh_passwd_hash_for_user(u: &BTreeMap<String, String>) -> String {
     openros_auth::hash_linux_sha512_crypt(pw)
 }
 
+/// Bits per second for one traffic monitor over the 2s sampling tick,
+/// measuring only the configured direction (`traffic=received` uses rx,
+/// anything else tx, matching the RouterOS default of transmitted).
+/// The baseline is keyed by monitor name and reset when the interface or
+/// direction changes, so counters from different sources are never
+/// compared against each other.
+fn traffic_monitor_bps(
+    prev_bytes: &mut BTreeMap<String, (String, String, u64)>,
+    name: &str,
+    iface: &str,
+    traffic: Option<&str>,
+    rx: u64,
+    tx: u64,
+) -> u64 {
+    let direction = if traffic == Some("received") {
+        "received"
+    } else {
+        "transmitted"
+    };
+    let total = if direction == "received" { rx } else { tx };
+    let prev = match prev_bytes.insert(
+        name.to_string(),
+        (iface.to_string(), direction.to_string(), total),
+    ) {
+        Some((prev_iface, prev_direction, prev_total))
+            if prev_iface == iface && prev_direction == direction =>
+        {
+            prev_total
+        }
+        _ => total,
+    };
+    total.saturating_sub(prev).saturating_mul(4) // bytes/2s -> bits/s
+}
+
 fn script_touches_user_mgmt(script: &str) -> bool {
     for raw_stmt in script.split([';', '\n']) {
         let normalized = raw_stmt.trim().trim_start_matches('/').replace('/', " ");
@@ -1097,6 +1149,11 @@ fn script_touches_user_mgmt(script: &str) -> bool {
 
 /// Highest SSH uid handed out since boot (cleared on reboot).
 const SSH_UID_MARK: &str = "/run/openros-ssh.next-uid";
+
+/// A stored user name becomes a home directory and a field of `/etc/passwd`.
+fn ssh_account_name_ok(name: &str) -> bool {
+    openros_engine::is_plain_name(name) && !name.contains(|c: char| c == ':' || c.is_control())
+}
 
 /// SSH uids for `names`. The IPC socket identifies a session by its uid, so an
 /// account keeps the uid it already has in `passwd`, and a uid is never handed to
@@ -1130,7 +1187,107 @@ fn assign_ssh_uids(passwd: &str, mark: u32, names: &[&str]) -> (BTreeMap<String,
     (uids, last)
 }
 
+/// Public keys an account accepts: its `/user ssh-keys` rows, cloud-init ones included.
+fn ssh_user_keys(name: &str, rows: &[BTreeMap<String, String>]) -> Vec<String> {
+    let field = |r: &BTreeMap<String, String>, f: &str| r.get(f).map(|s| s.trim().to_string());
+    let mut keys: Vec<String> = Vec::new();
+    for r in rows {
+        let owner = field(r, "user").unwrap_or_default();
+        if (owner.is_empty() || owner == name || (owner == "root" && name == "admin"))
+            && let Some(k) = field(r, "key").filter(|k| !k.is_empty())
+            && !keys.contains(&k)
+        {
+            keys.push(k);
+        }
+    }
+    keys
+}
+
+/// Make `path` a directory that only `owner` can write, without following a link. Anything else
+/// found there is replaced. The parent must not be writable by other accounts.
+#[cfg(unix)]
+fn take_ssh_dir(path: &Path, owner: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_file(path);
+        std::fs::create_dir(path)?;
+    }
+    std::os::unix::fs::lchown(path, Some(owner), Some(owner))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+/// Write an account's `authorized_keys`, or remove the file when it has no key left. The file is
+/// always a new one moved into place, so nothing that was there before is written through.
+fn write_authorized_keys(path: &Path, keys: &[String]) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+    if keys.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let new = path.with_extension("new");
+    let _ = std::fs::remove_file(&new);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let Ok(mut file) = options.open(&new) else {
+        return;
+    };
+    let content = format!("{}\n", keys.join("\n"));
+    if std::io::Write::write_all(&mut file, content.as_bytes()).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o644));
+    }
+    let _ = std::fs::rename(&new, path);
+}
+
+/// `group` file content with the accounts that may read backup files.
+fn with_backup_group(group: &str, members: &[&str]) -> String {
+    let mut lines: Vec<String> = group
+        .lines()
+        .filter(|line| !line.starts_with("openros-backup:"))
+        .map(str::to_string)
+        .collect();
+    let gid = openros_backup::BACKUP_GID;
+    lines.push(format!("openros-backup:x:{gid}:{}", members.join(",")));
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Put the backup group into the `group` file at `path` without losing other
+/// groups: a file that cannot be read is left alone, and the new content replaces
+/// the old one in a single rename.
+fn update_group_file(path: &Path, members: &[&str]) -> std::io::Result<()> {
+    // Command sessions and the watcher thread both get here.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let group = std::fs::read_to_string(path)?;
+    let next = with_backup_group(&group, members);
+    if next == group {
+        return Ok(());
+    }
+    let temporary = path.with_extension(format!("openros-{}", std::process::id()));
+    let written = std::fs::write(&temporary, next).and_then(|()| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o644))?;
+        }
+        std::fs::rename(&temporary, path)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 fn sync_ssh_passwd(
+    backup_readers: &[&str],
     user_rows: &[BTreeMap<String, String>],
     ssh_key_rows: &[BTreeMap<String, String>],
 ) {
@@ -1145,6 +1302,10 @@ fn sync_ssh_passwd(
         .and_then(|u| u.get("password"))
         .map(String::as_str)
         .unwrap_or("");
+    if let Err(e) = update_group_file(Path::new("/etc/group"), backup_readers) {
+        eprintln!("warning: cannot update /etc/group: {e}");
+    }
+
     // Hardened production posture: root is always locked & cannot log in via SSH
     let mut lines = vec!["root:x:0:0:root:/root:/sbin/nologin".to_string()];
     let mut shadow_lines = vec!["root:!:19700:0:99999:7:::".to_string()];
@@ -1160,15 +1321,6 @@ fn sync_ssh_passwd(
             .status();
     }
 
-    let mut global_keys: Vec<String> = Vec::new();
-    if let Ok(raw) = std::fs::read_to_string("/rw/etc/openros/authorized_keys") {
-        for line in raw.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if !global_keys.iter().any(|k| k == line) {
-                global_keys.push(line.to_string());
-            }
-        }
-    }
-
     let _ = std::fs::create_dir_all("/run/openros-ssh");
     #[cfg(unix)]
     {
@@ -1181,7 +1333,7 @@ fn sync_ssh_passwd(
         .iter()
         .filter(|u| u.get("disabled").map(String::as_str) != Some("yes"))
         .filter_map(|u| u.get("name").map(String::as_str))
-        .filter(|name| *name != "root" && !name.trim().is_empty())
+        .filter(|name| *name != "root" && !name.trim().is_empty() && ssh_account_name_ok(name))
         .collect();
     let mark = std::fs::read_to_string(SSH_UID_MARK)
         .ok()
@@ -1198,7 +1350,7 @@ fn sync_ssh_passwd(
         let Some(name) = u.get("name") else {
             continue;
         };
-        if name == "root" || name.trim().is_empty() {
+        if name == "root" || name.trim().is_empty() || !ssh_account_name_ok(name) {
             continue;
         }
         added_any = true;
@@ -1206,38 +1358,16 @@ fn sync_ssh_passwd(
         // while allowing all RouterOS users to log in via SSH (password or public key).
         let uid = uids[name.as_str()];
 
-        let mut user_keys = global_keys.clone();
-        for kr in ssh_key_rows {
-            let key_owner = kr.get("user").map(String::as_str).unwrap_or("").trim();
-            let matches_user = key_owner.is_empty()
-                || key_owner == name.as_str()
-                || (key_owner == "root" && name == "admin");
-            if matches_user
-                && let Some(k) = kr.get("key").map(|s| s.trim()).filter(|s| !s.is_empty())
-                && !user_keys.iter().any(|existing| existing == k)
-            {
-                user_keys.push(k.to_string());
-            }
-        }
+        let user_keys = ssh_user_keys(name, ssh_key_rows);
 
         let home_dir = format!("/run/openros-ssh/{name}");
         let ssh_dir = format!("{home_dir}/.ssh");
-        let _ = std::fs::create_dir_all(&ssh_dir);
+        // Root owns what it writes here, so the account cannot redirect those writes.
         #[cfg(unix)]
+        if take_ssh_dir(Path::new(&home_dir), 0).is_ok()
+            && take_ssh_dir(Path::new(&ssh_dir), 0).is_ok()
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&home_dir, std::fs::Permissions::from_mode(0o755));
-            let _ = std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700));
-            let ak = format!("{ssh_dir}/authorized_keys");
-            if !user_keys.is_empty() {
-                let _ = std::fs::write(&ak, format!("{}\n", user_keys.join("\n")));
-                let _ = std::fs::set_permissions(&ak, std::fs::Permissions::from_mode(0o600));
-            }
-            let _ = std::process::Command::new("chown")
-                .args(["-R", &format!("{uid}:1000"), &home_dir])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            write_authorized_keys(Path::new(&format!("{ssh_dir}/authorized_keys")), &user_keys);
         }
         let h = ssh_passwd_hash_for_user(u);
         // OR-38: Store password hashes in /etc/shadow (0600), never in world-readable /etc/passwd.
@@ -1510,11 +1640,18 @@ pub fn run_unified_daemon(
         );
     }
 
+    // Before the VPN servers that use it are configured.
+    engine.ensure_tls_certificate();
+
+    engine.warn_unsafe_names();
+
+    if let Some(notice) = openros_engine::cloud_init::take_cloud_key_notice() {
+        engine.record_log("system,warning", notice);
+    }
+
     // Apply firewall rules, IP/IPv6 sysctl settings, QoS, IPsec, and VPN/PPP services on daemon startup
     {
         let boot_snap = engine.backend().snapshot();
-        // [J-03] Re-apply saved /ip/settings and /ipv6/settings sysctls on boot
-        openros_engine::apply_ip_and_ipv6_settings_from_snapshot(&boot_snap);
         match openros_firewall::apply_nftables_resilient(&boot_snap) {
             Ok((_, warnings)) => {
                 for w in warnings {
@@ -1530,8 +1667,20 @@ pub fn run_unified_daemon(
                 );
             }
         }
+        if engine.backend().backend_name() != "mock" {
+            openros_engine::apply_forwarding(&boot_snap);
+        }
+        if let Some(why) = openros_firewall::failure_status() {
+            engine.record_log("firewall,error", why);
+        }
+        // [J-03] Re-apply saved /ip/settings and /ipv6/settings sysctls on boot
+        openros_engine::apply_ip_and_ipv6_settings_from_snapshot(&boot_snap);
         // [D-06] Re-apply Simple Queue / Queue Tree via unified QoS compiler at boot
         let _ = openros_engine::apply_qos_from_snapshot(&boot_snap);
+        for problem in openros_engine::vpn_render_problems(&boot_snap) {
+            eprintln!("warning: {problem}");
+            engine.record_log("ppp,warning", problem);
+        }
         let _ = openros_engine::apply_vpn_and_ppp_from_snapshot(&boot_snap);
         // [F-03] Apply IPsec swanctl.conf on boot (retry briefly if charon VICI socket is still coming up)
         if boot_snap
@@ -1596,8 +1745,28 @@ pub fn run_unified_daemon(
     });
 
     sync_runtime_services(&shared);
+
+    // Backups left by an earlier release, then files that arrive by upload.
+    let files_dir = shared
+        .engine
+        .lock()
+        .expect("engine mutex poisoned")
+        .files_dir()
+        .to_path_buf();
+    openros_backup::protect_backups(&files_dir);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            openros_backup::protect_backups(&files_dir);
+        }
+    });
     openros_daemons::romon::spawn_romon_listener(Arc::clone(&shared.romon_state));
 
+    shared
+        .engine
+        .lock()
+        .expect("engine mutex poisoned")
+        .warn_open_plaintext_management();
     let webfig_tls = load_webfig_tls();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1606,6 +1775,42 @@ pub fn run_unified_daemon(
         .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
 
     rt.block_on(async move {
+        // Once a minute, install what firewall host names resolve to by now. A task of its own:
+        // a slow DNS server must not hold up the reconciler.
+        {
+            let shared_names = Arc::clone(&shared);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    let Ok(found) =
+                        tokio::task::spawn_blocking(openros_firewall::names::retry).await
+                    else {
+                        continue;
+                    };
+                    if found.is_empty() {
+                        continue;
+                    }
+                    let mut g = shared_names.engine.lock().expect("engine mutex poisoned");
+                    let snap = g.backend().snapshot();
+                    match openros_firewall::apply_nftables_resilient(&snap) {
+                        Ok((_, warnings)) => {
+                            for w in warnings {
+                                g.record_log("firewall,warning", w);
+                            }
+                            g.record_log(
+                                "firewall,info",
+                                format!("firewall reloaded, now resolves: {}", found.join(", ")),
+                            );
+                        }
+                        Err(e) => g.record_log(
+                            "firewall,error",
+                            format!("failed to reload firewall after a name resolved: {e}"),
+                        ),
+                    }
+                }
+            });
+        }
+
         // 1. Background state & /ip service listener reconciler (WinBox, www, www-ssl, api, api-ssl, ssh)
         {
             let shared_rec = Arc::clone(&shared);
@@ -2466,7 +2671,13 @@ pub fn run_unified_daemon(
         {
             let eng = Arc::clone(&shared.engine);
             tokio::spawn(async move {
-                let mut prev_bytes: BTreeMap<String, u64> = BTreeMap::new();
+                // [idpanyoet #46] Keyed by monitor *name*, not interface: two monitors watching
+                // the same interface within one tick must each track their own previous-total
+                // baseline. Keying by interface meant the second monitor processed in a tick
+                // would `.insert()` over the first monitor's fresh reading from moments earlier
+                // (not 2 seconds ago), so its own `prev` came back as essentially "now", always
+                // computing a near-zero bps and never firing.
+                let mut prev_bytes: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
                 let mut monitors: BTreeMap<String, openros_ebpf::TrafficMonitor> = BTreeMap::new();
                 loop {
                     tokio::time::sleep(Duration::from_secs(2)).await;
@@ -2474,6 +2685,13 @@ pub fn run_unified_daemon(
                         let g = eng.lock().expect("engine mutex poisoned");
                         g.backend().list_generic("tool/traffic-monitor")
                     };
+                    let active: Vec<String> = rows
+                        .iter()
+                        .filter(|r| r.get("disabled").map(String::as_str) != Some("yes"))
+                        .filter_map(|r| r.get("name").cloned())
+                        .collect();
+                    prev_bytes.retain(|name, _| active.contains(name));
+                    monitors.retain(|name, _| active.contains(name));
                     if rows.is_empty() {
                         continue;
                     }
@@ -2526,9 +2744,14 @@ pub fn run_unified_daemon(
                         .ok()
                         .and_then(|s| s.trim().parse().ok())
                         .unwrap_or(0);
-                        let total = rx.saturating_add(tx);
-                        let prev = prev_bytes.insert(iface.clone(), total).unwrap_or(total);
-                        let bps = total.saturating_sub(prev).saturating_mul(4); // bytes/2s -> bits/s
+                        let bps = traffic_monitor_bps(
+                            &mut prev_bytes,
+                            name,
+                            iface,
+                            r.get("traffic").map(String::as_str),
+                            rx,
+                            tx,
+                        );
                         let mon = monitors.entry(name.clone()).or_insert_with(|| {
                             openros_ebpf::TrafficMonitor::new(
                                 name.clone(),
@@ -2537,6 +2760,12 @@ pub fn run_unified_daemon(
                                 trig,
                             )
                         });
+                        // [idpanyoet #46] Apply the freshly re-read config on every tick instead
+                        // of only at creation -- `/tool traffic-monitor set` editing
+                        // threshold/trigger/interface previously had no effect until a daemon
+                        // restart, since `or_insert_with` never re-runs its closure for a name
+                        // already present in `monitors`.
+                        mon.update_config(iface.clone(), thr, trig);
                         if mon.observe(bps) {
                             let on_event = r.get("on-event").cloned().unwrap_or_default();
                             let mut g = eng.lock().expect("engine mutex poisoned");
@@ -2807,6 +3036,15 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
     #[cfg(not(unix))]
     let peer_uid: Option<u32> = Some(0);
 
+    serve_ipc_client(stream, shared, peer_uid).await;
+}
+
+/// One IPC session of a caller whose uid the kernel reported as `peer_uid`.
+async fn serve_ipc_client(
+    stream: tokio::net::UnixStream,
+    shared: Arc<SharedRuntime>,
+    peer_uid: Option<u32>,
+) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = TokioBufReader::new(read_half);
     let mut line_buf = String::new();
@@ -3116,6 +3354,21 @@ async fn handle_ipc_client(stream: tokio::net::UnixStream, shared: Arc<SharedRun
                     }
                 }
             }
+            // Asked by the SSH login shell before it starts the SFTP server.
+            "may-write" => IpcResponse {
+                ok: shared
+                    .auth
+                    .lock()
+                    .expect("auth mutex poisoned")
+                    .has_policy(&req.actor, openros_auth::Policy::Write),
+                text: String::new(),
+                error: String::new(),
+                prompt: String::new(),
+                backend: String::new(),
+                safe_mode: false,
+                context: Vec::new(),
+                interfaces: Vec::new(),
+            },
             _ => IpcResponse {
                 ok: false,
                 text: String::new(),
@@ -3211,6 +3464,17 @@ pub struct IpcCliSession {
 
 #[cfg(unix)]
 impl IpcCliSession {
+    /// Whether the daemon grants this caller the `write` policy.
+    pub fn may_write(&mut self) -> bool {
+        let req = IpcRequest {
+            op: "may-write".into(),
+            actor: self.actor.clone(),
+            line: String::new(),
+            peer_ip: String::new(),
+        };
+        self.roundtrip(&req).is_ok_and(|resp| resp.ok)
+    }
+
     pub fn connect(socket_path: &Path, actor: &str) -> Result<Self, String> {
         let stream = StdUnixStream::connect(socket_path)
             .map_err(|e| format!("cannot connect to '{}': {e}", socket_path.display()))?;
@@ -3326,7 +3590,197 @@ impl CliSession for IpcCliSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn updating_the_backup_group_keeps_the_other_groups() {
+        let dir = std::env::temp_dir().join(format!("openros-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("group");
+
+        // Nothing to read: nothing is written.
+        assert!(super::update_group_file(&path, &["admin"]).is_err());
+        assert!(!path.exists());
+
+        let others = "root:x:0:\nfrr:x:101:\nfrrvty:x:102:frr\nopenros:x:103:\n";
+        std::fs::write(&path, others).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for turn in 0..50 {
+                        let members: &[&str] = if turn % 2 == 0 { &["admin"] } else { &[] };
+                        super::update_group_file(&path, members).unwrap();
+                    }
+                });
+            }
+        });
+        super::update_group_file(&path, &["admin"]).unwrap();
+        let gid = openros_backup::BACKUP_GID;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{others}openros-backup:x:{gid}:admin\n")
+        );
+
+        // An unchanged file is not replaced, and no temporary file stays behind.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inode = std::fs::metadata(&path).unwrap().ino();
+            super::update_group_file(&path, &["admin"]).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
+
+    /// A router with one account, `nobody`, which is uid 65534 in `/etc/passwd`.
+    #[cfg(unix)]
+    fn router_with_nobody_in(group: &str) -> Arc<SharedRuntime> {
+        let backend: Box<dyn SystemBackend> = Box::new(openros_sys::MockBackend::new());
+        let mut engine = Engine::new(backend);
+        for line in [
+            format!("/user add name=nobody group={group} password=Nobody-pass-1"),
+            "/ppp secret add name=dialup password=Ppp-secret-77".to_string(),
+        ] {
+            engine.execute(&line, "admin").unwrap();
+        }
+        let mut auth = AuthStore::default();
+        auth.sync_from_tables(
+            &engine.backend().list_generic("user/group"),
+            &engine.backend().list_generic("user"),
+        );
+        Arc::new(SharedRuntime {
+            engine: Arc::new(Mutex::new(engine)),
+            auth: Arc::new(Mutex::new(auth)),
+            winbox_creds: Arc::new(Mutex::new(WinboxCredentials::with_admin_password(""))),
+            dns_resolver: Arc::default(),
+            dhcp_state: Arc::default(),
+            dhcpv6_state: Arc::new(Mutex::new(Dhcpv6ServerState::with_default_duid())),
+            snmp_state: Arc::default(),
+            traffic_flow_config: Arc::default(),
+            capsman_state: Arc::default(),
+            romon_state: Arc::default(),
+            ntp_server_enabled: Arc::default(),
+        })
+    }
+
+    /// Send one command claiming to be `admin`, as a process with uid `uid` could.
+    #[cfg(unix)]
+    async fn ask_as_admin(shared: Arc<SharedRuntime>, uid: u32, line: &str) -> IpcResponse {
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        tokio::spawn(serve_ipc_client(server, shared, Some(uid)));
+        let (read_half, mut write_half) = client.into_split();
+        let request = IpcRequest {
+            op: "exec".into(),
+            actor: "admin".into(),
+            line: line.into(),
+            peer_ip: String::new(),
+        };
+        let mut encoded = serde_json::to_string(&request).unwrap();
+        encoded.push('\n');
+        write_half.write_all(encoded.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        TokioBufReader::new(read_half)
+            .read_line(&mut answer)
+            .await
+            .unwrap();
+        serde_json::from_str(&answer).unwrap()
+    }
+
+    // Only commands that read: a change would make the daemon rewrite system files.
+    #[cfg(unix)]
+    #[test]
+    fn ipc_callers_act_as_their_uid_whatever_actor_they_claim() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            for (group, sees_secret) in [("read", false), ("write", false), ("full", true)] {
+                let shared = router_with_nobody_in(group);
+                let reply = ask_as_admin(shared, 65534, "/ppp secret print detail").await;
+                assert!(reply.ok, "{group}: {}", reply.error);
+                assert!(
+                    reply.prompt.starts_with("[nobody@"),
+                    "{group}: {}",
+                    reply.prompt
+                );
+                assert_eq!(reply.text.contains("Ppp-secret-77"), sees_secret, "{group}");
+            }
+            let shared = router_with_nobody_in("full");
+            let reply = ask_as_admin(shared, 3_999_999_999, "/user print").await;
+            assert!(
+                !reply.ok && reply.text.is_empty(),
+                "unknown uid: {}",
+                reply.text
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_key_files_are_not_written_through_links() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let dir = std::env::temp_dir().join(format!("openros-sshdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let other = dir.join("other");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(other.join("authorized_keys"), "theirs\n").unwrap();
+        let uid = std::fs::metadata(&dir).unwrap().uid();
+        let ssh = home.join(".ssh");
+        let ak = ssh.join("authorized_keys");
+        let write = |keys: &[String]| {
+            take_ssh_dir(&home, uid).unwrap();
+            take_ssh_dir(&ssh, uid).unwrap();
+            write_authorized_keys(&ak, keys);
+        };
+        let keys = ["mine".to_string()];
+        let untouched = || {
+            let text = std::fs::read_to_string(other.join("authorized_keys")).unwrap();
+            assert_eq!(text, "theirs\n");
+        };
+
+        // `.ssh` is a link to another account's folder.
+        symlink(&other, &ssh).unwrap();
+        write(&keys);
+        untouched();
+        assert!(std::fs::symlink_metadata(&ssh).unwrap().is_dir());
+        // The key file is a link, and then the account has no key left.
+        for keys in [&keys[..], &[]] {
+            let _ = std::fs::remove_file(&ak);
+            symlink(other.join("authorized_keys"), &ak).unwrap();
+            write(keys);
+            untouched();
+            assert_eq!(ak.exists(), !keys.is_empty());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_ssh_keys_stop_being_accepted() {
+        let row = |user: &str, key: &str, comment: &str| {
+            BTreeMap::from([
+                ("user".to_string(), user.to_string()),
+                ("key".to_string(), key.to_string()),
+                ("comment".to_string(), comment.to_string()),
+            ])
+        };
+        let dir = std::env::temp_dir().join(format!("openros-ak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ak = dir.join("authorized_keys");
+        let rows = [
+            row("alice", "ssh-ed25519 A", ""),
+            row("bob", "ssh-ed25519 B", ""),
+            row("admin", "ssh-ed25519 CI", "cloud-init"),
+        ];
+        write_authorized_keys(&ak, &ssh_user_keys("alice", &rows));
+        assert_eq!(std::fs::read_to_string(&ak).unwrap(), "ssh-ed25519 A\n");
+        // A cloud-init key belongs to its row's account only.
+        assert_eq!(ssh_user_keys("bob", &rows), ["ssh-ed25519 B"]);
+        assert_eq!(ssh_user_keys("admin", &rows), ["ssh-ed25519 CI"]);
+        // alice's last key is removed.
+        write_authorized_keys(&ak, &ssh_user_keys("alice", &rows[1..2]));
+        assert!(!ak.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ssh_uids_are_stable_and_never_reused() {
@@ -3389,5 +3843,89 @@ mod tests {
         assert!(!script_touches_user_mgmt(
             "/log info message=\"user login\""
         ));
+    }
+
+    #[test]
+    fn traffic_monitor_measures_configured_direction_only() {
+        let mut prev: BTreeMap<String, (String, String, u64)> = BTreeMap::new();
+        // First sample only sets the baseline.
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "rx-mon",
+                "ether1",
+                Some("received"),
+                1_000,
+                5_000
+            ),
+            0
+        );
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "tx-mon",
+                "ether1",
+                Some("transmitted"),
+                1_000,
+                5_000
+            ),
+            0
+        );
+        assert_eq!(
+            traffic_monitor_bps(&mut prev, "def-mon", "ether1", None, 1_000, 5_000),
+            0
+        );
+        // rx grows by 500, tx by 250 over the 2s tick: bps = delta * 4.
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "rx-mon",
+                "ether1",
+                Some("received"),
+                1_500,
+                5_250
+            ),
+            2_000
+        );
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "tx-mon",
+                "ether1",
+                Some("transmitted"),
+                1_500,
+                5_250
+            ),
+            1_000
+        );
+        // Absent traffic= defaults to transmitted, as on RouterOS.
+        assert_eq!(
+            traffic_monitor_bps(&mut prev, "def-mon", "ether1", None, 1_500, 5_250),
+            1_000
+        );
+        // Switching direction or interface resets the baseline instead of
+        // comparing counters from different sources.
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "rx-mon",
+                "ether1",
+                Some("transmitted"),
+                9_999,
+                5_250
+            ),
+            0
+        );
+        assert_eq!(
+            traffic_monitor_bps(
+                &mut prev,
+                "tx-mon",
+                "ether2",
+                Some("transmitted"),
+                0,
+                99_999
+            ),
+            0
+        );
     }
 }

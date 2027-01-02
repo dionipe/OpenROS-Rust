@@ -652,6 +652,55 @@ pub struct VrfRecord {
     pub comment: String,
 }
 
+/// First routing table id handed out to a VRF created without `table=`.
+pub const VRF_TABLE_ID_BASE: u32 = 100;
+
+/// Linux reserves these routing table ids: 0 (unspec), 253 (default),
+/// 254 (main) and 255 (local). A VRF must never claim one of them, or its
+/// routes would land in a table the rest of the system already uses.
+pub fn vrf_table_id_is_reserved(table: u32) -> bool {
+    matches!(table, 0 | 253 | 254 | 255)
+}
+
+/// Lowest free VRF table id at or above [`VRF_TABLE_ID_BASE`], skipping ids
+/// already owned by an existing VRF and the reserved ids. Returns `None`
+/// only when the whole u32 space above the base is exhausted; the scan
+/// stops after at most `existing.len() + 4` steps because every step either
+/// passes an id an existing VRF owns or one of the reserved ids.
+pub fn next_free_vrf_table_id(existing: &[VrfRecord]) -> Option<u32> {
+    let mut candidate = VRF_TABLE_ID_BASE;
+    loop {
+        if !vrf_table_id_is_reserved(candidate) && !existing.iter().any(|v| v.table == candidate) {
+            return Some(candidate);
+        }
+        candidate = candidate.checked_add(1)?;
+    }
+}
+
+/// Validate a VRF about to be created against the existing ones. Sharing a
+/// table id would merge two routing domains into one kernel table, so a
+/// duplicate is refused instead of silently accepted.
+pub fn check_vrf_add(existing: &[VrfRecord], name: &str, table: u32) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("VRF name cannot be empty".into());
+    }
+    if existing.iter().any(|v| v.name == name) {
+        return Err(format!("VRF '{name}' already exists"));
+    }
+    if vrf_table_id_is_reserved(table) {
+        return Err(format!(
+            "VRF table {table} is reserved (0=unspec, 253=default, 254=main, 255=local)"
+        ));
+    }
+    if let Some(owner) = existing.iter().find(|v| v.table == table) {
+        return Err(format!(
+            "VRF table {table} is already used by VRF '{}'",
+            owner.name
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallRuleRecord {
     pub id: String,
@@ -973,6 +1022,10 @@ pub struct StateSnapshot {
     /// A new or reset router whose default firewall is not installed yet.
     #[serde(default)]
     pub default_firewall_pending: bool,
+    /// Set on new and reset routers: `www` and `api` are for HTTPS and API-SSL until the
+    /// administrator says from where else. Absent in older configurations.
+    #[serde(default)]
+    pub management_tls_only: bool,
     pub interfaces: Vec<InterfaceRecord>,
     #[serde(default)]
     pub interface_lists: Vec<InterfaceListRecord>,
@@ -1420,6 +1473,7 @@ pub trait SystemBackend: Send {
     fn remove_generic(&mut self, table: &str, id_or_index: &str) -> Result<(), String>;
 
     fn set_default_firewall_pending(&mut self, pending: bool);
+    fn set_management_tls_only(&mut self, on: bool);
     fn snapshot(&self) -> StateSnapshot;
     fn restore(&mut self, snapshot: StateSnapshot) -> Result<(), String>;
 }
@@ -2002,6 +2056,9 @@ impl SystemBackend for Box<dyn SystemBackend> {
     fn set_default_firewall_pending(&mut self, pending: bool) {
         (**self).set_default_firewall_pending(pending)
     }
+    fn set_management_tls_only(&mut self, on: bool) {
+        (**self).set_management_tls_only(on)
+    }
     fn snapshot(&self) -> StateSnapshot {
         (**self).snapshot()
     }
@@ -2023,6 +2080,7 @@ fn is_valid_mac(raw: &str) -> bool {
 pub struct MockBackend {
     identity: String,
     default_firewall_pending: bool,
+    management_tls_only: bool,
     interfaces: Vec<InterfaceRecord>,
     interface_lists: Vec<InterfaceListRecord>,
     interface_list_members: Vec<InterfaceListMemberRecord>,
@@ -2549,6 +2607,7 @@ impl MockBackend {
         Self {
             identity: "OpenROS-Rust".to_string(),
             default_firewall_pending: false,
+            management_tls_only: false,
             interfaces: vec![
                 InterfaceRecord {
                     name: "ether1".into(),
@@ -3746,12 +3805,7 @@ impl SystemBackend for MockBackend {
         table: u32,
         comment: String,
     ) -> Result<String, String> {
-        if name.trim().is_empty() {
-            return Err("VRF name cannot be empty".into());
-        }
-        if self.vrfs.iter().any(|v| v.name == name) {
-            return Err(format!("VRF '{name}' already exists"));
-        }
+        check_vrf_add(&self.vrfs, &name, table)?;
         let id = self.alloc_id();
         self.vrfs.push(VrfRecord {
             id: id.clone(),
@@ -4728,11 +4782,15 @@ impl SystemBackend for MockBackend {
     fn set_default_firewall_pending(&mut self, pending: bool) {
         self.default_firewall_pending = pending;
     }
+    fn set_management_tls_only(&mut self, on: bool) {
+        self.management_tls_only = on;
+    }
 
     fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
             identity: self.identity.clone(),
             default_firewall_pending: self.default_firewall_pending,
+            management_tls_only: self.management_tls_only,
             interfaces: self.interfaces.clone(),
             interface_lists: self.interface_lists.clone(),
             interface_list_members: self.interface_list_members.clone(),
@@ -4761,6 +4819,7 @@ impl SystemBackend for MockBackend {
     fn restore(&mut self, snapshot: StateSnapshot) -> Result<(), String> {
         self.identity = snapshot.identity;
         self.default_firewall_pending = snapshot.default_firewall_pending;
+        self.management_tls_only = snapshot.management_tls_only;
         self.interfaces = snapshot.interfaces;
         self.interface_lists = snapshot.interface_lists;
         self.interface_list_members = snapshot.interface_list_members;
@@ -4810,9 +4869,15 @@ impl SystemBackend for MockBackend {
             }
             u64::from_str_radix(rest, 16).ok()
         };
+        // Built-in rows (PPP profiles, queue types) use RouterOS's reserved ids `*FFFFFFxx`.
+        // Counting them would move the counter to `*FFFFFFFF`, which WinBox reads as "no
+        // object": the first item added after boot would then never be listed.
+        const RESERVED_ID_FLOOR: u64 = 0xFFFF_0000;
         let mut max_id = self.next_id.saturating_sub(1);
         let mut scan = |id: &str| {
-            if let Some(v) = parse_hex_id(id) {
+            if let Some(v) = parse_hex_id(id)
+                && v < RESERVED_ID_FLOOR
+            {
                 max_id = max_id.max(v);
             }
         };
@@ -4950,6 +5015,24 @@ fn sync_etc_resolv_conf(servers: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_does_not_count_reserved_builtin_ids() {
+        let saved = MockBackend::new().snapshot();
+        let mut backend = MockBackend::new();
+        backend.restore(saved).expect("restore");
+        let id = backend
+            .add_address_opts(
+                "192.0.2.10/32".into(),
+                "ether1".into(),
+                None,
+                false,
+                String::new(),
+            )
+            .expect("add");
+        let n = u64::from_str_radix(id.trim_start_matches('*'), 16).expect("hex id");
+        assert!(n < 0xFFFF_0000, "first id after restore is {id}");
+    }
 
     #[test]
     fn identity_and_interface_validation() {

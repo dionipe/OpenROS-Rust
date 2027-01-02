@@ -303,14 +303,7 @@ grub-mkstandalone -O x86_64-efi \
     -o "$ROOTFS_DIR/usr/lib/openros-boot/BOOTX64.EFI" \
     "boot/grub/grub.cfg=$PROFILE_DIR/grub.cfg"
 
-# Generate WebFig self-signed TLS cert
-if command -v openssl >/dev/null 2>&1; then
-    openssl req -x509 -newkey rsa:2048 -nodes \
-        -keyout "$ROOTFS_DIR/etc/openros/webfig.key" \
-        -out "$ROOTFS_DIR/etc/openros/webfig.crt" \
-        -days 3650 -subj "/CN=OpenROS-M90n-IoT" 2>/dev/null
-    chmod 600 "$ROOTFS_DIR/etc/openros/webfig.key"
-fi
+# No TLS certificate goes into the image: openrosd makes a key for each router on first boot.
 
 # Bundle LICENSE & THIRD_PARTY_NOTICES.md so binary distributions carry all required MIT notices
 mkdir -p "$ROOTFS_DIR/usr/share/doc/openros"
@@ -513,6 +506,9 @@ if [ -x /usr/lib/frr/zebra ]; then
     /usr/lib/frr/zebra -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
     [ -x /usr/lib/frr/ospfd ] && /usr/lib/frr/ospfd -d -u root -g root -A 127.0.0.1 --log file:/run/openros-frr.log >/dev/null 2>&1 || true
 fi
+
+# The directory with this router's keys is for root only.
+mkdir -p /rw/etc/openros && chmod 700 /rw/etc/openros
 
 # Start unified OpenROS daemon (WinBox 8291, WebFig/REST 80, API 8728, MNDP, DNS, DHCP, RoMON, Torch)
 (

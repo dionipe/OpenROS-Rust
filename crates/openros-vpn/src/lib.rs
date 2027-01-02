@@ -280,11 +280,60 @@ fn validate_section_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// An address, `address/prefix` or `dynamic`, optionally followed by `[protocol/port]`.
+fn is_selector(value: &str) -> bool {
+    let value = match value.strip_suffix(']').and_then(|v| v.split_once('[')) {
+        Some((head, ports))
+            if ports
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '%')) =>
+        {
+            head
+        }
+        _ => value,
+    };
+    if value == "dynamic" {
+        return true;
+    }
+    let (address, prefix) = match value.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix)),
+        None => (value, None),
+    };
+    IpAddr::from_str(address).is_ok_and(|ip| {
+        prefix.is_none_or(|p| {
+            p.parse::<u8>()
+                .is_ok_and(|p| p <= if ip.is_ipv4() { 32 } else { 128 })
+        })
+    })
+}
+
 /// Validate IPsec peer proposals (refusing weak algorithms like MD5, SHA-1, DES, DH < 2048).
 pub fn validate_ipsec_peer(peer: &IpsecPeer) -> Result<(), String> {
     IpAddr::from_str(&peer.remote_address)
         .map_err(|_| format!("invalid IPsec remote-address '{}'", peer.remote_address))?;
     validate_section_name(&peer.name)?;
+    if !peer.local_address.is_empty() && IpAddr::from_str(&peer.local_address).is_err() {
+        return Err(format!(
+            "invalid IPsec local-address '{}'",
+            peer.local_address.escape_debug()
+        ));
+    }
+    let selectors = [&peer.local_ts, &peer.remote_ts].into_iter().chain(
+        peer.children
+            .iter()
+            .flat_map(|c| [&c.local_ts, &c.remote_ts]),
+    );
+    for selector in selectors {
+        if !selector.split(',').all(|part| is_selector(part.trim())) {
+            return Err(format!(
+                "invalid IPsec traffic selector '{}'",
+                selector.escape_debug()
+            ));
+        }
+    }
+    if peer.psk.chars().any(char::is_control) {
+        return Err("IPsec pre-shared key must be a single line".into());
+    }
     let mut values = vec![
         &peer.local_address,
         &peer.ike_proposal,

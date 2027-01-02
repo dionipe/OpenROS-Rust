@@ -19,6 +19,8 @@ Panduan instalasi, konfigurasi, upgrade, dan paket ekstra untuk **OpenROS-Rust**
 | **CAPsMAN (CAPWAP)** | `5246/udp`, `5247/udp` | Control & Data listener saat `CAPsMAN → Manager` aktif |
 | **Accel-PPP CoA/DM** | `3799/udp` | RADIUS Disconnect-Message / Change-of-Authorization untuk BRAS PPPoE |
 
+> **Gunakan HTTPS.** Pada router baru atau sesudah reset, HTTP polos (port 80) dan API polos ditolak dari jaringan. Buka `https://<IP-Router>`: sertifikatnya dibuat sendiri oleh router (self-signed), sehingga browser memberi peringatan pada kunjungan pertama; pastikan alamatnya benar router Anda sebelum menyetujuinya. Bila HTTP memang diperlukan, buka hanya untuk subnet tepercaya, mis. `/ip service set www address=192.168.88.0/24` (sandi lalu terkirim tanpa enkripsi). Router yang di-upgrade berperilaku seperti sebelumnya.
+
 - **Login default**: username `admin`, password kosong. Ubah segera dengan:
   ```text
   /user set admin password="password-baru"
@@ -44,6 +46,7 @@ OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.8.5-x86_64.qcow
 
 1. Unduh `openros-rust-0.8.5-x86_64.qcow2` dari halaman [GitHub Releases](https://github.com/dionipe/OpenROS-Rust/releases/latest) dan impor sebagai disk VM di **Proxmox VE**, **IDVE**, **KVM/QEMU**, atau **OpenStack**.
 2. Pasang drive **Cloud-Init (`cidata` / `config-2`)** dan atur hostname, user, password, SSH public key, serta konfigurasi IP statis / DHCP (mendukung Cloud-Init v1 maupun Netplan v2). Jika tidak ada konfigurasi IP, DHCP Client otomatis aktif di `ether1`.
+   Hanya akun utama `user:` dan user yang meminta lewat `sudo:` atau `groups:` (`sudo`, `wheel`, `admin`) yang masuk grup `full`; user lain `read`, dan SSH key hanya berlaku untuk akun tempat ia ditulis. Bila hanya ada satu akun, akun itu tetap `full`. Sesudah upgrade dari rilis lama, baris key dipindahkan ke pemiliknya pada boot pertama selama drive masih terpasang; tanpa drive, periksa `/user ssh-keys print`. Grup akun lama tidak diubah.
 3. Boot VM — akses SSH (menggunakan password maupun SSH key) dan WebFig langsung aktif sesuai parameter Cloud-Init.
 4. **Catatan Login WinBox 4 pada Cloud-Init (`$6$` hash)**:
    Hypervisor seperti Proxmox VE dan IDVE secara default mengirim password Cloud-Init dalam bentuk hash satu arah SHA-512 (`$6$...`). Karena protokol **WinBox 4 (EC-SRP5)** tidak dapat memverifikasi password dari hash satu arah, lakukan salah satu langkah berikut sekali saja setelah boot pertama untuk membuka WinBox 4 secara permanen:
@@ -52,7 +55,7 @@ OpenROS-Rust menyediakan image cloud siap pakai (`openros-rust-0.8.5-x86_64.qcow
      /user set <username> password=<password-anda>
      ```
      *(mendukung baik `/user set dionipe password=...` maupun `/user set name=dionipe password=...`)*, **atau**
-   - Login 1× lewat **WebFig** (`http://<IP-Router>`) menggunakan username & password Cloud-Init Anda.
+   - Login 1× lewat **WebFig** (`https://<IP-Router>`, setujui peringatan sertifikat; lihat catatan HTTPS di bawah) menggunakan username & password Cloud-Init Anda.
    - *(Opsional untuk template Cloud-Init kustom)*: jika template mengirimkan `plain_text_passwd`, WinBox 4 langsung dapat digunakan sejak boot pertama tanpa langkah tambahan.
 
 ---
@@ -231,7 +234,7 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 /system package update install
 
 # Upgrade offline: upload .orospkg via SCP/SFTP ke /files/ (atau WinBox/WebFig Files)
-# scp openros-rust-0.8.15-x86_64.orospkg admin@<IP-ROUTER>:/files/
+# scp openros-rust-0.9.0-x86_64.orospkg admin@<IP-ROUTER>:/files/
 /system package upgrade
 /system reboot
 
@@ -240,6 +243,44 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 ```
 
 Unduhan paket selalu memakai rilis yang ditanyakan ulang saat itu (GitHub Releases, atau `OPENROS_UPDATE_URL` yang disetel operator di server). URL yang tersimpan di konfigurasi tidak dipakai, sertifikat TLS selalu diperiksa saat mengunduh (`check-certificate=no` hanya berlaku untuk `check-for-updates`), dan paket utama maupun ekstra wajib cocok dengan `SHA256SUMS` rilis yang diambil lewat HTTPS.
+
+### Upgrade dari 0.8.15 atau lebih lama
+Rilis sampai 0.8.15 belum memeriksa tanda tangan paket saat boot, jadi periksa sendiri berkas unduhan sebelum diunggah.
+
+1. Di router: `/system backup save` dan `/export`, lalu salin hasilnya ke luar router.
+2. Di komputer: unduh `.orospkg` dan `SHA256SUMS` dari halaman rilis, lalu `sha256sum -c --ignore-missing SHA256SUMS`.
+3. Unggah `.orospkg` ke **Files** (WinBox, WebFig, atau SFTP).
+4. Jalankan `/system reboot`, lalu periksa versi dengan `/system package print`.
+
+Sesudah versi baru terpasang, hanya paket bertanda tangan sah yang diterima.
+
+### Kunci tanda tangan rilis
+Setiap paket `.orospkg` ditandatangani dengan kunci privat Ed25519, dan kunci publiknya ditanam ke image yang sama. Router hanya menerima paket dari kunci yang ditanam di versi yang sedang berjalan.
+
+**Membuat** (sekali, di mesin build):
+```bash
+umask 077
+openssl genpkey -algorithm ED25519 -out release.key
+openssl pkey -in release.key -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'   # kunci publik (hex)
+sudo OPENROS_PKG_SIGN_KEY="$PWD/release.key" bash image/build.sh
+```
+Pakai variabel yang sama untuk `image/build-extra-pkg.sh` dan `image/build-m90n-iot.sh`. Tanpa variabel itu, build membuat kunci sementara di `~/.cache/openros-rust/pkg-signing.key`. Jangan merilis image berkunci sementara: bila cache hilang, router tidak bisa lagi menerima pembaruan.
+
+**Menyimpan**: jangan taruh kunci privat di repositori, image, atau log CI. Simpan terenkripsi di luar mesin build, dengan satu salinan cadangan offline. Di CI, pakai penyimpan rahasia dan hapus berkasnya sesudah build.
+
+**Mengganti**: router lama hanya percaya kunci lama, jadi perlu satu rilis peralihan yang berisi kunci publik baru tetapi ditandatangani kunci lama.
+1. Build rilis peralihan dengan `OPENROS_PKG_SIGN_KEY` menunjuk kunci **baru**.
+2. Tanda tangani ulang paket sistemnya dengan kunci **lama**:
+```bash
+mkdir ulang && tar -xf rilis.orospkg -C ulang
+openssl pkeyutl -sign -inkey lama.key -rawin -in ulang/SHA256SUMS -out ulang/SHA256SUMS.sig
+tar -cf rilis-peralihan.orospkg -C ulang $(tar -tf rilis.orospkg)
+```
+3. Buat ulang `SHA256SUMS` rilis untuk berkas yang benar-benar diterbitkan, dengan nama akhirnya. Tanpa ini pembaruan online menolak paket karena checksum tidak cocok.
+4. Pasang rilis peralihan di semua router sebelum menerbitkan paket yang hanya ditandatangani kunci baru. Paket ekstra untuk rilis itu dan sesudahnya ditandatangani kunci baru.
+5. Coba dulu di satu router cadangan.
+
+Bila kunci lama bocor, pemegangnya bisa membuat paket yang diterima router sampai router itu berpindah kunci. Segera terbitkan rilis peralihan, atau pasang ulang dari image baru.
 
 ### 8 Paket Ekstra Modular (OverlayFS)
 Pasang online dengan `/system package update download package=<nama>` lalu `/system reboot`, atau upload file `.orospkg` ke **Files**:
@@ -281,38 +322,49 @@ Contoh **Proxy-LB (HAProxy)** via CLI:
 ## 10. REST API
 
 ```bash
+# Opsi -k melewati pemeriksaan sertifikat self-signed; pakai hanya di jaringan tepercaya.
 # GET IP Addresses
-curl -u admin: http://192.168.88.1/rest/ip/address
+curl -k -u admin: https://192.168.88.1/rest/ip/address
 
 # PUT (add)
-curl -X PUT -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+curl -k -X PUT -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"address":"10.0.0.1/24","interface":"ether2"}' \
-  http://192.168.88.1/rest/ip/address
+  https://192.168.88.1/rest/ip/address
 
 # PATCH (set)
-curl -X PATCH -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+curl -k -X PATCH -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"comment":"DMZ"}' \
-  http://192.168.88.1/rest/ip/address/*1
+  https://192.168.88.1/rest/ip/address/*1
 
 # POST /rest/exec (CLI command)
-curl -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
+curl -k -X POST -u admin: -H "X-OpenROS-Request: 1" -H "Content-Type: application/json" \
   -d '{"command":"/system resource print"}' \
-  http://192.168.88.1/rest/exec
+  https://192.168.88.1/rest/exec
 
 # Hybrid Routing, Accel-PPP BRAS, CAPsMAN, User Manager & Security SBOM/CVE/KEV
-curl -u admin: http://192.168.88.1/rest/routing/bird/status
-curl -u admin: http://192.168.88.1/rest/routing/frr/status
-curl -u admin: http://192.168.88.1/rest/ppp/accel/status
-curl -u admin: http://192.168.88.1/rest/caps-man/status
-curl -u admin: http://192.168.88.1/rest/user-manager/status
-curl -u admin: http://192.168.88.1/rest/system/security/sbom
-curl -u admin: http://192.168.88.1/rest/system/security/cve-kev
-curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system/security/cve-kev/scan
+curl -k -u admin: https://192.168.88.1/rest/routing/bird/status
+curl -k -u admin: https://192.168.88.1/rest/routing/frr/status
+curl -k -u admin: https://192.168.88.1/rest/ppp/accel/status
+curl -k -u admin: https://192.168.88.1/rest/caps-man/status
+curl -k -u admin: https://192.168.88.1/rest/user-manager/status
+curl -k -u admin: https://192.168.88.1/rest/system/security/sbom
+curl -k -u admin: https://192.168.88.1/rest/system/security/cve-kev
+curl -k -X POST -u admin: -H "X-OpenROS-Request: 1" https://192.168.88.1/rest/system/security/cve-kev/scan
 ```
 
 ---
 
-## 11. Security Hardening, Hardware/WWAN, Adaptive Memory, RoMON & Portal Web (v0.8.5–v0.8.15)
+## 11. Security Hardening, Hardware/WWAN, Adaptive Memory, RoMON & Portal Web (v0.8.5–v0.9.0+)
+
+- **Pembaruan Pasca-`v0.9.0` (`main` / Persiapan `v0.9.1` — PR #100–#155)**:
+  - **Paritas DNS, IPv6 Mangle & VRF (PR #153–#155, oleh @mandelaxx)**: Entri `/ip dns static` A/AAAA ganda dengan nama sama dijawab bersama dengan TTL default RouterOS `86400s` (`1d`), dukungan penuh aksi/matcher IPv6 mangle (`mark-connection`/`mark-packet`/`mark-routing`, `connection-mark`/`packet-mark`/`routing-mark`, `no-mark` & negasi `!`), serta alokasi otomatis routing table ID unik untuk setiap VRF mulai `100` dengan validasi ID reserved/duplikat sebelum netlink.
+  - **Hardening Lanjutan (PR #100, #103, #114, #115, #117, #123, #130, #132, #136, #140, #141, #143, #145, #150, oleh @dulcode)**: Enkripsi layanan manajemen & kunci HTTPS unik per router baru, batas koneksi per-sumber & timeout pra-login, streaming upload file REST langsung ke disk, default WAN drop untuk IPv6 LAN serta VLAN/PPPoE di port WAN, isolasi per-rule saat hostname firewall gagal resolve, hak `policy` wajib untuk manajemen paket, unprivileged downloader untuk mail & security lookup, pembatasan admin/SSH cloud-init, direktori SSH key milik root, interface nonaktif dengan DHCP client tetap down, penghapusan akun PPP tanpa password dari file login, serta validasi ketat UPS/RADIUS/interface/queue/OSPF.
+
+- **Security Baseline & Major Feature Update (`v0.9.0` — 80/80 Security Audit Remediation + PR #38–#152)**:
+  - **Tanda Tangan Paket Ed25519 & Plaintext LAN Gate (PR #54, #81)**: Seluruh paket `.orospkg` (core maupun extra) kini ditandatangani dengan Ed25519 (`SHA256SUMS.sig`) dan diverifikasi *fail-closed* oleh `openros-verify` di initramfs; listener plaintext `www`/`api`/`winbox` menerapkan gerbang provisioning LAN saat first-boot.
+  - **Hardening Autentikasi, RBAC & Konfigurasi (Tahap 1–3, 7–8 + GHSA-2v52-v4c2-932j + PR #55, #61, #63, #64, #70, #75)**: Tolak sandi kosong di semua layanan jaringan (khusus konsol lokal), UID SSH stabil tanpa reuse & blokir `scp -O` di container shell, redaksi `Policy::Sensitive` menyeluruh di CLI/REST/ROSAPI/export, kunci backup acak per perangkat, verifikasi PBKDF2/EC-SRP5 di luar lock global, Safe Mode per-sesi dengan auto-rollback saat WinBox putus, `/import` atomik + komentar multi-baris, validasi username REST generic & HAProxy `proxy-lb`.
+  - **Firewall Fail-Closed, IPv6 & Layanan Jaringan (Tahap 4–6, 9 + PR #56, #58, #59, #60, #62, #67, #71, #77, #78, #82)**: Pre-validasi `nft -c` + last-known-good & emergency ruleset, default WAN firewall khusus instalasi baru/reset multi-port, chain IPv6 `mangle`/`raw` lengkap & seluruh 8 nilai `reject-with`, validasi DNS upstream TXID/question/peer & loop guard `QR=1`, proteksi DHCPv4 `DECLINE`/`RELEASE`/static reservation & relay lintas interface, SNTP connected-socket + originate nonce, pembatasan tabel & debounce disk RoMON/MNDP/CAPsMAN, hardening container non-root termasuk migrasi upgrade, serta validasi injeksi `pppd`/`swanctl.conf`/`frr.conf`/`accel-chap-secrets`.
+  - **QoS Burst, Live Stats, BGP Session & WinBox (PR #38, #53, #57, #65, #66, #68, #72–#74, #76, #79, #83)**: Queue `burst-limit`/`burst-threshold`/`burst-time`, statistik live `/queue simple print stats`, `fq_codel` sebagai default leaf qdisc, counter & rate Firewall Connections di WinBox, sinkronisasi uptime/waktu BGP dengan system clock + `/routing/bgp/session`, fix ID objek pertama `*FFFFFFFF` di WinBox, serta script `:find` dengan `nil` & presedensi `* / %`.
 
 - **Pembaruan `v0.8.6`–`v0.8.15` (Package-Only)**:
   - **SSH & WinBox Auth Sync (`v0.8.6`)**: Perbaikan regresi `pbkdf2_sha256` double-hash di `sync_ssh_passwd` menggunakan `ssh-hash` (`$6$` ter-redact), diagnostik gagal login WinBox, dan pembersihan spam log `[24, 1]` / `[65]`.
@@ -348,8 +400,8 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system
   - **Unified REST Security Guard (`v0.5.9`)**: brute-force lockout (5× gagal login → ban 300 detik / HTTP 429) dan CIDR whitelist enforcement `/ip service` diterapkan secara terpusat di seluruh endpoint `/rest/*` termasuk `POST /rest/exec/stream`, dengan pemisahan aturan per-service (`www` vs `www-ssl`) agar `0.0.0.0/0` pada `www-ssl` tidak meloloskan pembatasan `www` (serta `allow-address` pada `/graphs/`).
   - Kernel sysctl hardening otomatis saat boot (`tcp_syncookies=1`, `rp_filter=2`, no redirects/source-route).
 - **Portal Web Terintegrasi (Top Bar & Sidebar WebFig)**:
-  - **MRTG / Graphing**: `http://<router-ip>/graphs/` (alias `/graph`, `/mrtg`) & **Tools → Graphing (MRTG)** di WebFig / WinBox 4 (`[25, 1..=10]`).
-  - **User Manager**: `http://<router-ip>/userman` (alias `/um`) untuk Admin Management & Customer Self-Service.
+  - **MRTG / Graphing**: `https://<router-ip>/graphs/` (alias `/graph`, `/mrtg`) & **Tools → Graphing (MRTG)** di WebFig / WinBox 4 (`[25, 1..=10]`).
+  - **User Manager**: `https://<router-ip>/userman` (alias `/um`) untuk Admin Management & Customer Self-Service.
 - **WebFig Security & CVE/KEV**: Buka **System → Security & CVE/KEV** untuk melihat inventaris **CycloneDX 1.5 SBOM** (`/etc/openros/sbom.json`), menjalankan **Scan Live CVE / KEV** (OSV.dev + katalog resmi CISA KEV), mengekspor SBOM JSON, dan melihat rekomendasi fast-rebuild.
 - **CLI / Build Host**:
 ```bash
