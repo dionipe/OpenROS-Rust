@@ -105,7 +105,9 @@ pub struct SfpDiagnostics {
     /// just "no diagnostics" — callers should say so rather than print
     /// zeros. RouterOS's `eeprom-checksum` (`"good"`/`"bad"`); RouterOS's own
     /// docs note a module with a bad checksum shows no EEPROM information at
-    /// all, DDM included.
+    /// all, DDM included, so the decoder suppresses every DDM reading below
+    /// when this is `false` (the identity fields and this flag itself stay
+    /// visible so the module can still be diagnosed).
     pub eeprom_checksum_ok: bool,
     /// Raw lower-memory (`A0h`) page: RouterOS's `eeprom`, for the CLI's
     /// optional hex-dump output and for anyone who wants fields this
@@ -122,7 +124,10 @@ const SFF8472_MIN_LEN: usize = 96;
 /// (vendor fields through the diagnostic-monitoring-type byte); shorter
 /// buffers are rejected rather than silently decoded as all-zero. `a2h`, if
 /// given, must be at least 106 bytes of the `A2h` diagnostic page (bytes
-/// 96..=105 hold the five real-time DDM values).
+/// 96..=105 hold the five real-time DDM values); the live RX_LOS/TX_FAULT
+/// status byte at offset 110 is optional, and a page that ends before it
+/// still yields the five readings with both status fields unknown. DDM
+/// readings are only reported when the base-ID checksum also matches.
 ///
 /// Offsets (SFF-8472 rev 12.3, lower memory map unless noted):
 /// - byte 0: identifier (module type, SFF-8024 Table 4-1)
@@ -271,8 +276,8 @@ pub fn decode_sff8472(a0h: &[u8], a2h: Option<&[u8]>) -> Option<SfpDiagnostics> 
         rx_power_dbm,
         rx_loss,
         tx_fault,
-    ) = if ddm_supported {
-        match a2h.filter(|p| p.len() >= 111) {
+    ) = if ddm_supported && checksum_ok {
+        match a2h.filter(|p| p.len() >= 106) {
             Some(a2h) => {
                 let u16_at = |o: usize| u16::from_be_bytes([a2h[o], a2h[o + 1]]);
                 let i16_at = |o: usize| i16::from_be_bytes([a2h[o], a2h[o + 1]]);
@@ -320,15 +325,17 @@ pub fn decode_sff8472(a0h: &[u8], a2h: Option<&[u8]>) -> Option<SfpDiagnostics> 
                 } else {
                     Some(u16_at(104) as f64)
                 };
-                let status = a2h[110];
+                // Byte 110 is past the five readings (which end at 106),
+                // so a short page simply leaves both status fields unknown.
+                let status = a2h.get(110).copied();
                 (
                     Some(temp_counts / 256.0),
                     Some(voltage_counts * 0.0001),
                     Some(bias_counts * 0.002),
                     Some(counts_to_dbm(tx_counts)),
                     rx_counts.map(counts_to_dbm),
-                    soft_rx_los_capable.then_some(status & 0x02 != 0),
-                    soft_tx_fault_capable.then_some(status & 0x04 != 0),
+                    status.and_then(|s| soft_rx_los_capable.then_some(s & 0x02 != 0)),
+                    status.and_then(|s| soft_tx_fault_capable.then_some(s & 0x04 != 0)),
                 )
             }
             None => (None, None, None, None, None, None, None),
@@ -785,6 +792,50 @@ mod tests {
         bad[63] ^= 0xFF;
         let d = decode_sff8472(&bad, None).expect("still decodes");
         assert!(!d.eeprom_checksum_ok);
+    }
+
+    #[test]
+    fn decode_ddm_readings_from_a2h_page_without_status_byte() {
+        // The five real-time values end at byte 106; byte 110 only carries
+        // the live RX_LOS/TX_FAULT state. A page truncated anywhere in
+        // 106..=110 must still yield the readings, with the two status
+        // fields unknown rather than discarding every DDM value.
+        for len in 106..=110 {
+            let a2h = &fixture_a2h()[..len];
+            let d = decode_sff8472(&fixture_a0h(), Some(a2h)).expect("decodes");
+            assert_eq!(d.temperature_c, Some(25.0), "a2h len {len}");
+            assert!(d.supply_voltage_v.is_some(), "a2h len {len}");
+            assert!(d.tx_bias_ma.is_some(), "a2h len {len}");
+            assert!(d.tx_power_dbm.is_some(), "a2h len {len}");
+            assert!(d.rx_power_dbm.is_some(), "a2h len {len}");
+            assert_eq!(d.rx_loss, None, "a2h len {len} has no status byte");
+            assert_eq!(d.tx_fault, None, "a2h len {len} has no status byte");
+        }
+
+        // One byte short of the Rx power field is still too short.
+        let a2h = &fixture_a2h()[..105];
+        let d = decode_sff8472(&fixture_a0h(), Some(a2h)).expect("decodes");
+        assert_eq!(d.temperature_c, None);
+        assert_eq!(d.rx_power_dbm, None);
+    }
+
+    #[test]
+    fn decode_bad_checksum_suppresses_ddm_readings() {
+        // RouterOS shows no EEPROM information, DDM included, for a module
+        // whose base-ID checksum fails. The identity fields and the
+        // `eeprom-checksum: bad` flag stay visible so the module can still
+        // be diagnosed, but no DDM reading may be presented as trustworthy.
+        let mut bad = fixture_a0h();
+        bad[63] ^= 0xFF;
+        let d = decode_sff8472(&bad, Some(&fixture_a2h())).expect("still decodes");
+        assert!(!d.eeprom_checksum_ok);
+        assert_eq!(d.temperature_c, None);
+        assert_eq!(d.supply_voltage_v, None);
+        assert_eq!(d.tx_bias_ma, None);
+        assert_eq!(d.tx_power_dbm, None);
+        assert_eq!(d.rx_power_dbm, None);
+        assert_eq!(d.rx_loss, None);
+        assert_eq!(d.tx_fault, None);
     }
 
     #[test]
