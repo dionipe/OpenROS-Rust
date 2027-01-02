@@ -165,6 +165,10 @@ defaults\n\
         out.push_str(&format!("frontend {name}\n"));
         out.push_str(&format!("    mode {mode}\n"));
         out.push_str(&format!("    bind {bind_addr}:{bind_port}\n"));
+        // An HTTP frontend otherwise also takes cleartext HTTP/2 (prior knowledge).
+        if mode == "http" {
+            out.push_str("    option disable-h2-upgrade\n");
+        }
         if !def_be.is_empty() {
             out.push_str(&format!("    default_backend {def_be}\n"));
         }
@@ -382,5 +386,22 @@ mod tests {
         assert!(cfg.contains("balance leastconn"));
         assert!(cfg.contains("server srv1 192.168.88.10:80 check"));
         assert!(cfg.contains("server srv2 192.168.88.11:80 check"));
+        assert!(cfg.contains("bind *:8080\n    option disable-h2-upgrade\n"));
+    }
+
+    #[test]
+    fn h2_upgrade_is_disabled_only_on_http_frontends() {
+        let fe = |name: &str, mode: &str| -> BTreeMap<String, String> {
+            [("name", name), ("mode", mode)]
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let cfg = render_haproxy_cfg(
+            &BTreeMap::new(),
+            &[fe("web", "http"), fe("raw", "tcp")],
+            &[],
+        );
+        assert_eq!(cfg.matches("option disable-h2-upgrade").count(), 1, "{cfg}");
     }
 }

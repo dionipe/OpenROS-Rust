@@ -91,7 +91,7 @@ def read_kernel_version(repo_root: Path) -> str:
         m = re.search(r'KERNEL_VERSION="\$\{KERNEL_VERSION:-([^}]+)\}"', build_sh.read_text(errors="replace"))
         if m:
             return m.group(1)
-    return "7.3.1"
+    return "7.3.11"
 
 
 def parse_cargo_lock(repo_root: Path) -> list[dict[str, Any]]:

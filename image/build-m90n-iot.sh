@@ -19,9 +19,15 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 PROFILE_DIR="$HERE/m90n-iot"
 
-KERNEL_VERSION="${KERNEL_VERSION:-7.3.1}"
+KERNEL_VERSION="${KERNEL_VERSION:-7.3.11}"
 KERNEL_MAJOR="${KERNEL_VERSION%%.*}"
 KERNEL_URL="${KERNEL_URL:-https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_MAJOR}.x/linux-${KERNEL_VERSION}.tar.xz}"
+# SHA-256 of linux-<version>.tar.xz from kernel.org's sha256sums.asc. Update it together
+# with KERNEL_VERSION; building any other version needs KERNEL_SHA256 set.
+if [ -z "${KERNEL_SHA256:-}" ] && [ "$KERNEL_VERSION" = "7.3.11" ]; then
+    KERNEL_SHA256="8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e"
+fi
+KERNEL_SHA256="${KERNEL_SHA256:-}"
 CACHE="${OPENROS_RUST_CACHE:-$HOME/.cache/openros-rust}"
 OUT="${ROOT}/build"
 NPROC="${NPROC:-$(nproc 2>/dev/null || echo 4)}"
@@ -87,8 +93,14 @@ log "Fetching Linux ${KERNEL_VERSION} source tarball from ${KERNEL_URL}..."
 TARBALL="$CACHE/linux-${KERNEL_VERSION}.tar.xz"
 if [ ! -f "$TARBALL" ]; then
     curl -fL "$KERNEL_URL" -o "${TARBALL}.tmp" \
-        || { rm -f "${TARBALL}.tmp"; die "Failed to download ${KERNEL_URL}. Override with e.g. KERNEL_VERSION=7.3.1"; }
+        || { rm -f "${TARBALL}.tmp"; die "Failed to download ${KERNEL_URL}. Override with KERNEL_VERSION and KERNEL_SHA256."; }
     mv "${TARBALL}.tmp" "$TARBALL"
+fi
+[ -n "$KERNEL_SHA256" ] \
+    || die "No SHA-256 known for Linux ${KERNEL_VERSION}; set KERNEL_SHA256 from kernel.org's sha256sums.asc."
+if ! printf '%s  %s\n' "$KERNEL_SHA256" "$TARBALL" | sha256sum -c --status -; then
+    rm -f "$TARBALL"
+    die "SHA-256 mismatch for ${TARBALL} (expected ${KERNEL_SHA256}); the file was removed."
 fi
 
 KSRC="$CACHE/linux-${KERNEL_VERSION}"
@@ -442,6 +454,39 @@ hostname OpenROS-M90n-IoT 2>/dev/null || true
 ip link set lo up 2>/dev/null || true
 dmesg -n 1 2>/dev/null || true
 syslogd -O /run/openros-syslog.log -s 256 2>/dev/null || true
+
+# A system upgrade replaces the kernel on the boot medium while the old one is still running,
+# and the new system image only carries modules for the new kernel. Reboot once into it. The
+# marker on /rw keeps this from repeating when the boot loader keeps starting another kernel.
+boot_kernel_release() {
+    off="$(busybox od -An -tu2 -j 526 -N 2 /mnt/iso/boot/vmlinuz 2>/dev/null | tr -d ' ')"
+    [ "${off:-0}" -gt 0 ] || return 0
+    dd if=/mnt/iso/boot/vmlinuz bs=1 skip=$((512 + off)) count=128 2>/dev/null | tr '\000' '\n' | head -n 1 | awk '{print $1}'
+}
+kernel_mark=/rw/upgrade/kernel-reboot
+run_release="$(uname -r)"
+disk_release="$(boot_kernel_release)"
+if [ "$disk_release" = "$run_release" ]; then
+    rm -f "$kernel_mark" 2>/dev/null || true
+elif [ -n "$disk_release" ] && [ ! -d "/lib/modules/$run_release" ] \
+    && [ -f /run/openros-persistent ] && [ ! -e /run/openros-rollback ] \
+    && ! grep -qw 'liveiso=1' /proc/cmdline && ! grep -q ' /mnt/iso iso9660 ' /proc/mounts; then
+    if [ "$(cat "$kernel_mark" 2>/dev/null)" != "$disk_release" ] \
+        && echo "$disk_release" > "$kernel_mark" && sync \
+        && [ "$(cat "$kernel_mark" 2>/dev/null)" = "$disk_release" ]; then
+        echo "OpenROS-Rust: rebooting once to start kernel $disk_release (running $run_release)"
+        busybox reboot -f
+        sleep 60
+    fi
+fi
+# Say so whenever the running kernel does not match what is installed.
+if { [ -n "$disk_release" ] && [ "$disk_release" != "$run_release" ]; } \
+    || { [ -e /proc/modules ] && [ ! -d "/lib/modules/$run_release" ]; }; then
+    msg="WARNING: running kernel $run_release (boot medium: ${disk_release:-unknown}) does not match the installed system; drivers may be missing"
+    echo "OpenROS-Rust: $msg"
+    busybox logger -t openros "$msg" 2>/dev/null || true
+    echo "$msg" > /rw/upgrade/last-status.txt 2>/dev/null || true
+fi
 
 echo "Booting OpenROS-Rust for Lenovo ThinkCentre M90n-1 Nano IoT (Linux 7.3 LTS)..."
 

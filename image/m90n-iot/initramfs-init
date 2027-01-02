@@ -35,6 +35,7 @@ mount -t tmpfs -o "mode=0755,size=${RUN_MB}M" tmpfs /run
 mount -t tmpfs -o "size=${TMP_MB}M" tmpfs /tmp
 
 ROOTFILE="system.sqfs"
+KERNEL_CHANGED=""
 DEBUG_SHELL=""
 FORCE_LIVEISO=""
 INSTALL_NVME=""
@@ -147,7 +148,10 @@ apply_system_file() {
         h_src="$(sha256sum "$src" 2>/dev/null | awk '{print $1}')"
         h_dst="$(sha256sum "$dst" 2>/dev/null | awk '{print $1}')"
         if [ -n "$h_src" ] && [ "$h_src" = "$h_dst" ]; then
-            cp -f "$dst" "${dst}.bak" 2>/dev/null || true
+            # Through a temporary name: a cut-off .bak must never be rolled back to.
+            rm -f "${dst}.bak" "${dst}.bak.new"
+            cp -f "$dst" "${dst}.bak.new" 2>/dev/null && mv -f "${dst}.bak.new" "${dst}.bak" \
+                || rm -f "${dst}.bak.new"
             return 0
         fi
         rm -f "${dst}.new" "${dst}.bak"
@@ -162,6 +166,29 @@ apply_system_file() {
     [ -f "${dst}.bak" ] && mv "${dst}.bak" "$dst" || true
     sync
     return 1
+}
+
+# Start the kernel that is now on the boot medium. Never while a downgrade request is still on
+# /rw: the next boot would swap the files back and come here again.
+reboot_new_kernel() {
+    [ -n "$KERNEL_CHANGED" ] && [ -z "$FORCE_LIVEISO" ] || return 0
+    sync
+    if [ -e /mnt/rw/upgrade/downgrade.flag ]; then
+        echo "WARNING: downgrade request could not be removed; not rebooting"
+        return 0
+    fi
+    echo "OpenROS-Rust: kernel changed, rebooting once"
+    umount /mnt/ro 2>/dev/null || true
+    umount /mnt/iso 2>/dev/null || true
+    umount /mnt/rw 2>/dev/null || true
+    /bin/busybox reboot -f
+    sleep 60
+}
+kernel_hash() { sha256sum /mnt/iso/boot/vmlinuz 2>/dev/null | awk '{print $1}'; }
+# An unreadable kernel (boot medium not mounted) never counts as a change.
+kernel_differs() {
+    new_kernel="$(kernel_hash)"
+    [ -n "$new_kernel" ] && [ "$new_kernel" != "$1" ]
 }
 
 # 3. Apply scheduled extra package ops, downgrades, and staged .orospkg updates
@@ -197,6 +224,7 @@ if [ -n "$DATA_DEV" ]; then
     if [ -f /mnt/rw/upgrade/downgrade.flag ]; then
         if is_writable_boot_dev && [ -f "/mnt/iso/boot/${ROOTFILE}.bak" ]; then
             if remount_boot_rw; then
+                old_kernel="$(kernel_hash)"
                 for f_rb in "$ROOTFILE" initramfs.cpio.xz vmlinuz; do
                     if [ -f "/mnt/iso/boot/${f_rb}.bak" ]; then
                         mv "/mnt/iso/boot/${f_rb}" "/mnt/iso/boot/${f_rb}.prev" 2>/dev/null || true
@@ -206,11 +234,13 @@ if [ -n "$DATA_DEV" ]; then
                 done
                 remount_boot_ro
                 log_upgrade "Downgraded base system from backup"
+                if kernel_differs "$old_kernel"; then KERNEL_CHANGED=1; fi
+                : > /run/openros-rollback
             else
                 log_upgrade "ERROR: could not remount $BOOT_DEV rw for downgrade"
             fi
         fi
-        rm -f /mnt/rw/upgrade/downgrade.flag
+        rm -f /mnt/rw/upgrade/downgrade.flag 2>/dev/null || true
     fi
 
     STAGE_DIR="/mnt/rw/upgrade/.stage"
@@ -268,6 +298,7 @@ if [ -n "$DATA_DEV" ]; then
             if ! is_writable_boot_dev; then
                 log_upgrade "ERROR: boot medium $BOOT_DEV is read-only"
             elif remount_boot_rw; then
+                old_kernel="$(kernel_hash)"
                 OK_SYS=1
                 apply_system_file "$STAGE_DIR/system.sqfs" "$ROOTFILE" || OK_SYS=0
                 if [ "$OK_SYS" = "1" ] && [ -f "$STAGE_DIR/initramfs.cpio.xz" ]; then
@@ -287,6 +318,7 @@ if [ -n "$DATA_DEV" ]; then
                     fi
                     remount_boot_ro
                     rm -f "$pkg"
+                    if kernel_differs "$old_kernel"; then KERNEL_CHANGED=1; fi
                     log_upgrade "Upgraded base system to ${VERSION:-unknown} on ${BOOT_DEV}"
                 else
                     for f_rb in "$ROOTFILE" initramfs.cpio.xz vmlinuz; do
@@ -327,15 +359,32 @@ if [ -n "$DATA_DEV" ]; then
     # Unsigned raw system.sqfs drop-ins are not applied; only signed .orospkg packages.
 fi
 
+# A new kernel was just written (upgrade or downgrade): start it now.
+reboot_new_kernel
+
 # 4. Mount base SquashFS with automatic rollback to .bak if corrupted
 if ! mount -t squashfs -o ro,loop "/mnt/iso/boot/$ROOTFILE" /mnt/ro 2>/dev/null; then
     if is_writable_boot_dev && [ -f "/mnt/iso/boot/${ROOTFILE}.bak" ]; then
+        old_kernel="$(kernel_hash)"
         if remount_boot_rw; then
+            # The kernel and initramfs saved with that image belong to it. They go first: if
+            # power fails halfway, the image is still broken and the next boot finishes the job.
+            for f_rb in initramfs.cpio.xz vmlinuz; do
+                [ ! -f "/mnt/iso/boot/${f_rb}.bak" ] || mv -f "/mnt/iso/boot/${f_rb}.bak" "/mnt/iso/boot/${f_rb}" || true
+            done
             mv "/mnt/iso/boot/${ROOTFILE}.bak" "/mnt/iso/boot/$ROOTFILE"
+            sync
             remount_boot_ro
         fi
         mount -t squashfs -o ro,loop "/mnt/iso/boot/$ROOTFILE" /mnt/ro
         log_upgrade "Rolled back to previous working system image"
+        : > /run/openros-rollback
+        # Only once the backups are gone, so a second rollback cannot follow.
+        if [ ! -e "/mnt/iso/boot/${ROOTFILE}.bak" ] && [ ! -e /mnt/iso/boot/vmlinuz.bak ] \
+            && kernel_differs "$old_kernel"; then
+            KERNEL_CHANGED=1
+            reboot_new_kernel
+        fi
     else
         echo "ERROR: failed to mount $ROOTFILE"
         exec /bin/sh

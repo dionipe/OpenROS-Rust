@@ -517,6 +517,7 @@ build_proxy_lb() {
 #     timeout server  30s
 # frontend http_in
 #     bind *:8080
+#     option disable-h2-upgrade
 #     default_backend app_pool
 # backend app_pool
 #     balance roundrobin
