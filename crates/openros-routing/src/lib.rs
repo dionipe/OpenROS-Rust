@@ -88,7 +88,7 @@ pub struct OspfArea {
 pub struct RoutingFilterRule {
     pub chain: String,
     pub prefix: String,
-    pub action: String, // "accept" | "reject"
+    pub action: String, // "accept" | "reject" | "continue" (modify only, next rule decides)
     #[serde(default)]
     pub local_pref: Option<u32>,
     #[serde(default)]
@@ -383,9 +383,12 @@ pub fn render_bird_config(
                 let (ip, plen) = validate_cidr(&r.prefix)?;
                 let is_v6 = matches!(ip, IpAddr::V6(_));
                 let net_type = if is_v6 { "NET_IP6" } else { "NET_IP4" };
+                // "continue" is a modify-only rule: apply the sets below and let the
+                // next rule in the chain decide accept/reject.
                 let act = match r.action.as_str() {
-                    "accept" => "accept",
-                    "reject" => "reject",
+                    "accept" => Some("accept"),
+                    "reject" => Some("reject"),
+                    "continue" => None,
                     other => return Err(format!("invalid routing filter action '{other}'")),
                 };
                 out.push_str(&format!(
@@ -413,16 +416,20 @@ pub fn render_bird_config(
                     out.push_str(&format!("        bgp_community.add(({ca}, {cb}));\n"));
                 }
                 // RTBH: RouterOS `set blackhole yes` turns an accepted route into a blackhole.
-                if act == "accept" && rule_sets_blackhole(&r.rule) {
+                // A modify-only rule keeps the dest for whichever later rule accepts.
+                if act != Some("reject") && rule_sets_blackhole(&r.rule) {
                     out.push_str("        dest = RTD_BLACKHOLE;\n");
                 }
                 // [E-14] Preserve explicit `else { accept|reject }` branch from RouterOS rule syntax
-                if let Some(else_act) = extract_rule_else_action(&r.rule) {
-                    out.push_str(&format!(
+                match (act, extract_rule_else_action(&r.rule)) {
+                    (Some(act), Some(else_act)) => out.push_str(&format!(
                         "        {act};\n    }} else {{\n        {else_act};\n    }}\n"
-                    ));
-                } else {
-                    out.push_str(&format!("        {act};\n    }}\n"));
+                    )),
+                    (Some(act), None) => out.push_str(&format!("        {act};\n    }}\n")),
+                    (None, Some(else_act)) => {
+                        out.push_str(&format!("    }} else {{\n        {else_act};\n    }}\n"))
+                    }
+                    (None, None) => out.push_str("    }\n"),
                 }
             }
             if !has_rules {
@@ -753,18 +760,24 @@ pub fn humanize_session_filters(sessions: &mut [BirdBgpSession], cfg: &RoutingCo
     }
 }
 
+/// First terminal action (`accept` / `reject` / `drop`) in a filter rule branch, if any.
+/// Whole-word match so identifiers containing those words do not count, and the first
+/// one wins because it ends evaluation of the branch.
+fn first_terminal_action(branch: &str) -> Option<&'static str> {
+    branch
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .find_map(|tok| match tok {
+            "accept" => Some("accept"),
+            "reject" | "drop" => Some("reject"),
+            _ => None,
+        })
+}
+
 /// Extract the optional `else { accept | reject }` action from a RouterOS v7 filter rule.
 fn extract_rule_else_action(rule_txt: &str) -> Option<&'static str> {
     let lower = rule_txt.to_ascii_lowercase();
     let else_pos = lower.find("else")?;
-    let after = &lower[else_pos + 4..];
-    if after.contains("accept") {
-        Some("accept")
-    } else if after.contains("reject") || after.contains("drop") {
-        Some("reject")
-    } else {
-        None
-    }
+    first_terminal_action(&lower[else_pos + 4..])
 }
 
 /// Extract optional prefix / action / local-pref from a RouterOS v7 `rule` string when structured
@@ -788,21 +801,20 @@ fn parse_ros_filter_rule_fallback(
 
     if !rule_txt.is_empty() {
         let lower = rule_txt.to_ascii_lowercase();
+        // [E-14] Inspect ONLY the `then` branch (before `else`), so
+        // `if (dst in X) { accept } else { reject }` sets `then` action to `accept`
+        // and a `set` in the else branch is not applied to matching routes.
+        let then_part = lower.split("else").next().unwrap_or(&lower);
         if action.is_empty() {
-            // [E-14] Inspect ONLY the `then` branch (before `else`), so
-            // `if (dst in X) { accept } else { reject }` sets `then` action to `accept`.
-            let then_part = lower.split("else").next().unwrap_or(&lower);
             let branch = if let Some(open) = then_part.find('{') {
                 let inner = &then_part[open + 1..];
                 inner.split('}').next().unwrap_or(inner)
             } else {
                 then_part
             };
-            if branch.contains("reject") || branch.contains("drop") {
-                action = "reject".into();
-            } else {
-                action = "accept".into();
-            }
+            // No terminal action means modify-only: the sets apply and the next
+            // rule in the chain decides, exactly like RouterOS.
+            action = first_terminal_action(branch).unwrap_or("continue").into();
         }
         // Extract first CIDR token if prefix was defaulted
         if row.get("prefix").is_none_or(|s| s.trim().is_empty()) {
@@ -816,7 +828,7 @@ fn parse_ros_filter_rule_fallback(
             }
         }
         if local_pref.is_none()
-            && let Some(pos) = lower.find("bgp-local-pref")
+            && let Some(pos) = then_part.find("bgp-local-pref")
         {
             let rest = &rule_txt[pos + "bgp-local-pref".len()..];
             if let Some(num) = rest
@@ -828,7 +840,7 @@ fn parse_ros_filter_rule_fallback(
             }
         }
         if med.is_none()
-            && let Some(pos) = lower.find("bgp-med")
+            && let Some(pos) = then_part.find("bgp-med")
         {
             let rest = &rule_txt[pos + "bgp-med".len()..];
             if let Some(num) = rest
@@ -844,6 +856,84 @@ fn parse_ros_filter_rule_fallback(
         action = "accept".into();
     }
     (prefix, action, local_pref, med)
+}
+
+/// Parse a RouterOS time value into milliseconds. Accepts the canonical
+/// clock form (`00:03:00`, optionally week/day-prefixed), unit suffixes
+/// (`3m`, `1m30s`, `1s500ms`, `300ms`) and a bare number, which counts in
+/// `plain_unit_ms` (seconds for BGP hold-time, milliseconds for BFD).
+fn parse_routeros_duration_ms(raw: &str, plain_unit_ms: u64) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return n.checked_mul(plain_unit_ms);
+    }
+    if s.contains(':') {
+        let mut parts = s.split(':');
+        let first = parts.next()?;
+        let (mut total_ms, mut cur, mut had_digit) = (0u64, 0u64, false);
+        for ch in first.chars() {
+            if let Some(d) = ch.to_digit(10) {
+                cur = cur.checked_mul(10)?.checked_add(d as u64)?;
+                had_digit = true;
+            } else if had_digit {
+                let mult = match ch {
+                    'w' | 'W' => 7 * 86_400_000,
+                    'd' | 'D' => 86_400_000,
+                    _ => return None,
+                };
+                total_ms = total_ms.checked_add(cur.checked_mul(mult)?)?;
+                cur = 0;
+                had_digit = false;
+            } else {
+                return None;
+            }
+        }
+        if !had_digit {
+            return None;
+        }
+        let rest: Option<Vec<u64>> = parts.map(|p| p.parse::<u64>().ok()).collect();
+        let rest = rest?;
+        let clock_ms = match rest.as_slice() {
+            [m, sec] => ((cur * 60 + m) * 60 + sec) * 1_000,
+            [sec] => cur * 60_000 + sec * 1_000,
+            _ => return None,
+        };
+        return total_ms.checked_add(clock_ms);
+    }
+    let (mut total_ms, mut cur, mut had_digit, mut chars) =
+        (0u64, 0u64, false, s.chars().peekable());
+    while let Some(ch) = chars.next() {
+        if let Some(d) = ch.to_digit(10) {
+            cur = cur.checked_mul(10)?.checked_add(d as u64)?;
+            had_digit = true;
+            continue;
+        }
+        if !had_digit {
+            return None;
+        }
+        let mult = match ch {
+            'w' | 'W' => 7 * 86_400_000,
+            'd' | 'D' => 86_400_000,
+            'h' | 'H' => 3_600_000,
+            'm' | 'M' if chars.peek().is_some_and(|c| matches!(c, 's' | 'S')) => {
+                chars.next();
+                1
+            }
+            'm' | 'M' => 60_000,
+            's' | 'S' => 1_000,
+            _ => return None,
+        };
+        total_ms = total_ms.checked_add(cur.checked_mul(mult)?)?;
+        cur = 0;
+        had_digit = false;
+    }
+    if had_digit {
+        return None;
+    }
+    Some(total_ms)
 }
 
 /// Build a [`RoutingConfig`] from the engine's generic tables (`routing/*` and `mpls/ldp`).
@@ -925,7 +1015,8 @@ pub fn routing_config_from_tables(
             let hold_time = r
                 .get("hold-time")
                 .or_else(|| tmpl.and_then(|t| t.get("hold-time")))
-                .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+                .and_then(|s| parse_routeros_duration_ms(s, 1_000))
+                .map(|ms| (ms / 1_000) as u32)
                 .filter(|&v| v > 0);
             cfg.bgp.push(BgpConnection {
                 name: r.get("name").cloned().unwrap_or_else(|| "bgp".into()),
@@ -1094,11 +1185,13 @@ pub fn routing_config_from_tables(
             }
             let min_tx_ms = r
                 .get("min-tx")
-                .and_then(|s| s.trim_end_matches("ms").parse().ok())
+                .and_then(|s| parse_routeros_duration_ms(s, 1))
+                .map(|ms| ms as u32)
                 .unwrap_or(300);
             let min_rx_ms = r
                 .get("min-rx")
-                .and_then(|s| s.trim_end_matches("ms").parse().ok())
+                .and_then(|s| parse_routeros_duration_ms(s, 1))
+                .map(|ms| ms as u32)
                 .unwrap_or(300);
             let multiplier = r
                 .get("multiplier")
@@ -2160,6 +2253,41 @@ bgp_peer2  BGP        ---        start  15:06:10.123  Connect\n";
     }
 
     #[test]
+    fn modify_only_filter_rule_falls_through_to_next_rule() {
+        // RouterOS: a rule that only sets attributes (no accept/reject) modifies the
+        // route and evaluation continues with the next rule in the chain. It must not
+        // turn into an accept, or a later reject rule would never be reached.
+        let row = |rule: &str| {
+            BTreeMap::from([
+                ("chain".to_string(), "isp-in".to_string()),
+                ("rule".to_string(), rule.to_string()),
+            ])
+        };
+        let tables = BTreeMap::from([(
+            "routing/filter/rule".to_string(),
+            vec![
+                row("if (dst in 10.0.0.0/8) { set bgp-local-pref 200; }"),
+                row("if (dst in 10.0.0.0/8) { reject; }"),
+                row("if (dst in 192.168.0.0/16) { set bgp-local-pref 150; } else { reject; }"),
+            ],
+        )]);
+        let cfg = routing_config_from_tables(&tables);
+        let bird = render_bird_config(&cfg, None).unwrap();
+        assert!(
+            bird.contains("bgp_local_pref = 200;\n    }"),
+            "modify-only rule must close without accept:\n{bird}"
+        );
+        assert!(
+            bird.contains("bgp_local_pref = 150;\n    } else {\n        reject;\n    }"),
+            "modify-only then-branch must keep the else reject:\n{bird}"
+        );
+        assert!(
+            !bird.contains("accept;"),
+            "no rule in this chain accepts, so the filter must not either:\n{bird}"
+        );
+    }
+
+    #[test]
     fn blackhole_detection_only_looks_at_then_branch() {
         assert!(rule_sets_blackhole("set blackhole yes; accept;"));
         assert!(rule_sets_blackhole(
@@ -2402,5 +2530,48 @@ bgp_isp1   BGP        ---        up     03:39:19.118  Established
 
         // Legitimate, normal-looking values still render fine.
         assert!(render_frr_config(&base).is_ok());
+    }
+
+    #[test]
+    fn canonical_routeros_durations_reach_bgp_and_bfd() {
+        let row = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        for (raw, secs) in [
+            ("180", 180),
+            ("180s", 180),
+            ("3m", 180),
+            ("00:03:00", 180),
+            ("1m30s", 90),
+        ] {
+            let tables = BTreeMap::from([(
+                "routing/bgp/connection".to_string(),
+                vec![row(&[("name", "peer1"), ("hold-time", raw)])],
+            )]);
+            let cfg = routing_config_from_tables(&tables);
+            assert_eq!(cfg.bgp[0].hold_time, Some(secs), "hold-time={raw}");
+        }
+        for (raw, ms) in [
+            ("300", 300),
+            ("300ms", 300),
+            ("1s", 1_000),
+            ("00:00:01", 1_000),
+            ("1s500ms", 1_500),
+        ] {
+            let tables = BTreeMap::from([(
+                "routing/bfd/configuration".to_string(),
+                vec![row(&[
+                    ("interfaces", "ether1"),
+                    ("min-tx", raw),
+                    ("min-rx", raw),
+                ])],
+            )]);
+            let cfg = routing_config_from_tables(&tables);
+            assert_eq!(cfg.bfd[0].min_tx_ms, ms, "min-tx={raw}");
+            assert_eq!(cfg.bfd[0].min_rx_ms, ms, "min-rx={raw}");
+        }
     }
 }

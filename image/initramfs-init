@@ -249,6 +249,16 @@ if [ -n "$DATA_DEV" ]; then
             mv "$pkg" "${pkg}.failed" 2>/dev/null || true
             continue
         fi
+        # Every extracted file must be listed in the signed SHA256SUMS.
+        if ! ls -A "$STAGE_DIR" | while IFS= read -r entry; do
+            case "$entry" in SHA256SUMS|SHA256SUMS.sig) continue ;; esac
+            awk '{sub(/^\*/, "", $2); print $2}' "$STAGE_DIR/SHA256SUMS" | grep -qxF "$entry" || exit 1
+        done; then
+            log_upgrade "ERROR: unsigned file in ${PFILE}"
+            rm -rf "$STAGE_DIR"
+            mv "$pkg" "${pkg}.failed" 2>/dev/null || true
+            continue
+        fi
         # [Q-01] Parse manifest.env strictly as data (NEVER `source`/`.` it under PID 1)
         KIND=""
         NAME=""

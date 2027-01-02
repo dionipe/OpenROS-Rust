@@ -17,7 +17,7 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 
 use crate::Engine;
-use openros_sys::SystemBackend;
+use openros_sys::{StateSnapshot, SystemBackend};
 
 const CLOUD_INIT_HASH_PATH: &str = "/rw/etc/openros/.cloud-init.sha256";
 const CLOUD_INIT_LOG_PATH: &str = "/run/openros-cloud-init.log";
@@ -1451,6 +1451,21 @@ pub fn apply_cloud_init_and_default_dhcp(
         }
     }
 
+    install_default_firewall(engine, &live_ifaces, wan_iface.as_ref(), &mut actions)?;
+
+    for a in &actions {
+        ci_log(a);
+    }
+    Ok(actions)
+}
+
+/// Install the default input firewall on a new or reset router that is still waiting for it.
+fn install_default_firewall<B: SystemBackend>(
+    engine: &mut Engine<B>,
+    live_ifaces: &[(String, String)],
+    wan_iface: Option<&String>,
+    actions: &mut Vec<String>,
+) -> Result<(), String> {
     // 3. OR-01: Default WAN-blocking input firewall on fresh installations (when no filter rules exist yet)
     // Only a new or reset router gets it, so an upgrade keeps the saved ruleset as it is and rules
     // removed by the administrator stay removed.
@@ -1491,6 +1506,39 @@ pub fn apply_cloud_init_and_default_dhcp(
                 Err(e) => failure = Some(e),
             }
         }
+        // The same protection for IPv6, whose link-local addresses answer on the WAN with no
+        // configuration at all. ICMPv6 carries neighbor discovery, router advertisements and
+        // path MTU discovery. Forwarded traffic is left alone, as it is for IPv4.
+        if let Some(iface) = wan_iface.as_ref().filter(|_| wired_ports > 1) {
+            let existing = engine.backend().list_generic("ipv6/firewall/filter");
+            if existing
+                .iter()
+                .all(|r| r.get("comment").is_some_and(|c| c.starts_with("defconf:")))
+            {
+                for _ in &existing {
+                    engine.execute("/ipv6 firewall filter remove 0", "boot")?;
+                }
+                let drop_wan = format!(
+                    "in-interface={iface} action=drop comment=\"defconf: drop all not coming from LAN\""
+                );
+                for rule in [
+                    "connection-state=established,related,untracked action=accept comment=\"defconf: accept established,related,untracked\"",
+                    "connection-state=invalid action=drop comment=\"defconf: drop invalid\"",
+                    "protocol=icmpv6 action=accept comment=\"defconf: accept ICMPv6\"",
+                    "in-interface=lo action=accept comment=\"defconf: accept loopback\"",
+                    "protocol=udp dst-port=546 src-address=fe80::/10 action=accept comment=\"defconf: accept DHCPv6 client\"",
+                    &drop_wan,
+                ] {
+                    match engine.execute(
+                        &format!("/ipv6 firewall filter add chain=input {rule}"),
+                        "boot",
+                    ) {
+                        Ok(_) => installed += 1,
+                        Err(e) => failure = Some(e),
+                    }
+                }
+            }
+        }
         if installed > 0 {
             actions.push(format!(
                 "default-firewall: installed {installed} defconf input protection rule(s)"
@@ -1504,11 +1552,25 @@ pub fn apply_cloud_init_and_default_dhcp(
             None => engine.finish_default_firewall()?,
         }
     }
+    Ok(())
+}
 
-    for a in &actions {
-        ci_log(a);
-    }
-    Ok(actions)
+/// The factory configuration of a reset router with its default firewall already in it, so that
+/// one restore loads both and the router is never without filtering. Without an `ether1` the
+/// port names are not the factory ones yet: the next boot installs the rules instead.
+pub(crate) fn with_default_firewall(fresh: StateSnapshot) -> Result<StateSnapshot, String> {
+    let ifaces: Vec<(String, String)> = fresh
+        .interfaces
+        .iter()
+        .map(|i| (i.name.clone(), i.mac.clone()))
+        .collect();
+    let Some((wan, _)) = ifaces.iter().find(|(n, _)| n == "ether1") else {
+        return Ok(fresh);
+    };
+    let mut staged = Engine::new(openros_sys::MockBackend::new());
+    staged.backend_mut().restore(fresh)?;
+    install_default_firewall(&mut staged, &ifaces, Some(wan), &mut Vec::new())?;
+    Ok(staged.backend().snapshot())
 }
 
 #[cfg(test)]
@@ -1740,6 +1802,58 @@ users:
         let _ = std::fs::remove_file(&store);
     }
 
+    fn filter6(engine: &Engine<Box<dyn SystemBackend>>) -> Vec<BTreeMap<String, String>> {
+        engine.backend().list_generic("ipv6/firewall/filter")
+    }
+
+    #[test]
+    fn default_ipv6_firewall_closes_the_wan_on_a_new_install_only() {
+        let store = temp_store("ipv6");
+        let mut engine = boot(&store, 2);
+        let rules = filter6(&engine);
+        assert_eq!(rules.len(), 6, "{rules:?}");
+        assert_eq!(filter6(&boot(&store, 2)).len(), 6);
+
+        let (nft, warnings) =
+            openros_firewall::render_nftables_resilient(&engine.backend().snapshot()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let v6 = nft
+            .split("table ip6 openros_v6 {")
+            .nth(1)
+            .expect("ip6 table");
+        for part in [
+            "meta l4proto icmpv6 counter accept",
+            "ip6 saddr fe80::/10 udp dport 546 counter accept",
+            "iifname \"ether1\" counter drop",
+        ] {
+            assert!(v6.contains(part), "{part}: {v6}");
+        }
+
+        // Rules the administrator removed stay removed.
+        while !filter6(&engine).is_empty() {
+            engine
+                .execute("/ipv6 firewall filter remove 0", "admin")
+                .unwrap();
+        }
+        assert!(filter6(&boot(&store, 2)).is_empty());
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn default_ipv6_firewall_leaves_one_port_and_upgraded_routers_alone() {
+        let store = temp_store("ipv6-one-port");
+        assert!(filter6(&boot(&store, 1)).is_empty());
+        let _ = std::fs::remove_file(&store);
+
+        let store = temp_store("ipv6-upgrade");
+        let backend: Box<dyn SystemBackend> = Box::new(openros_sys::MockBackend::new());
+        openros_store::ConfigStore::new(&store)
+            .save(&backend.snapshot())
+            .unwrap();
+        assert!(filter6(&boot(&store, 2)).is_empty());
+        let _ = std::fs::remove_file(&store);
+    }
+
     #[test]
     fn default_firewall_is_not_added_to_an_existing_configuration() {
         let store = temp_store("upgrade");
@@ -1786,8 +1900,28 @@ users:
         engine
             .execute("/system reset-configuration", "admin")
             .unwrap();
-        assert_eq!(filter_rules(&engine), 0);
-        assert_eq!(filter_rules(&boot(&store, 2)), 5);
+        assert_eq!(filter_rules(&engine), 5);
+        assert_eq!(filter6(&engine).len(), 6);
+        assert!(!engine.default_firewall_pending());
+        let rebooted = boot(&store, 2);
+        assert_eq!((filter_rules(&rebooted), filter6(&rebooted).len()), (5, 6));
+        let _ = std::fs::remove_file(&store);
+    }
+
+    #[test]
+    fn a_reset_never_closes_the_only_wired_port() {
+        let store = temp_store("reset-one-port");
+        let mut engine = boot(&store, 1);
+        engine
+            .execute("/system reset-configuration", "admin")
+            .unwrap();
+        let rules = engine.backend().list_firewall_rules("filter");
+        assert_eq!(rules.len(), 4, "{rules:?}");
+        assert!(
+            rules.iter().all(|r| !r.comment.contains("LAN")),
+            "{rules:?}"
+        );
+        assert!(filter6(&engine).is_empty());
         let _ = std::fs::remove_file(&store);
     }
 
