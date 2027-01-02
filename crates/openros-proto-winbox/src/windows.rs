@@ -13663,6 +13663,13 @@ auth SHA256\n\
 remote-cert-tls server\n\
 verb 3\n"
             );
+            if !openros_engine::is_plain_name(sname) || !openros_engine::is_plain_name(cert_name) {
+                return error_reply(
+                    msg,
+                    ERR_FAILED,
+                    "server or certificate name contains a path",
+                );
+            }
             let crt_candidates = [
                 g.files_dir().join("certs").join(format!("{cert_name}.crt")),
                 std::path::PathBuf::from("/etc/openros/webfig.crt"),
@@ -14328,7 +14335,7 @@ pub(crate) fn handle_system_package_update<B: SystemBackend + 'static>(
         5 => {
             // Apply Changes (reboot to apply staged .orospkg and scheduled enable/disable/uninstall)
             let mut g = engine.lock().expect("engine mutex poisoned");
-            match g.execute("/system reboot", &session.username) {
+            match g.execute("/system package apply-changes", &session.username) {
                 Ok(_) => base_reply(msg),
                 Err(e) => error_reply(msg, ERR_FAILED, &e),
             }
