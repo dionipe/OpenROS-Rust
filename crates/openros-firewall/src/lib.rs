@@ -963,7 +963,18 @@ fn compile_rule_expr(
         if rule.table != "mangle" {
             return Err("passthrough=no is only valid in mangle".into());
         }
-        if !matches!(rule.action.as_str(), "accept" | "drop" | "return") {
+        // `jump`/`return` are verdicts of their own: appending `accept`
+        // after `jump` renders a rule nftables rejects (failing the
+        // whole ruleset load), and `return` would silently resume the
+        // caller, the opposite of passthrough=no. Reject the
+        // combination instead of rendering either wrong form.
+        if matches!(rule.action.as_str(), "jump" | "return") {
+            return Err(format!(
+                "passthrough=no is not valid with action={}",
+                rule.action
+            ));
+        }
+        if !matches!(rule.action.as_str(), "accept" | "drop") {
             terms.push("accept".into());
         }
     }
@@ -1231,9 +1242,14 @@ fn compile_ipv6_rule(
             if tbl_short != "mangle" {
                 return Err("passthrough=no is only valid in mangle".into());
             }
+            // Same verdict guard as IPv4: `jump ... accept` is not a
+            // valid nftables rule, and `return` would resume the caller.
+            if let Some(action @ ("jump" | "return")) = r.get("action").map(String::as_str) {
+                return Err(format!("passthrough=no is not valid with action={action}"));
+            }
             if !matches!(
                 r.get("action").map(String::as_str),
-                Some("accept" | "drop" | "reject" | "masquerade" | "return")
+                Some("accept" | "drop" | "reject" | "masquerade")
             ) {
                 // `accept`, not `return`: passthrough=no ends
                 // mangle processing; `return` from a custom
@@ -3699,6 +3715,62 @@ mod tests {
         );
         assert!(script.contains("accept comment \"*9\""), "{script}");
         assert!(!script.contains("return comment \"*9\""), "{script}");
+    }
+
+    #[test]
+    fn mangle_passthrough_no_with_jump_or_return_is_rejected() {
+        // `passthrough` only applies to non-verdict mangle actions. With
+        // `jump` the compiler used to append `accept` after the jump
+        // verdict (`jump usr_... accept`), which nftables rejects and
+        // fails the whole ruleset load; with `return` it silently
+        // ignored passthrough=no and resumed the caller. Both must be
+        // a clear compile error instead (resilient rendering then skips
+        // just that rule and keeps the rest of the firewall enforced).
+        let mut backend = MockBackend::new();
+        let mut jump = BTreeMap::new();
+        jump.insert("jump-target".into(), "mark-voip".into());
+        jump.insert("passthrough".into(), "no".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "prerouting".into(),
+                "jump".into(),
+                jump,
+                String::new(),
+            )
+            .unwrap();
+        let err = render_nftables(&backend.snapshot()).unwrap_err();
+        assert!(err.contains("passthrough=no"), "{err}");
+
+        let mut backend = MockBackend::new();
+        let mut ret = BTreeMap::new();
+        ret.insert("passthrough".into(), "no".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "mark-voip".into(),
+                "return".into(),
+                ret,
+                String::new(),
+            )
+            .unwrap();
+        let err = render_nftables(&backend.snapshot()).unwrap_err();
+        assert!(err.contains("passthrough=no"), "{err}");
+
+        // IPv6 mangle jump with passthrough=no is rejected the same way.
+        let mut state = MockBackend::new().snapshot();
+        state.generic_tables.insert(
+            "ipv6/firewall/mangle".into(),
+            vec![BTreeMap::from([
+                (".id".to_string(), "*1".to_string()),
+                ("chain".to_string(), "prerouting".to_string()),
+                ("action".to_string(), "jump".to_string()),
+                ("jump-target".to_string(), "mark-voip".to_string()),
+                ("passthrough".to_string(), "no".to_string()),
+            ])],
+        );
+        let err = render_nftables(&state).unwrap_err();
+        assert!(err.contains("passthrough=no"), "{err}");
     }
 
     #[test]
