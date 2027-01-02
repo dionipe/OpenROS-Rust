@@ -758,6 +758,9 @@ impl<B: SystemBackend> Engine<B> {
                 );
             }
         }
+        for problem in vpn_render_problems(&snap) {
+            self.record_log("ppp,warning", problem);
+        }
         if let Err(e) = apply_vpn_and_ppp_from_snapshot(&snap) {
             self.record_log("ppp,warning", format!("PPP/VPN resync warning: {e}"));
         }
@@ -1065,7 +1068,7 @@ impl<B: SystemBackend> Engine<B> {
                 self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
-                let safe_desc = redact_command_secrets(&desc);
+                let safe_desc = redact_command_secrets("", &desc);
                 return Ok(CommandOutput::message(format!("Undone: {safe_desc}\n")));
             }
             "/redo" | "redo" if tokens.len() == 1 => {
@@ -1089,7 +1092,7 @@ impl<B: SystemBackend> Engine<B> {
                 self.resync_all_services();
                 self.bump_revision();
                 self.persist_if_enabled()?;
-                let safe_desc = redact_command_secrets(&desc);
+                let safe_desc = redact_command_secrets("", &desc);
                 return Ok(CommandOutput::message(format!("Redone: {safe_desc}\n")));
             }
             "?" | "help" => {
@@ -1721,7 +1724,7 @@ impl<B: SystemBackend> Engine<B> {
                 if v == "print"
                     && let Some(w_idx) = args.iter().position(|t| t == "where")
                 {
-                    self.refuse_secret_filters(actor, &args[w_idx + 1..])?;
+                    self.refuse_secret_filters(actor, &menu_path, &args[w_idx + 1..])?;
                 }
                 let mut out = out;
                 self.mask_secret_rows(actor, &mut out.rows);
@@ -1872,6 +1875,21 @@ impl<B: SystemBackend> Engine<B> {
                             &self.backend.snapshot().generic_tables,
                         );
                     }
+                    // Refuse a change that would leave an entry out of the generated files.
+                    // Entries that were already unusable do not block other changes.
+                    if is_live_backend && (is_ipsec_related || is_pppoe_related) {
+                        let old = before.as_ref().map(vpn_render_problems).unwrap_or_default();
+                        let new: Vec<String> = vpn_render_problems(&self.backend.snapshot())
+                            .into_iter()
+                            .filter(|p| !old.contains(p))
+                            .collect();
+                        if !new.is_empty() {
+                            if let Some(snap) = before {
+                                let _ = self.backend.restore(snap);
+                            }
+                            return Err(new.join("; "));
+                        }
+                    }
                     if is_ipsec_related
                         && let Err(ipsec_err) = if is_live_backend {
                             apply_swanctl_from_snapshot(&self.backend.snapshot())
@@ -1926,11 +1944,14 @@ impl<B: SystemBackend> Engine<B> {
                     }
                     if let Some(snap) = before {
                         self.history
-                            .record_before(redact_command_secrets(line.trim()), snap);
+                            .record_before(redact_command_secrets(&menu_path, line.trim()), snap);
                     }
                     self.record_log(
                         "system,info,account",
-                        format!("{actor} executed: {}", redact_command_secrets(line.trim())),
+                        format!(
+                            "{actor} executed: {}",
+                            redact_command_secrets(&menu_path, line.trim())
+                        ),
                     );
                     self.bump_revision();
                     self.persist_if_enabled()?;
@@ -2214,7 +2235,7 @@ impl<B: SystemBackend> Engine<B> {
                     };
                     if !has_sensitive {
                         r.retain(|k, _| {
-                            !is_secret_param_key(k)
+                            !is_secret_column(path, k)
                                 && k.as_str() != "winbox-verifier"
                                 && k.as_str() != "ssh-hash"
                         });
@@ -2790,14 +2811,19 @@ impl<B: SystemBackend> Engine<B> {
 
     /// A masked column reads as empty, so `password=""` or `password!=x` would match every
     /// row. Refusing by name alone tells nothing about the stored values.
-    fn refuse_secret_filters(&self, actor: &str, filters: &[String]) -> Result<(), String> {
+    fn refuse_secret_filters(
+        &self,
+        actor: &str,
+        path: &str,
+        filters: &[String],
+    ) -> Result<(), String> {
         if self.actor_has_policy(actor, openros_auth::Policy::Sensitive) {
             return Ok(());
         }
         for filter in filters {
             let key = filter.split(['=', '~']).next().unwrap_or_default();
             let key = key.trim_matches('!');
-            if is_secret_param_key(key) || key == "winbox-verifier" || key == "ssh-hash" {
+            if is_secret_column(path, key) || key == "winbox-verifier" || key == "ssh-hash" {
                 return Err(format!("not enough permissions to filter on '{key}'"));
             }
         }
@@ -2810,7 +2836,7 @@ impl<B: SystemBackend> Engine<B> {
         args: &[String],
         actor: &str,
     ) -> Result<Vec<String>, String> {
-        self.refuse_secret_filters(actor, args)?;
+        self.refuse_secret_filters(actor, menu.path, args)?;
         let mut printed = self.dispatch(menu, "print", &[], actor)?;
         self.mask_secret_rows(actor, &mut printed.rows);
         let filtered_args: Vec<&str> = args
@@ -5426,7 +5452,20 @@ impl<B: SystemBackend> Engine<B> {
                     Some(p) => p.as_bytes().to_vec(),
                     None => self.device_backup_key()?,
                 };
-                let snap = openros_backup::load_backup(&path, &secret)?;
+                let snap = openros_backup::load_backup(&path, &secret).map_err(|e| {
+                    let legacy = openros_backup::LEGACY_DEVICE_SECRET;
+                    if !kv.contains_key("password")
+                        && openros_backup::verify_backup(&path, legacy).is_ok()
+                    {
+                        format!(
+                            "this backup was made by an older release that used a fixed password; \
+                             load it with password={}, then save a new backup and remove the old one",
+                            String::from_utf8_lossy(legacy)
+                        )
+                    } else {
+                        e
+                    }
+                })?;
                 self.backend.restore(snap)?;
                 // [H-11] Clear undo/redo history after full backup load so /undo cannot wipe restored state
                 self.history.clear();
@@ -10233,14 +10272,24 @@ impl<B: SystemBackend> Engine<B> {
                 | "interface/sstp-server/server"),
                 "print",
             ) => {
-                let row = self
+                let mut row = self
                     .backend
                     .list_generic(path)
                     .into_iter()
                     .next()
                     .unwrap_or_default();
+                // The text is built here, so masking the returned rows later would not
+                // cover it (the L2TP server keeps its IPsec secret in this table).
+                let hide = !self.actor_has_policy(actor, openros_auth::Policy::Sensitive);
+                if hide {
+                    row.retain(|k, _| !is_secret_param_key(k));
+                }
                 let mut text = String::new();
-                for col in menu.columns {
+                for col in menu
+                    .columns
+                    .iter()
+                    .filter(|c| !hide || !is_secret_param_key(c))
+                {
                     let v = row.get(*col).map(String::as_str).unwrap_or("");
                     text.push_str(&format!("  {col}: {v}\n"));
                 }
@@ -11869,7 +11918,7 @@ impl<B: SystemBackend> Engine<B> {
                     .filter(|(k, v)| {
                         !k.starts_with('.')
                             && !v.is_empty()
-                            && (include_sensitive || !is_secret_param_key(k))
+                            && (include_sensitive || !is_secret_column(tbl, k))
                     })
                     .map(|(k, v)| format!("{k}={}", quote_rsc(v)))
                     .collect();
@@ -13773,6 +13822,101 @@ pub fn apply_swanctl_from_snapshot(snap: &openros_sys::StateSnapshot) -> Result<
     apply_swanctl_from_tables_and_pools(&snap.generic_tables, &snap.pools)
 }
 
+/// The configured OpenVPN server port, or `None` when it is not a port number.
+fn ovpn_server_port(server: &BTreeMap<String, String>) -> Option<u16> {
+    match server.get("port").map(String::as_str) {
+        None | Some("") => Some(1194),
+        Some(port) => port.parse().ok().filter(|p| *p != 0),
+    }
+}
+
+/// Whether a certificate name can appear unquoted in an OpenVPN configuration line.
+fn is_ovpn_certificate_name(name: &str) -> bool {
+    !name
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\' | '#' | ';'))
+}
+
+fn has_control(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+type GenericTables = BTreeMap<String, Vec<BTreeMap<String, String>>>;
+
+/// The tables without the IPsec peers that cannot be rendered, and why each one was left out.
+/// One bad stored value must not keep the other peers from being configured.
+fn renderable_ipsec_tables(
+    tables: &GenericTables,
+    ip_pools: &[openros_sys::IpPoolRecord],
+) -> (GenericTables, Vec<(String, String)>) {
+    let mut usable = tables.clone();
+    let mut skipped = Vec::new();
+    if render_swanctl_from_tables_and_pools(tables, ip_pools).is_ok() {
+        return (usable, skipped);
+    }
+    let mut kept = Vec::new();
+    for peer in tables.get("ip/ipsec/peer").cloned().unwrap_or_default() {
+        let mut alone = tables.clone();
+        alone.insert("ip/ipsec/peer".into(), vec![peer.clone()]);
+        match render_swanctl_from_tables_and_pools(&alone, ip_pools) {
+            Ok(_) => kept.push(peer),
+            Err(why) => {
+                let name = peer.get("name").cloned().unwrap_or_default();
+                skipped.push((name, why));
+            }
+        }
+    }
+    usable.insert("ip/ipsec/peer".into(), kept);
+    (usable, skipped)
+}
+
+/// Configured entries that are left out of the OpenVPN, PPP and strongSwan files.
+pub fn vpn_render_problems(snap: &openros_sys::StateSnapshot) -> Vec<String> {
+    let rows = |table: &str| snap.generic_tables.get(table).into_iter().flatten();
+    let text =
+        |row: &BTreeMap<String, String>, key: &str| row.get(key).cloned().unwrap_or_default();
+    let mut out = Vec::new();
+    for server in rows("interface/ovpn-server/server") {
+        if text(server, "disabled") == "yes" {
+            continue;
+        }
+        let name = text(server, "name");
+        let name = name.escape_debug();
+        let certificate = text(server, "certificate");
+        if ovpn_server_port(server).is_none() {
+            out.push(format!(
+                "ovpn server '{name}' skipped: port is not a port number"
+            ));
+        } else if !is_ovpn_certificate_name(&certificate) {
+            out.push(format!(
+                "ovpn server '{name}' skipped: invalid certificate name"
+            ));
+        } else if let Err(why) = resolve_vpn_cert_paths_checked(&certificate) {
+            out.push(format!("ovpn server '{name}' skipped: {why}"));
+        }
+    }
+    for secret in rows("ppp/secret") {
+        if has_control(&text(secret, "name")) || has_control(&text(secret, "password")) {
+            out.push(format!(
+                "ppp secret '{}' left out of the OpenVPN user list: control character",
+                text(secret, "name").escape_debug()
+            ));
+        }
+    }
+    for server in rows("interface/l2tp-server/server") {
+        if has_control(&text(server, "ipsec-secret")) {
+            out.push("l2tp server IPsec profile skipped: control character in ipsec-secret".into());
+        }
+    }
+    for (name, why) in renderable_ipsec_tables(&snap.generic_tables, &snap.pools).1 {
+        out.push(format!(
+            "IPsec peer '{}' skipped: {why}",
+            name.escape_debug()
+        ));
+    }
+    out
+}
+
 /// Render `swanctl.conf` and list the peers that must not have an active SA.
 fn render_swanctl_from_tables_and_pools(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
@@ -14003,6 +14147,14 @@ fn render_swanctl_from_tables_and_pools(
             })
             .unwrap_or_else(|| "aes256gcm16-prfsha256-modp2048".into());
 
+        // Older configurations can hold an unset selector as empty text.
+        let selector = |pol: &BTreeMap<String, String>, key: &str| {
+            pol.get(key)
+                .filter(|v| !v.is_empty())
+                .cloned()
+                .unwrap_or_else(|| "0.0.0.0/0".into())
+        };
+
         let children: Vec<openros_vpn::IpsecChild> = if active_pols.is_empty() {
             Vec::new()
         } else {
@@ -14015,14 +14167,8 @@ fn render_swanctl_from_tables_and_pools(
                     } else {
                         format!("{name}-p{}", idx + 1)
                     },
-                    local_ts: pol
-                        .get("src-address")
-                        .cloned()
-                        .unwrap_or_else(|| "0.0.0.0/0".into()),
-                    remote_ts: pol
-                        .get("dst-address")
-                        .cloned()
-                        .unwrap_or_else(|| "0.0.0.0/0".into()),
+                    local_ts: selector(pol, "src-address"),
+                    remote_ts: selector(pol, "dst-address"),
                     esp_proposal: resolve_esp_prop(pol),
                 })
                 .collect()
@@ -14065,7 +14211,9 @@ pub fn apply_swanctl_from_tables_and_pools(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
     ip_pools: &[openros_sys::IpPoolRecord],
 ) -> Result<String, String> {
-    let (conf, inactive_peer_names) = render_swanctl_from_tables_and_pools(tables, ip_pools)?;
+    let (usable, skipped) = renderable_ipsec_tables(tables, ip_pools);
+    let (conf, mut inactive_peer_names) = render_swanctl_from_tables_and_pools(&usable, ip_pools)?;
+    inactive_peer_names.extend(skipped.into_iter().map(|(name, _)| name));
     let _ = std::fs::write("/run/openros-swanctl.conf", &conf);
     let swan_dir = std::path::Path::new("/etc/swanctl/conf.d");
     if swan_dir.exists() {
@@ -15109,7 +15257,7 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         let use_ipsec = l2tp.get("use-ipsec").map(String::as_str).unwrap_or("no");
         let psk = l2tp.get("ipsec-secret").map(String::as_str).unwrap_or("");
         let l2tp_swan = std::path::Path::new("/etc/swanctl/conf.d/openros-l2tp.conf");
-        if enabled && use_ipsec != "no" && !psk.is_empty() {
+        if enabled && use_ipsec != "no" && !psk.is_empty() && !has_control(psk) {
             let swan_cfg = format!(
                 "connections {{\n  openros-l2tp {{\n    version = 1\n    encap = yes\n    unique = never\n    dpd_delay = 30s\n    rekey_time = 0s\n    proposals = aes256-sha256-modp2048,aes256-sha1-modp2048,aes128-sha256-modp2048,aes128-sha1-modp2048,aes256-sha256-modp1024,aes256-sha1-modp1024,aes128-sha1-modp1024,aes256-sha256-ecp256,aes256-sha1-ecp256,aes128-sha1-ecp256,aes256-sha256-modp1536,aes256-sha1-modp1536,default\n    local {{ auth = psk }}\n    remote {{ auth = psk }}\n    children {{\n      l2tp {{\n        mode = transport\n        local_ts = dynamic[17/1701]\n        remote_ts = dynamic[17/any]\n        esp_proposals = aes256-sha256,aes256-sha1,aes128-sha256,aes128-sha1\n        start_action = none\n        dpd_action = clear\n      }}\n    }}\n  }}\n}}\nsecrets {{\n  ike-l2tp {{\n    secret = \"{}\"\n  }}\n}}\n",
                 psk.replace('\\', "\\\\").replace('"', "\\\"")
@@ -15227,6 +15375,13 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
             continue;
         }
         let svc = s.get("service").map(String::as_str).unwrap_or("any");
+        // One user per line: a line break in a value would add another accepted login.
+        if ["name", "password"]
+            .iter()
+            .any(|k| s.get(*k).is_some_and(|v| has_control(v)))
+        {
+            continue;
+        }
         if svc == "any" || svc == "ovpn" {
             let u = s.get("name").map(String::as_str).unwrap_or("");
             let p = s.get("password").map(String::as_str).unwrap_or("");
@@ -15259,8 +15414,16 @@ pub fn apply_vpn_and_ppp_from_snapshot(snap: &openros_sys::StateSnapshot) -> Res
         if srv.get("disabled").map(String::as_str) == Some("yes") {
             continue;
         }
+        let certificate = srv.get("certificate").map(String::as_str).unwrap_or("none");
+        // A server left out here is stopped below, like a removed one.
+        let Some(port) = ovpn_server_port(srv).filter(|_| {
+            is_ovpn_certificate_name(certificate)
+                && resolve_vpn_cert_paths_checked(certificate).is_ok()
+        }) else {
+            let _ = std::fs::remove_file(format!("/run/openros-ovpnsrv-{idx}.conf"));
+            continue;
+        };
         active_ovpn_indices.insert(idx);
-        let port = srv.get("port").map(String::as_str).unwrap_or("1194");
         let proto = match srv.get("protocol").map(String::as_str).unwrap_or("tcp") {
             "udp" => "udp",
             _ => "tcp-server",
@@ -16792,6 +16955,12 @@ pub fn mask_secret_values(tables: &mut BTreeMap<String, Vec<BTreeMap<String, Str
     }
 }
 
+/// Columns that hold secrets only in one menu, so their name alone does not tell.
+/// Container environment values are where images expect passwords and tokens.
+pub fn is_secret_column(path: &str, key: &str) -> bool {
+    is_secret_param_key(key) || (path == "container/envs" && key == "value")
+}
+
 /// Returns true if `key` names a credential-shaped field (password, PSK, private key, API
 /// token, etc.) that must never be echoed back in a read response -- only ever written.
 pub fn is_secret_param_key(key: &str) -> bool {
@@ -16852,7 +17021,7 @@ fn redact_embedded_secrets(value: &str) -> String {
 /// an executed CLI line in `/log` so read-only users and remote syslog cannot recover secrets.
 /// Also masks embedded secrets inside quoted script parameters (`on-event=...`, `up-script=...`,
 /// `down-script=...`, `source=...`).
-fn redact_command_secrets(line: &str) -> String {
+fn redact_command_secrets(menu_path: &str, line: &str) -> String {
     let Ok(tokens) = tokenize(line) else {
         // Fallback line-level scan if quotes are malformed
         return redact_embedded_secrets(line);
@@ -16861,7 +17030,7 @@ fn redact_command_secrets(line: &str) -> String {
         .into_iter()
         .map(|tok| {
             if let Some((k, v)) = tok.split_once('=') {
-                if is_secret_param_key(k) {
+                if is_secret_column(menu_path, k) {
                     format!("{k}=***")
                 } else {
                     let clean_v = if v.contains('=') {
@@ -17242,6 +17411,23 @@ mod tests {
     }
 
     #[test]
+    fn loading_an_old_fixed_password_backup_says_which_password_to_use() {
+        let dir = std::env::temp_dir().join(format!("openros-old-backup-{}", std::process::id()));
+        let mut engine = Engine::new(MockBackend::new());
+        engine.set_files_dir(dir.clone());
+        let save = "/system backup save name=old password=openros-device-key";
+        engine.execute(save, "admin").unwrap();
+
+        let err = engine
+            .execute("/system backup load name=old", "admin")
+            .unwrap_err();
+        assert!(err.contains("password=openros-device-key"), "{err}");
+        let load = "/system backup load name=old password=openros-device-key";
+        engine.execute(load, "admin").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ppp_values_stay_single_words() {
         for value in [
             "plain",
@@ -17499,6 +17685,53 @@ mod tests {
             .execute(pool.replace("p1", "p2").as_str(), "noc")
             .unwrap();
         engine.execute("/undo", "noc").unwrap();
+    }
+
+    #[test]
+    fn l2tp_server_print_hides_ipsec_secret_without_sensitive() {
+        let mut engine = Engine::new(MockBackend::new());
+        for line in [
+            "/user add name=writer group=write password=WriterPass!1",
+            "/interface l2tp-server server set enabled=yes use-ipsec=yes ipsec-secret=L2tpPskSecret99",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+        for verb in [
+            "print",
+            "print detail",
+            "print where ipsec-secret=L2tpPskSecret99",
+        ] {
+            let line = format!("/interface l2tp-server server {verb}");
+            let full = engine.execute(&line, "admin").unwrap();
+            assert!(
+                full.text.contains("L2tpPskSecret99"),
+                "{line}: {}",
+                full.text
+            );
+            // A refused filter on the secret column is just as good.
+            let out = match engine.execute(&line, "writer") {
+                Ok(out) => out,
+                Err(e) => {
+                    assert!(e.contains("not enough permissions"), "{line}: {e}");
+                    continue;
+                }
+            };
+            assert!(
+                !out.text.contains("L2tpPskSecret99"),
+                "{line}: {}",
+                out.text
+            );
+            assert!(
+                out.rows
+                    .iter()
+                    .all(|r| r.values().all(|v| v != "L2tpPskSecret99")),
+                "{line}: secret in rows"
+            );
+        }
+        let out = engine
+            .execute("/interface l2tp-server server print", "writer")
+            .unwrap();
+        assert!(out.text.contains("use-ipsec: yes"), "{}", out.text);
     }
 
     #[test]
@@ -18788,7 +19021,7 @@ mod tests {
     #[test]
     fn redact_command_secrets_masks_embedded_on_event_passwords() {
         let cmd = r#"/tool traffic-monitor add name=tes-full-1 interface=ether1 threshold=1 trigger=above on-event="/user add name=tes-lagi group=full password=SANDI_KUAT123""#;
-        let redacted = redact_command_secrets(cmd);
+        let redacted = redact_command_secrets("", cmd);
         assert!(
             !redacted.contains("SANDI_KUAT123"),
             "embedded password leaked in redacted log line: {redacted}"
@@ -19295,6 +19528,66 @@ mod tests {
                 .contains("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
             "OR-13: read user /export must strip WireGuard private-key"
         );
+    }
+
+    #[test]
+    fn container_env_values_need_the_sensitive_policy() {
+        let mut engine = Engine::new(MockBackend::new());
+        for line in [
+            "/user group add name=ops policy=read,write,policy",
+            "/user add name=ops1 group=ops password=OpsPass!1",
+            "/user add name=viewer group=read password=ViewPass!1",
+            "/container envs add name=app key=DB_PASSWORD value=EnvSecret!42",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+
+        for user in ["viewer", "ops1"] {
+            for line in [
+                "/container envs print",
+                "/container envs print where name=app",
+                "/export",
+                "/log print",
+            ] {
+                let out = engine.execute(line, user).unwrap();
+                assert!(
+                    !format!("{}{:?}", out.text, out.rows).contains("EnvSecret!42"),
+                    "{user}: {line}"
+                );
+            }
+        }
+        for line in [
+            "/container envs print where value~Env",
+            "/container envs print where value!=x",
+            "/container envs print where value=\"\"",
+        ] {
+            let err = engine.execute(line, "ops1").unwrap_err();
+            assert!(err.contains("filter on 'value'"), "{line}: {err}");
+        }
+
+        // The menu may be in the path, abbreviated, or left over from an earlier line.
+        for line in [
+            "/container/envs/add name=a key=A value=LogSlash!1",
+            "/container env add name=b key=B value=LogShort!2",
+            "/container envs",
+            "add name=c key=C value=LogContext!3",
+            "set c value=LogContextSet!4",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+        engine.set_context(Vec::new());
+        let log = engine.execute("/log print", "viewer").unwrap();
+        assert!(log.text.contains("name=c"), "{}", log.text);
+        assert!(
+            !format!("{}{:?}", log.text, log.rows).contains("Log"),
+            "{}",
+            log.text
+        );
+
+        for line in ["/container envs print", "/export"] {
+            let out = engine.execute(line, "admin").unwrap();
+            assert!(out.text.contains("EnvSecret!42"), "admin: {line}");
+        }
     }
 
     #[test]
@@ -20011,5 +20304,79 @@ mod tests {
                 .is_err()
         );
         assert_eq!(engine.backend().list_firewall_rules("filter").len(), 1);
+    }
+
+    #[test]
+    fn unusable_stored_values_are_left_out_of_vpn_files() {
+        let row = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(ovpn_server_port(&row(&[])), Some(1194));
+        assert_eq!(ovpn_server_port(&row(&[("port", "443")])), Some(443));
+        for bad in ["1194\nplugin /tmp/x.so", "1194 x", "0", "70000"] {
+            assert_eq!(ovpn_server_port(&row(&[("port", bad)])), None, "{bad:?}");
+        }
+
+        let mut engine = Engine::new(MockBackend::new());
+        for cmd in [
+            "/ip ipsec peer add name=baik address=203.0.113.10",
+            "/ip ipsec identity add peer=baik secret=rahasia-uji-123",
+            "/ip ipsec policy add peer=baik src-address=10.1.0.0/24 dst-address=10.2.0.0/24",
+            "/ip ipsec peer add name=rusak address=203.0.113.11",
+            "/ip ipsec identity add peer=rusak secret=rahasia-uji-456",
+            "/ip ipsec policy add peer=rusak src-address=10.3.0.0/24 dst-address=10.4.0.0/24",
+        ] {
+            engine.execute(cmd, "admin").unwrap();
+        }
+        let mut snap = engine.backend().snapshot();
+        let policies = snap.generic_tables.get_mut("ip/ipsec/policy").unwrap();
+        let broken = policies
+            .iter_mut()
+            .find(|p| p.get("peer").map(String::as_str) == Some("rusak"))
+            .unwrap();
+        broken.insert("src-address".into(), "10.3.0.0/24\nupdown = /tmp/x".into());
+        snap.generic_tables.insert(
+            "interface/ovpn-server/server".into(),
+            vec![row(&[("name", "o1"), ("port", "1194\nplugin /tmp/x.so")])],
+        );
+
+        let (usable, skipped) = renderable_ipsec_tables(&snap.generic_tables, &snap.pools);
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0].0, "rusak");
+        let (conf, _) = render_swanctl_from_tables_and_pools(&usable, &snap.pools).unwrap();
+        assert!(
+            conf.contains("baik") && !conf.contains("rusak") && !conf.contains("updown"),
+            "{conf}"
+        );
+        let problems = vpn_render_problems(&snap);
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("ovpn server 'o1' skipped"));
+    }
+
+    #[test]
+    fn empty_ipsec_selectors_count_as_unset() {
+        let mut engine = Engine::new(MockBackend::new());
+        for cmd in [
+            "/ip ipsec peer add name=lama address=203.0.113.10",
+            "/ip ipsec identity add peer=lama secret=rahasia-uji-123",
+            "/ip ipsec policy add peer=lama src-address=10.1.0.0/24 dst-address=10.2.0.0/24",
+        ] {
+            engine.execute(cmd, "admin").unwrap();
+        }
+        let mut snap = engine.backend().snapshot();
+        for policy in snap.generic_tables.get_mut("ip/ipsec/policy").unwrap() {
+            policy.insert("src-address".into(), String::new());
+            policy.insert("dst-address".into(), String::new());
+        }
+        let (usable, skipped) = renderable_ipsec_tables(&snap.generic_tables, &snap.pools);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let (conf, _) = render_swanctl_from_tables_and_pools(&usable, &snap.pools).unwrap();
+        assert!(
+            conf.contains("lama") && conf.contains("0.0.0.0/0"),
+            "{conf}"
+        );
     }
 }

@@ -867,7 +867,13 @@ fn authorize_rest_request<B: SystemBackend>(
         Ok((canonical, stored_hash)) if openros_auth::verify_password(&pass, &stored_hash) => {
             Ok(canonical)
         }
-        _ => Err(()),
+        Ok(_) => Err(()),
+        Err(_) => {
+            if !pass.is_empty() {
+                openros_auth::dummy_verify_password(&pass);
+            }
+            Err(())
+        }
     };
     let actor = {
         let mut guard = auth.lock().expect("auth mutex poisoned");
@@ -3028,11 +3034,13 @@ fn handle_generic_rest<B: SystemBackend>(
 ) -> HttpResponse {
     match method {
         "GET" => {
-            let (mut rows, live) = {
+            let (mut rows, live, hide_env_values) = {
                 let guard = engine.lock().expect("engine mutex poisoned");
                 (
                     guard.backend().list_generic(rest_table),
                     guard.files_dir() == std::path::Path::new("/rw/files"),
+                    rest_table == "container/envs"
+                        && !guard.actor_has_policy(actor, Policy::Sensitive),
                 )
             };
             // Never echo credential-shaped fields back over REST on ANY table -- this project's
@@ -3043,6 +3051,9 @@ fn handle_generic_rest<B: SystemBackend>(
             // already redacted against), not per-table, so a new table with a secret-shaped
             // field is covered automatically instead of needing its own special case.
             for r in &mut rows {
+                if hide_env_values {
+                    r.remove("value");
+                }
                 let secret_keys: Vec<String> = r
                     .keys()
                     .filter(|k| openros_engine::is_secret_param_key(k))
@@ -3485,30 +3496,40 @@ where
                         .eq_ignore_ascii_case("authorization")
                         .then(|| v.trim().to_string())
                 });
-                let preauth_ok = auth_hdr.as_deref().and_then(decode_basic_auth).is_some_and(
-                    |(u, p)| {
-                        // OR-36: Verify password outside `AuthStore` mutex.
-                        let lookup = {
-                            let guard = auth.lock().expect("auth mutex poisoned");
-                            if guard.is_ip_locked(&peer_addr).is_some() {
-                                Err("locked".to_string())
-                            } else {
-                                guard.lookup_credentials(&u, &p, Policy::RestApi)
+                let preauth_ok =
+                    auth_hdr
+                        .as_deref()
+                        .and_then(decode_basic_auth)
+                        .is_some_and(|(u, p)| {
+                            // OR-36: Verify password outside `AuthStore` mutex.
+                            let lookup = {
+                                let guard = auth.lock().expect("auth mutex poisoned");
+                                if guard.is_ip_locked(&peer_addr).is_some() {
+                                    Err("locked".to_string())
+                                } else {
+                                    guard.lookup_credentials(&u, &p, Policy::RestApi)
+                                }
+                            };
+                            if matches!(&lookup, Err(e) if e == "locked") {
+                                return false;
                             }
-                        };
-                        if matches!(&lookup, Err(e) if e == "locked") {
-                            return false;
-                        }
-                        let ok = matches!(lookup, Ok((_, hash)) if openros_auth::verify_password(&p, &hash));
-                        // A guess refused here never reaches the normal login path.
-                        if !ok {
-                            auth.lock()
-                                .expect("auth mutex poisoned")
-                                .record_login_failure(&peer_addr);
-                        }
-                        ok
-                    },
-                );
+                            let ok = match lookup {
+                                Ok((_, hash)) => openros_auth::verify_password(&p, &hash),
+                                Err(_) => {
+                                    if !p.is_empty() {
+                                        openros_auth::dummy_verify_password(&p);
+                                    }
+                                    false
+                                }
+                            };
+                            // A guess refused here never reaches the normal login path.
+                            if !ok {
+                                auth.lock()
+                                    .expect("auth mutex poisoned")
+                                    .record_login_failure(&peer_addr);
+                            }
+                            ok
+                        });
                 if !preauth_ok {
                     let resp = HttpResponse::unauthorized();
                     let _ = stream.write_all(&resp.to_wire_bytes()).await;
@@ -5508,6 +5529,43 @@ mod tests {
         // A non-numeric column must not shift the remaining columns into
         // the wrong counters; the malformed line is skipped instead.
         assert!(!map.contains_key("eth1"));
+    }
+
+    #[test]
+    fn container_env_values_are_not_listed_without_sensitive() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+        for line in [
+            "/user add name=viewer group=read password=ViewPass!1",
+            "/container envs add name=app key=DB_PASSWORD value=EnvSecret!42",
+        ] {
+            engine.lock().unwrap().execute(line, "admin").unwrap();
+        }
+        auth.lock()
+            .unwrap()
+            .add_user("viewer", "read", "ViewPass!1", "")
+            .unwrap();
+        for path in ["/rest/container/envs", "/rest/generic/container/envs"] {
+            for (user, pass, visible) in [("viewer", "ViewPass!1", false), ("admin", "pw123", true)]
+            {
+                let mut headers = BTreeMap::new();
+                headers.insert("authorization".into(), basic_hdr(user, pass));
+                let req = HttpRequest {
+                    method: "GET".into(),
+                    path: path.into(),
+                    headers,
+                    body: Vec::new(),
+                };
+                let resp = handle_http_request(&req, &engine, &auth);
+                assert_eq!(resp.status, 200, "{user} {path}");
+                let body = String::from_utf8_lossy(&resp.body);
+                assert_eq!(
+                    body.contains("EnvSecret!42"),
+                    visible,
+                    "{user} {path}: {body}"
+                );
+            }
+        }
     }
 
     #[test]

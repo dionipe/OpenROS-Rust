@@ -92,9 +92,6 @@ impl WinboxCredentials {
     /// passwords never need to be stored on disk. Falls back to deriving from `password` only for
     /// legacy unhashed/empty entries (never hashing `$6$` or `pbkdf2_sha256$` strings).
     pub fn sync_from_users(&mut self, user_rows: &[BTreeMap<String, String>]) {
-        if user_rows.is_empty() {
-            return;
-        }
         let mut next = BTreeMap::new();
         for u in user_rows {
             if u.get("disabled").map(String::as_str) == Some("yes") {
@@ -1379,6 +1376,23 @@ fn list_objects_for_path<B: SystemBackend + 'static>(
     found_any.then_some(all_objs)
 }
 
+/// Whether the account behind an open session still exists and may use WinBox.
+fn session_is_active<B: SystemBackend>(
+    session: &SessionState,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> bool {
+    let guard = engine.lock().expect("engine mutex poisoned");
+    // The engine still trusts the name `admin` without a `/user` row, for the local console.
+    let has_account = guard
+        .backend()
+        .list_generic("user")
+        .iter()
+        .any(|u| u.get("name") == Some(&session.username));
+    has_account
+        && guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
+        && guard.actor_has_policy(&session.username, openros_auth::Policy::Winbox)
+}
+
 fn collect_subscription_events<B: SystemBackend + 'static>(
     session: &mut SessionState,
     engine: &Arc<Mutex<Engine<B>>>,
@@ -1392,7 +1406,7 @@ fn subscription_events<B: SystemBackend + 'static>(
     session: &mut SessionState,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> Vec<M2Message> {
-    if session.subscriptions.is_empty() {
+    if session.subscriptions.is_empty() || !session_is_active(session, engine) {
         return Vec::new();
     }
     let keys: Vec<(Vec<u32>, Vec<u32>)> = session.subscriptions.keys().cloned().collect();
@@ -1555,17 +1569,12 @@ fn dispatch_unmasked<B: SystemBackend + 'static>(
     // [R-01], [V-03], OR-31 & OR-34: Re-verify user exists, is enabled, and holds Winbox/Read
     // (plus Write/Policy for mutations) on EVERY WinBox message so deleted/disabled users are
     // immediately cut off.
-    {
-        let guard = engine.lock().expect("engine mutex poisoned");
-        let is_active = guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
-            && guard.actor_has_policy(&session.username, openros_auth::Policy::Winbox);
-        if !is_active {
-            return vec![error_reply(
-                msg,
-                ERR_FAILED,
-                "session revoked: user disabled or lacks winbox/read policy",
-            )];
-        }
+    if !session_is_active(session, engine) {
+        return vec![error_reply(
+            msg,
+            ERR_FAILED,
+            "session revoked: user disabled or lacks winbox/read policy",
+        )];
     }
 
     let is_read_only_winbox = matches!(
@@ -5690,6 +5699,9 @@ fn drain_terminal_streams<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> Vec<M2Message> {
     let mut events = Vec::new();
+    if session.terminals.is_empty() || !session_is_active(session, engine) {
+        return events;
+    }
     for (&handle, chan) in &mut session.terminals {
         let mut out_bytes = Vec::new();
         let mut finished = false;
@@ -6045,6 +6057,19 @@ fn handle_gui_transfer<B: SystemBackend>(
                 if let Some(fname) = safe_name
                     && let Ok(bytes) = std::fs::read(dir.join(fname))
                 {
+                    // A backup is still a backup under another name.
+                    if openros_backup::is_backup_data(&bytes)
+                        && !engine
+                            .lock()
+                            .expect("engine mutex poisoned")
+                            .actor_has_policy(&session.username, openros_auth::Policy::Sensitive)
+                    {
+                        return error_reply(
+                            msg,
+                            ERR_FAILED,
+                            "not enough permissions (requires sensitive)",
+                        );
+                    }
                     bytes
                 } else {
                     return error_reply(msg, ERR_NO_ITEM, "cannot open source file");
@@ -9588,6 +9613,28 @@ mod tests {
             Some("fd00::".parse().unwrap())
         );
         assert_eq!(msgs[2].get_u32(0x04), Some(64));
+    }
+
+    #[test]
+    fn emptied_user_table_drops_credentials_and_open_sessions() {
+        let mut creds = WinboxCredentials::with_admin_password("initialpw");
+        creds.sync_from_users(&[]);
+        assert!(creds.lookup("admin").is_none());
+
+        let mut engine = Engine::new(openros_sys::MockBackend::new());
+        for line in [
+            "/user add name=noc group=full password=StrongPass123!",
+            "/user remove admin",
+        ] {
+            engine.execute(line, "system").expect(line);
+        }
+        let engine = Arc::new(Mutex::new(engine));
+        let mut session = SessionState::new("admin".into());
+        let mut list = M2Message::new();
+        list.add_u32_array(SYS_TO, vec![20, 0]);
+        list.add_u32(SYS_CMD, STD_LIST);
+        let replies = dispatch_message(&mut session, &list, &engine);
+        assert!(replies[0].get_u32(SYS_ERRNO).is_some());
     }
 
     #[test]
