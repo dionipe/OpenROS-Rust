@@ -3728,6 +3728,38 @@ fn sstp_secret_accepts(secret: &BTreeMap<String, String>, user: &str, pass: &str
         )
 }
 
+/// Lockout key for SSTP callers, kept apart from the management-login key
+/// for the same address: an internet-facing SSTP guessing run behind a
+/// shared NAT must not also lock that address out of WinBox/REST, and the
+/// other way round. Loopback is exempt, as it is for management logins.
+fn sstp_lockout_key(caller: &str) -> Option<String> {
+    if caller.is_empty() || caller == "127.0.0.1" || caller == "::1" {
+        None
+    } else {
+        Some(format!("sstp:{caller}"))
+    }
+}
+
+fn sstp_caller_locked(auth: &Mutex<AuthStore>, caller: &str) -> bool {
+    sstp_lockout_key(caller).is_some_and(|key| {
+        auth.lock()
+            .expect("auth mutex poisoned")
+            .is_ip_locked(&key)
+            .is_some()
+    })
+}
+
+fn sstp_record_auth_result(auth: &Mutex<AuthStore>, caller: &str, valid: bool) {
+    if let Some(key) = sstp_lockout_key(caller) {
+        let mut guard = auth.lock().expect("auth mutex poisoned");
+        if valid {
+            guard.record_login_success(&key);
+        } else {
+            guard.record_login_failure(&key);
+        }
+    }
+}
+
 /// Authenticate an SSTP user against `/ppp/secret` + allocate an IP from `/ip/pool`
 /// and handle the MS-SSTP duplex tunnel over an already TLS-terminated stream.
 pub async fn handle_sstp_connection<S, B>(
@@ -3735,6 +3767,7 @@ pub async fn handle_sstp_connection<S, B>(
     initial_trailing: &[u8],
     peer_addr: String,
     engine: Arc<Mutex<Engine<B>>>,
+    auth: Arc<Mutex<AuthStore>>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -3785,7 +3818,15 @@ where
                 .get("ppp/secret")
                 .cloned()
                 .unwrap_or_default();
+            // Same brute-force lockout as the management logins (5 failures
+            // lock the caller for 5 minutes): SSTP faces the internet, so
+            // PAP password guesses must not be unlimited. A locked caller
+            // is refused before the password is even compared.
+            if sstp_caller_locked(&auth, caller) {
+                return Err("authentication failed".into());
+            }
             let valid = secrets.iter().any(|s| sstp_secret_accepts(s, user, pass));
+            sstp_record_auth_result(&auth, caller, valid);
             if !valid {
                 return Err("authentication failed".into());
             }
@@ -3958,7 +3999,7 @@ where
         {
             if raw.starts_with(b"SSTP_DUPLEX_POST ") {
                 let trailing = raw[hdr_end + 4..].to_vec();
-                return handle_sstp_connection(stream, &trailing, peer_addr, engine).await;
+                return handle_sstp_connection(stream, &trailing, peer_addr, engine, auth).await;
             }
             let head = String::from_utf8_lossy(&raw[..hdr_end]);
             let declared_len = head.lines().find_map(|l| {
@@ -4815,6 +4856,36 @@ mod tests {
         assert!(sstp_secret_accepts(&secret, "budi", "rahasia"));
         assert!(!sstp_secret_accepts(&secret, "budi", ""));
         assert!(!sstp_secret_accepts(&secret, "budi", "salah"));
+    }
+
+    #[test]
+    fn sstp_failed_logins_lock_the_caller_without_locking_management() {
+        let auth = Mutex::new(AuthStore::with_admin_password("admin-pass"));
+        // SSTP is reachable from the internet and PAP guesses were unlimited:
+        // five failures from one caller must lock that caller out, like the
+        // management logins, but under its own key so a shared NAT address
+        // does not also lose WinBox/REST access.
+        for _ in 0..5 {
+            assert!(!sstp_caller_locked(&auth, "203.0.113.7"));
+            sstp_record_auth_result(&auth, "203.0.113.7", false);
+        }
+        assert!(sstp_caller_locked(&auth, "203.0.113.7"));
+        assert!(!sstp_caller_locked(&auth, "203.0.113.8"));
+        assert!(auth.lock().unwrap().is_ip_locked("203.0.113.7").is_none());
+
+        // A success clears the streak, and loopback is never locked.
+        for _ in 0..4 {
+            sstp_record_auth_result(&auth, "203.0.113.9", false);
+        }
+        sstp_record_auth_result(&auth, "203.0.113.9", true);
+        for _ in 0..4 {
+            sstp_record_auth_result(&auth, "203.0.113.9", false);
+        }
+        assert!(!sstp_caller_locked(&auth, "203.0.113.9"));
+        for _ in 0..6 {
+            sstp_record_auth_result(&auth, "127.0.0.1", false);
+        }
+        assert!(!sstp_caller_locked(&auth, "127.0.0.1"));
     }
 
     #[test]
