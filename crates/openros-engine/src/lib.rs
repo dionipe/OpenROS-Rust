@@ -6390,6 +6390,12 @@ impl<B: SystemBackend> Engine<B> {
                                 key: &str,
                                 label: &str,
                                 value: String| {
+                        // Suppressed identity fields (e.g. a QSFP/CMIS
+                        // module this decoder does not read) arrive empty;
+                        // never print a blank `sfp-*` line for them.
+                        if value.is_empty() {
+                            return;
+                        }
                         row.insert(key.into(), value.clone());
                         lines.push(format!("{label}: {value}"));
                     };
@@ -6577,13 +6583,18 @@ impl<B: SystemBackend> Engine<B> {
                                     );
                                 }
                             }
-                            push(
-                                &mut row,
-                                &mut lines,
-                                "eeprom-checksum",
-                                "   eeprom-checksum",
-                                if d.eeprom_checksum_ok { "good" } else { "bad" }.into(),
-                            );
+                            // `None` = no SFF-8472 checksum on this
+                            // module's memory map (QSFP/CMIS); omit the
+                            // line instead of claiming good or bad.
+                            if let Some(ok) = d.eeprom_checksum_ok {
+                                push(
+                                    &mut row,
+                                    &mut lines,
+                                    "eeprom-checksum",
+                                    "   eeprom-checksum",
+                                    if ok { "good" } else { "bad" }.into(),
+                                );
+                            }
                         }
                         Ok(None) => {}
                         Err(e) => {
@@ -18474,7 +18485,7 @@ mod tests {
                 rx_power_dbm: Some(-2.5),
                 rx_loss: Some(false),
                 tx_fault: Some(false),
-                eeprom_checksum_ok: true,
+                eeprom_checksum_ok: Some(true),
                 raw_a0h: vec![0u8; 96],
             },
         );
@@ -18523,6 +18534,60 @@ mod tests {
         assert!(!row.contains_key("sfp-link-length-om2"));
         assert!(!row.contains_key("sfp-link-length-om3"));
         assert!(!row.contains_key("sfp-link-length-copper-active-om4"));
+    }
+
+    #[test]
+    fn ethernet_monitor_qsfp_module_shows_presence_and_type_only() {
+        // A QSFP/CMIS module arrives from the decoder with every identity
+        // and DDM field suppressed (empty/`None`) and no SFF-8472 checksum.
+        // The monitor must show presence + type and nothing else -- no
+        // blank `sfp-*` lines and no invented `eeprom-checksum` verdict.
+        let mut engine = Engine::new(MockBackend::new());
+        engine.backend_mut().set_sfp_diagnostics(
+            "ether1",
+            SfpDiagnostics {
+                module_present: true,
+                sfp_type: "QSFP28/QSFP56".into(),
+                raw_a0h: vec![0x11; 128],
+                ..Default::default()
+            },
+        );
+
+        let out = engine
+            .execute("/interface ethernet monitor ether1", "admin")
+            .unwrap();
+        let row = &out.rows[0];
+        assert_eq!(
+            row.get("sfp-module-present").map(String::as_str),
+            Some("yes")
+        );
+        assert_eq!(
+            row.get("sfp-type").map(String::as_str),
+            Some("QSFP28/QSFP56")
+        );
+        for absent in [
+            "sfp-connector-type",
+            "sfp-encoding",
+            "sfp-vendor-name",
+            "sfp-vendor-part-number",
+            "sfp-vendor-revision",
+            "sfp-vendor-serial",
+            "sfp-manufacturing-date",
+            "sfp-wavelength",
+            "sfp-temperature",
+            "sfp-rx-power",
+            "eeprom-checksum",
+        ] {
+            assert!(
+                !row.contains_key(absent),
+                "{absent} must be absent: {row:?}"
+            );
+            assert!(
+                !out.text.contains(absent),
+                "{absent} must not be printed:\n{}",
+                out.text
+            );
+        }
     }
 
     #[test]

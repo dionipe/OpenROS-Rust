@@ -46,12 +46,13 @@ pub struct SfpDiagnostics {
     /// `sfp-module-present`.
     pub module_present: bool,
     /// SFF-8024 "Identifier" (byte 0), as RouterOS's `sfp-type` enum string
-    /// (e.g. `"SFP/SFP+/SFP28/SFP56"`). Everything this decoder can reach is
-    /// SFF-8472, so the realistic values here are that one and `"unknown"`;
-    /// the QSFP/QSFP+/QSFP28 strings are mapped for completeness (SFF-8024
-    /// assigns those identifier codes too) but have never been exercised
-    /// against a real QSFP module, which uses a different memory map this
-    /// decoder does not read.
+    /// (e.g. `"SFP/SFP+/SFP28/SFP56"`). Only `0x03` (SFP/SFP+/SFP28/SFP56)
+    /// uses the SFF-8472 memory map this decoder reads; QSFP (`0x0C`),
+    /// QSFP+ (`0x0D`), QSFP28/QSFP56 (`0x11`), QSFP-DD (`0x18`) and every
+    /// other identifier use SFF-8636/CMIS or another map, so for those
+    /// modules this type string and `module_present` are the only decoded
+    /// fields -- identity and DDM below stay empty/`None` rather than
+    /// being read from SFF-8472 offsets that mean something else there.
     pub sfp_type: String,
     /// RouterOS's `sfp-connector-type`, SFF-8472 byte 2, SFF-8024 Table 4-3
     /// connector codes -- enum spelling matches RouterOS exactly
@@ -100,15 +101,17 @@ pub struct SfpDiagnostics {
     pub rx_loss: Option<bool>,
     /// RouterOS `sfp-tx-fault`. Same gating as `rx_loss`, on byte 93 bit 5.
     pub tx_fault: Option<bool>,
-    /// `true` when the SFF-8472 base-ID checksum (byte 63 vs. sum of bytes
+    /// Whether the SFF-8472 base-ID checksum (byte 63 vs. sum of bytes
     /// 0..=62) matches. A module that fails this is reporting garbage, not
     /// just "no diagnostics" — callers should say so rather than print
     /// zeros. RouterOS's `eeprom-checksum` (`"good"`/`"bad"`); RouterOS's own
     /// docs note a module with a bad checksum shows no EEPROM information at
     /// all, DDM included, so the decoder suppresses every DDM reading below
-    /// when this is `false` (the identity fields and this flag itself stay
-    /// visible so the module can still be diagnosed).
-    pub eeprom_checksum_ok: bool,
+    /// when this is `Some(false)` (the identity fields and this flag itself
+    /// stay visible so the module can still be diagnosed). `None` for
+    /// non-SFP identifiers: SFF-8636/CMIS modules have no checksum at that
+    /// offset, so neither "good" nor "bad" may be reported for them.
+    pub eeprom_checksum_ok: Option<bool>,
     /// Raw lower-memory (`A0h`) page: RouterOS's `eeprom`, for the CLI's
     /// optional hex-dump output and for anyone who wants fields this
     /// decoder does not surface yet.
@@ -120,9 +123,13 @@ const SFF8472_MIN_LEN: usize = 96;
 /// Decode a module's `A0h` identification page (and, if present, its `A2h`
 /// real-time diagnostics page) into [`SfpDiagnostics`].
 ///
-/// `a0h` must be at least the first 96 bytes of the lower-memory page
-/// (vendor fields through the diagnostic-monitoring-type byte); shorter
-/// buffers are rejected rather than silently decoded as all-zero. `a2h`, if
+/// For an SFP identifier (`0x03`), `a0h` must be at least the first 96
+/// bytes of the lower-memory page (vendor fields through the
+/// diagnostic-monitoring-type byte); shorter buffers are rejected rather
+/// than silently decoded as all-zero. Any other identifier is not
+/// SFF-8472 at all (QSFP/QSFP+/QSFP28/QSFP-DD use SFF-8636/CMIS), so only
+/// byte 0 is read and the result carries presence + type with every
+/// identity/DDM field suppressed. `a2h`, if
 /// given, must be at least 106 bytes of the `A2h` diagnostic page (bytes
 /// 96..=105 hold the five real-time DDM values); the live RX_LOS/TX_FAULT
 /// status byte at offset 110 is optional, and a page that ends before it
@@ -166,6 +173,30 @@ const SFF8472_MIN_LEN: usize = 96;
 /// Tx/Rx power are converted from µW to dBm (`10 * log10(mW)`); RouterOS
 /// itself reports these in dBm, not raw µW.
 pub fn decode_sff8472(a0h: &[u8], a2h: Option<&[u8]>) -> Option<SfpDiagnostics> {
+    // SFF-8024 Table 4-1 identifier. Only 0x03 (SFP/SFP+/SFP28/SFP56) has
+    // the SFF-8472 memory map decoded below. QSFP (0x0C), QSFP+ (0x0D),
+    // QSFP28/QSFP56 (0x11) and QSFP-DD (0x18) -- and any other identifier
+    // -- lay their pages out per SFF-8636/CMIS, where these offsets are
+    // unrelated registers: decoding them anyway would present garbage as
+    // vendor identity and live DDM. Report presence and type only, with
+    // identity/DDM suppressed, until a real SFF-8636/CMIS decoder exists.
+    let sfp_type = match a0h.first()? {
+        0x03 => "SFP/SFP+/SFP28/SFP56",
+        0x0C => "QSFP",
+        0x0D => "QSFP+",
+        0x11 => "QSFP28/QSFP56",
+        0x18 => "QSFPDD",
+        _ => "unknown",
+    }
+    .to_string();
+    if a0h[0] != 0x03 {
+        return Some(SfpDiagnostics {
+            module_present: true,
+            sfp_type,
+            raw_a0h: a0h.to_vec(),
+            ..Default::default()
+        });
+    }
     if a0h.len() < SFF8472_MIN_LEN {
         return None;
     }
@@ -182,21 +213,6 @@ pub fn decode_sff8472(a0h: &[u8], a2h: Option<&[u8]>) -> Option<SfpDiagnostics> 
             })
             .unwrap_or_default()
     };
-
-    // SFF-8024 Table 4-1. Everything this module can actually read is
-    // SFF-8472 (SFP/SFP+/SFP28), so 0x03 is the only value expected in
-    // practice; the QSFP codes are mapped because SFF-8024 assigns them,
-    // not because a QSFP module has been read with this decoder (it uses a
-    // different, CMIS-based memory map this code does not implement).
-    let sfp_type = match a0h[0] {
-        0x03 => "SFP/SFP+/SFP28/SFP56",
-        0x0C => "QSFP",
-        0x0D => "QSFP+",
-        0x11 => "QSFP28/QSFP56",
-        0x18 => "QSFPDD",
-        _ => "unknown",
-    }
-    .to_string();
 
     // SFF-8024 Table 4-3, spelled exactly as RouterOS's own `sfp-connector-type`
     // enum (manual.mikrotik.com/docs/cli-reference/interface/ethernet/monitor).
@@ -368,7 +384,7 @@ pub fn decode_sff8472(a0h: &[u8], a2h: Option<&[u8]>) -> Option<SfpDiagnostics> 
         rx_loss,
         tx_fault,
         rx_power_dbm,
-        eeprom_checksum_ok: checksum_ok,
+        eeprom_checksum_ok: Some(checksum_ok),
         raw_a0h: a0h.to_vec(),
     })
 }
@@ -642,7 +658,11 @@ pub mod live {
             Ok(data) => data,
             Err(_) => return Ok(None),
         };
-        if a0h.len() < 93 || a0h[92] & 0x40 == 0 {
+        // Only an SFP identifier (0x03) has an A2h diagnostics page and a
+        // DDM flag at byte 92; QSFP/QSFP-DD modules answer on the single
+        // 0x50 address with an SFF-8636/CMIS map, so byte 92 there must
+        // not trigger a spurious 0x51 read.
+        if a0h.first() != Some(&0x03) || a0h.len() < 93 || a0h[92] & 0x40 == 0 {
             return Ok(Some((a0h, None)));
         }
         let a2h = read_page(&mut handle, ifname, 0x51, 0, 128).await.ok();
@@ -691,7 +711,11 @@ mod tests {
 
     #[test]
     fn decode_rejects_short_buffer() {
-        assert!(decode_sff8472(&[0u8; 10], None).is_none());
+        // An SFP page truncated below the identity fields, and an empty
+        // read, are both rejected. (A non-SFP identifier needs only byte 0
+        // and decodes to presence + type; see the QSFP/CMIS test below.)
+        assert!(decode_sff8472(&[0x03; 10], None).is_none());
+        assert!(decode_sff8472(&[], None).is_none());
     }
 
     #[test]
@@ -713,7 +737,7 @@ mod tests {
         );
         assert_eq!(d.link_length_om3_m, None);
         assert_eq!(d.link_length_copper_active_om4_m, None);
-        assert!(d.eeprom_checksum_ok);
+        assert_eq!(d.eeprom_checksum_ok, Some(true));
         assert!(d.ddm_supported, "byte 92 bit 6 was set in the fixture");
         // DDM flagged as supported, but no A2h page was given -> no readings.
         assert_eq!(d.temperature_c, None);
@@ -736,7 +760,9 @@ mod tests {
         a0h[63] = checksum;
         let d = decode_sff8472(&a0h, None).expect("decodes");
         assert_eq!(d.sfp_type, "unknown");
-        assert_eq!(d.connector_type, "copper-pigtail");
+        // A non-SFP identifier is not SFF-8472, so byte 2 must not be
+        // decoded as a connector type at all.
+        assert_eq!(d.connector_type, "");
     }
 
     #[test]
@@ -791,7 +817,7 @@ mod tests {
         let mut bad = fixture_a0h();
         bad[63] ^= 0xFF;
         let d = decode_sff8472(&bad, None).expect("still decodes");
-        assert!(!d.eeprom_checksum_ok);
+        assert_eq!(d.eeprom_checksum_ok, Some(false));
     }
 
     #[test]
@@ -828,7 +854,7 @@ mod tests {
         let mut bad = fixture_a0h();
         bad[63] ^= 0xFF;
         let d = decode_sff8472(&bad, Some(&fixture_a2h())).expect("still decodes");
-        assert!(!d.eeprom_checksum_ok);
+        assert_eq!(d.eeprom_checksum_ok, Some(false));
         assert_eq!(d.temperature_c, None);
         assert_eq!(d.supply_voltage_v, None);
         assert_eq!(d.tx_bias_ma, None);
@@ -906,6 +932,69 @@ mod tests {
         let d = decode_sff8472(&a0h, Some(&a2h)).expect("decodes");
         assert_eq!(d.tx_bias_ma, Some(0.0));
         assert_eq!(d.rx_power_dbm, None);
+    }
+
+    #[test]
+    fn decode_non_sfp_identifier_never_uses_sff8472_offsets() {
+        // QSFP (0x0C), QSFP+ (0x0D), QSFP28/QSFP56 (0x11) and QSFP-DD
+        // (0x18) use the SFF-8636/CMIS memory maps, not SFF-8472: byte 20
+        // is not a vendor name there, byte 92 is not a DDM flag, and there
+        // is no A2h page at all. The fixture below is a fully populated
+        // SFF-8472 page with only the identifier swapped (and the base-ID
+        // checksum recomputed), so every identity/DDM field the old code
+        // reported for these modules was decoded from offsets that mean
+        // something else entirely. Only presence and the SFF-8024 type
+        // string may survive; everything else must be suppressed rather
+        // than presented as a real reading.
+        for (identifier, expected_type) in [
+            (0x0C, "QSFP"),
+            (0x0D, "QSFP+"),
+            (0x11, "QSFP28/QSFP56"),
+            (0x18, "QSFPDD"),
+            (0x00, "unknown"),
+        ] {
+            let mut a0h = fixture_a0h();
+            a0h[0] = identifier;
+            let checksum = a0h[..63].iter().fold(0u8, |acc, x| acc.wrapping_add(*x));
+            a0h[63] = checksum;
+
+            let d = decode_sff8472(&a0h, Some(&fixture_a2h())).expect("decodes");
+            assert!(d.module_present, "identifier {identifier:#04x}");
+            assert_eq!(d.sfp_type, expected_type, "identifier {identifier:#04x}");
+            assert_eq!(d.connector_type, "", "identifier {identifier:#04x}");
+            assert_eq!(d.encoding, "", "identifier {identifier:#04x}");
+            assert_eq!(d.vendor_name, "", "identifier {identifier:#04x}");
+            assert_eq!(d.vendor_part_number, "", "identifier {identifier:#04x}");
+            assert_eq!(d.vendor_revision, "", "identifier {identifier:#04x}");
+            assert_eq!(d.vendor_serial, "", "identifier {identifier:#04x}");
+            assert_eq!(d.manufacturing_date, "", "identifier {identifier:#04x}");
+            assert_eq!(d.wavelength_nm, None, "identifier {identifier:#04x}");
+            assert_eq!(d.link_length_sm_km, None, "identifier {identifier:#04x}");
+            assert_eq!(d.link_length_om1_m, None, "identifier {identifier:#04x}");
+            assert_eq!(d.link_length_om2_m, None, "identifier {identifier:#04x}");
+            assert_eq!(d.link_length_om3_m, None, "identifier {identifier:#04x}");
+            assert_eq!(
+                d.link_length_copper_active_om4_m, None,
+                "identifier {identifier:#04x}"
+            );
+            assert!(!d.ddm_supported, "identifier {identifier:#04x}");
+            assert_eq!(d.temperature_c, None, "identifier {identifier:#04x}");
+            assert_eq!(d.supply_voltage_v, None, "identifier {identifier:#04x}");
+            assert_eq!(d.tx_bias_ma, None, "identifier {identifier:#04x}");
+            assert_eq!(d.tx_power_dbm, None, "identifier {identifier:#04x}");
+            assert_eq!(d.rx_power_dbm, None, "identifier {identifier:#04x}");
+            assert_eq!(d.rx_loss, None, "identifier {identifier:#04x}");
+            assert_eq!(d.tx_fault, None, "identifier {identifier:#04x}");
+            assert_eq!(d.raw_a0h, a0h, "identifier {identifier:#04x}");
+            // No SFF-8472 base-ID checksum exists at byte 63 on these
+            // maps, so neither "good" nor "bad" may be reported.
+            assert_eq!(d.eeprom_checksum_ok, None, "identifier {identifier:#04x}");
+        }
+
+        // Presence + type need only the identifier byte.
+        let d = decode_sff8472(&[0x11], None).expect("identifier-only decodes");
+        assert!(d.module_present);
+        assert_eq!(d.sfp_type, "QSFP28/QSFP56");
     }
 
     #[test]
