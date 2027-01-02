@@ -2968,6 +2968,16 @@ pub mod native {
         fn remove_address_list(&mut self, id_or_index: &str) -> Result<(), String> {
             self.shadow.remove_address_list(id_or_index)
         }
+        fn set_address_list(
+            &mut self,
+            id_or_index: &str,
+            list: Option<String>,
+            address: Option<String>,
+            comment: Option<String>,
+        ) -> Result<(), String> {
+            self.shadow
+                .set_address_list(id_or_index, list, address, comment)
+        }
         fn set_address_list_disabled(
             &mut self,
             id_or_index: &str,

@@ -1357,6 +1357,14 @@ pub trait SystemBackend: Send {
         comment: String,
     ) -> Result<String, String>;
     fn remove_address_list(&mut self, id_or_index: &str) -> Result<(), String>;
+    /// Update an address-list entry in place, keeping its `.id` and position in the table.
+    fn set_address_list(
+        &mut self,
+        id_or_index: &str,
+        list: Option<String>,
+        address: Option<String>,
+        comment: Option<String>,
+    ) -> Result<(), String>;
     fn set_address_list_disabled(
         &mut self,
         id_or_index: &str,
@@ -1904,6 +1912,15 @@ impl SystemBackend for Box<dyn SystemBackend> {
     }
     fn remove_address_list(&mut self, id_or_index: &str) -> Result<(), String> {
         (**self).remove_address_list(id_or_index)
+    }
+    fn set_address_list(
+        &mut self,
+        id_or_index: &str,
+        list: Option<String>,
+        address: Option<String>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_address_list(id_or_index, list, address, comment)
     }
     fn set_address_list_disabled(
         &mut self,
@@ -4199,6 +4216,35 @@ impl SystemBackend for MockBackend {
     fn remove_address_list(&mut self, id_or_index: &str) -> Result<(), String> {
         let idx = Self::resolve_index(&self.address_lists, id_or_index, |a| &a.id)?;
         self.address_lists.remove(idx);
+        Ok(())
+    }
+
+    fn set_address_list(
+        &mut self,
+        id_or_index: &str,
+        list: Option<String>,
+        address: Option<String>,
+        comment: Option<String>,
+    ) -> Result<(), String> {
+        let idx = Self::resolve_index(&self.address_lists, id_or_index, |a| &a.id)?;
+        // Validate before touching the record so a rejected edit leaves the entry untouched,
+        // matching the checks add_address_list applies.
+        if list.as_ref().is_some_and(|l| l.trim().is_empty()) {
+            return Err("address-list name cannot be empty".into());
+        }
+        if address.as_ref().is_some_and(|a| a.trim().is_empty()) {
+            return Err("address-list entry address cannot be empty".into());
+        }
+        let rec = &mut self.address_lists[idx];
+        if let Some(l) = list {
+            rec.list = l;
+        }
+        if let Some(a) = address {
+            rec.address = a;
+        }
+        if let Some(c) = comment {
+            rec.comment = c;
+        }
         Ok(())
     }
 

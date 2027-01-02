@@ -8422,21 +8422,25 @@ impl<B: SystemBackend> Engine<B> {
                         .find(|(idx, e)| e.id == t || idx.to_string() == t)
                         .map(|(_, e)| e.clone())
                         .ok_or_else(|| format!("address-list item '{t}' not found"))?;
-                    let new_list = kv.get("list").cloned().unwrap_or(cur.list);
-                    let new_addr = kv.get("address").cloned().unwrap_or(cur.address);
-                    let new_comment = kv.get("comment").cloned().unwrap_or(cur.comment);
+                    // OR-57: Edit the entry in place. Removing and re-adding it changed the
+                    // `.id` and moved the row to the end of the table, so WinBox and REST lost
+                    // track of the row they had just edited.
                     let new_disabled = match kv.get("disabled") {
-                        Some(v) => {
-                            Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))?
-                        }
-                        None => cur.disabled,
+                        Some(v) => Some(
+                            Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'"))?,
+                        ),
+                        None => None,
                     };
-                    self.backend.remove_address_list(&cur.id)?;
-                    let new_id = self
-                        .backend
-                        .add_address_list(new_list, new_addr, new_comment)?;
-                    if new_disabled {
-                        self.backend.set_address_list_disabled(&new_id, true)?;
+                    self.backend.set_address_list(
+                        &cur.id,
+                        kv.get("list").cloned(),
+                        kv.get("address").cloned(),
+                        kv.get("comment").cloned(),
+                    )?;
+                    if let Some(dis) = new_disabled
+                        && dis != cur.disabled
+                    {
+                        self.backend.set_address_list_disabled(&cur.id, dis)?;
                     }
                 }
                 Ok(CommandOutput::empty())
@@ -21043,6 +21047,88 @@ mod tests {
                 .is_err()
         );
         assert_eq!(engine.backend().list_firewall_rules("filter").len(), 1);
+    }
+
+    #[test]
+    fn address_list_set_keeps_the_id_and_row_order() {
+        let mut engine = Engine::new(MockBackend::new());
+        for (list, addr) in [
+            ("alpha", "10.60.0.1"),
+            ("bravo", "10.60.0.2"),
+            ("charlie", "10.60.0.3"),
+        ] {
+            engine
+                .execute(
+                    &format!("/ip firewall address-list add list={list} address={addr}"),
+                    "admin",
+                )
+                .unwrap();
+        }
+        let before = engine.backend().list_address_lists();
+        let first_id = before[0].id.clone();
+        assert_eq!(
+            before.iter().map(|e| e.list.as_str()).collect::<Vec<_>>(),
+            ["alpha", "bravo", "charlie"]
+        );
+
+        // Editing the first row must not renumber it or move it to the end.
+        engine
+            .execute(
+                &format!("/ip firewall address-list set {first_id} comment=touched"),
+                "admin",
+            )
+            .unwrap();
+        let after = engine.backend().list_address_lists();
+        assert_eq!(
+            after.iter().map(|e| e.list.as_str()).collect::<Vec<_>>(),
+            ["alpha", "bravo", "charlie"],
+            "editing a row must not reorder the table"
+        );
+        assert_eq!(after[0].id, first_id, "editing a row must keep its .id");
+        assert_eq!(after[0].comment, "touched");
+        assert_eq!(after[0].address, "10.60.0.1");
+
+        // The id WinBox still holds stays valid for the next edit and the remove.
+        engine
+            .execute(
+                &format!("/ip firewall address-list set {first_id} address=10.60.0.9 disabled=yes"),
+                "admin",
+            )
+            .unwrap();
+        let after = engine.backend().list_address_lists();
+        assert_eq!(after[0].id, first_id);
+        assert_eq!(after[0].address, "10.60.0.9");
+        assert!(after[0].disabled);
+        assert_eq!(
+            after[0].comment, "touched",
+            "untouched fields stay as they were"
+        );
+
+        engine
+            .execute(
+                &format!("/ip firewall address-list remove {first_id}"),
+                "admin",
+            )
+            .unwrap();
+        let after = engine.backend().list_address_lists();
+        assert_eq!(
+            after.iter().map(|e| e.list.as_str()).collect::<Vec<_>>(),
+            ["bravo", "charlie"]
+        );
+
+        // A rejected edit leaves the entry untouched.
+        let bravo_id = after[0].id.clone();
+        assert!(
+            engine
+                .execute(
+                    &format!("/ip firewall address-list set {bravo_id} address=\"\""),
+                    "admin"
+                )
+                .is_err()
+        );
+        let after = engine.backend().list_address_lists();
+        assert_eq!(after[0].id, bravo_id);
+        assert_eq!(after[0].address, "10.60.0.2");
     }
 
     #[test]
