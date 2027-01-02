@@ -1504,7 +1504,16 @@ pub const MENUS: &[MenuSpec] = &[
     MenuSpec {
         path: "ip/route",
         singleton: false,
-        columns: &["dst-address", "gateway", "distance", "disabled", "comment"],
+        columns: &[
+            "dst-address",
+            "gateway",
+            "distance",
+            "scope",
+            "target-scope",
+            "check-gateway",
+            "disabled",
+            "comment",
+        ],
         verbs: &[
             "print", "add", "set", "remove", "enable", "disable", "comment", "find", "export",
         ],

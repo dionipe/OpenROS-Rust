@@ -94,6 +94,30 @@ pub struct RouteRecord {
     pub protocol: String,
     pub disabled: bool,
     pub comment: String,
+    /// RouterOS route scope: how far this route may be used to resolve
+    /// another route's gateway (connected=10, static default=30).
+    #[serde(default = "default_route_scope")]
+    pub scope: u8,
+    /// RouterOS target-scope: the largest scope a route resolving this
+    /// route's gateway may have.
+    #[serde(default = "default_route_target_scope")]
+    pub target_scope: u8,
+    /// RouterOS check-gateway: "", "ping" or "arp". A failing check makes
+    /// the route inactive without deleting its configuration.
+    #[serde(default)]
+    pub check_gateway: String,
+    /// Runtime state: false while check-gateway fails or the gateway does
+    /// not resolve. Recomputed by the daemon; persisted value is a hint.
+    #[serde(default = "default_true")]
+    pub active: bool,
+}
+
+pub fn default_route_scope() -> u8 {
+    30
+}
+
+pub fn default_route_target_scope() -> u8 {
+    10
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1206,6 +1230,41 @@ pub trait SystemBackend: Send {
     ) -> Result<(), String>;
     fn remove_route(&mut self, id_or_index: &str) -> Result<(), String>;
     fn set_route_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String>;
+    /// add_route with RouterOS scope/target-scope/check-gateway.
+    #[allow(clippy::too_many_arguments)]
+    fn add_route_ext(
+        &mut self,
+        dst: String,
+        gateway: String,
+        distance: u8,
+        comment: String,
+        scope: u8,
+        target_scope: u8,
+        check_gateway: String,
+    ) -> Result<String, String> {
+        let _ = (scope, target_scope, check_gateway);
+        self.add_route(dst, gateway, distance, comment)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn set_route_ext(
+        &mut self,
+        id_or_index: &str,
+        dst: Option<String>,
+        gateway: Option<String>,
+        distance: Option<u8>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+        scope: Option<u8>,
+        target_scope: Option<u8>,
+        check_gateway: Option<String>,
+    ) -> Result<(), String> {
+        let _ = (scope, target_scope, check_gateway);
+        self.set_route(id_or_index, dst, gateway, distance, disabled, comment)
+    }
+    /// Mark a route active/inactive (check-gateway result) and re-render.
+    fn set_route_active(&mut self, _id_or_index: &str, _active: bool) -> Result<(), String> {
+        Ok(())
+    }
 
     fn list_ipv6_addresses(&self) -> Vec<Ipv6AddressRecord>;
     fn add_ipv6_address(
@@ -1665,6 +1724,55 @@ impl SystemBackend for Box<dyn SystemBackend> {
     }
     fn set_route_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String> {
         (**self).set_route_disabled(id_or_index, disabled)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn add_route_ext(
+        &mut self,
+        dst: String,
+        gateway: String,
+        distance: u8,
+        comment: String,
+        scope: u8,
+        target_scope: u8,
+        check_gateway: String,
+    ) -> Result<String, String> {
+        (**self).add_route_ext(
+            dst,
+            gateway,
+            distance,
+            comment,
+            scope,
+            target_scope,
+            check_gateway,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn set_route_ext(
+        &mut self,
+        id_or_index: &str,
+        dst: Option<String>,
+        gateway: Option<String>,
+        distance: Option<u8>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+        scope: Option<u8>,
+        target_scope: Option<u8>,
+        check_gateway: Option<String>,
+    ) -> Result<(), String> {
+        (**self).set_route_ext(
+            id_or_index,
+            dst,
+            gateway,
+            distance,
+            disabled,
+            comment,
+            scope,
+            target_scope,
+            check_gateway,
+        )
+    }
+    fn set_route_active(&mut self, id_or_index: &str, active: bool) -> Result<(), String> {
+        (**self).set_route_active(id_or_index, active)
     }
     fn list_ipv6_addresses(&self) -> Vec<Ipv6AddressRecord> {
         (**self).list_ipv6_addresses()
@@ -3600,6 +3708,28 @@ impl SystemBackend for MockBackend {
         distance: u8,
         comment: String,
     ) -> Result<String, String> {
+        self.add_route_ext(
+            dst,
+            gateway,
+            distance,
+            comment,
+            default_route_scope(),
+            default_route_target_scope(),
+            String::new(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_route_ext(
+        &mut self,
+        dst: String,
+        gateway: String,
+        distance: u8,
+        comment: String,
+        scope: u8,
+        target_scope: u8,
+        check_gateway: String,
+    ) -> Result<String, String> {
         if openros_model::Value::parse_cidr(&dst).is_none() {
             return Err(format!("invalid dst-address '{dst}'"));
         }
@@ -3616,6 +3746,10 @@ impl SystemBackend for MockBackend {
             protocol: String::new(),
             disabled: false,
             comment,
+            scope,
+            target_scope,
+            check_gateway,
+            active: true,
         });
         Ok(id)
     }
@@ -3661,6 +3795,41 @@ impl SystemBackend for MockBackend {
     fn set_route_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String> {
         let idx = Self::resolve_index(&self.routes, id_or_index, |r| &r.id)?;
         self.routes[idx].disabled = disabled;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_route_ext(
+        &mut self,
+        id_or_index: &str,
+        dst: Option<String>,
+        gateway: Option<String>,
+        distance: Option<u8>,
+        disabled: Option<bool>,
+        comment: Option<String>,
+        scope: Option<u8>,
+        target_scope: Option<u8>,
+        check_gateway: Option<String>,
+    ) -> Result<(), String> {
+        self.set_route(id_or_index, dst, gateway, distance, disabled, comment)?;
+        let idx =
+            Self::resolve_index_or_name(&self.routes, id_or_index, |r| &r.id, |r| &r.dst_address)?;
+        if let Some(v) = scope {
+            self.routes[idx].scope = v;
+        }
+        if let Some(v) = target_scope {
+            self.routes[idx].target_scope = v;
+        }
+        if let Some(v) = check_gateway {
+            self.routes[idx].check_gateway = v;
+            self.routes[idx].active = true;
+        }
+        Ok(())
+    }
+
+    fn set_route_active(&mut self, id_or_index: &str, active: bool) -> Result<(), String> {
+        let idx = Self::resolve_index(&self.routes, id_or_index, |r| &r.id)?;
+        self.routes[idx].active = active;
         Ok(())
     }
 

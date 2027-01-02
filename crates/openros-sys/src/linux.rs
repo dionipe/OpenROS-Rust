@@ -253,25 +253,160 @@ pub(crate) fn classify_route_protocol(proto: u8) -> (&'static str, bool) {
     }
 }
 
-/// `true` if some *other* active (non-disabled) route already claims the same
-/// `(dst_address, distance)` pair as the one about to be created/edited. `exclude_id`, when
-/// set, is the id of the route being edited (via `set`), so it never collides with itself.
-/// Shared by `add_route` and `set_route` so both enforce the same RouterOS-style invariant:
-/// two active routes may never silently overwrite each other in the Linux FIB by sharing a
-/// destination and metric.
+/// `true` if some *other* active (non-disabled) route already claims the exact
+/// `(dst_address, distance, gateway)` triple. Same dst+distance with a
+/// *different* gateway is ECMP (RouterOS installs both legs and hashes new
+/// connections over them), so it must not collide; an exact duplicate would
+/// be a useless second copy of one leg. `exclude_id` is the route being
+/// edited via `set`, so it never collides with itself.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn route_collides(
     routes: &[crate::RouteRecord],
     exclude_id: Option<&str>,
     dst: &str,
     distance: u8,
+    gateway: &str,
 ) -> bool {
     routes.iter().any(|r| {
         Some(r.id.as_str()) != exclude_id
             && !r.disabled
             && r.dst_address == dst
             && r.distance == distance
+            && r.gateway == gateway
     })
+}
+
+/// One kernel next hop after recursive gateway resolution.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedHop {
+    pub gateway: Option<std::net::Ipv4Addr>,
+    pub interface: String,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn ipv4_in_cidr(ip: std::net::Ipv4Addr, cidr: &str) -> Option<u8> {
+    let (std::net::IpAddr::V4(net), prefix) = openros_model::Value::parse_cidr(cidr)? else {
+        return None;
+    };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - prefix)
+    };
+    (u32::from(ip) & mask == u32::from(net) & mask).then_some(prefix)
+}
+
+/// Resolve a route's gateway to an on-link next hop, RouterOS style: a
+/// gateway on a connected subnet resolves directly; any other gateway is
+/// resolved through the best covering route whose scope is at most this
+/// route's target-scope (longest prefix, then lowest distance/scope),
+/// recursively. Returns None when nothing resolves it -- the route is then
+/// inactive, never a raw netlink error.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn resolve_route_gateway(
+    routes: &[crate::RouteRecord],
+    addresses: &[crate::IpAddressRecord],
+    route: &crate::RouteRecord,
+) -> Option<ResolvedHop> {
+    fn inner(
+        routes: &[crate::RouteRecord],
+        addresses: &[crate::IpAddressRecord],
+        route: &crate::RouteRecord,
+        visited: &mut Vec<String>,
+    ) -> Option<ResolvedHop> {
+        if visited.len() > 8 || visited.contains(&route.id) {
+            return None;
+        }
+        visited.push(route.id.clone());
+        let (gw_ip, gw_iface) = parse_ipv4_gateway(&route.gateway).ok()?;
+        let Some(gw_ip) = gw_ip else {
+            // Bare interface gateway: on-link by definition.
+            return gw_iface.map(|iface| ResolvedHop {
+                gateway: None,
+                interface: iface.to_string(),
+            });
+        };
+        if let Some(iface) = gw_iface {
+            return Some(ResolvedHop {
+                gateway: Some(gw_ip),
+                interface: iface.to_string(),
+            });
+        }
+        for a in addresses.iter().filter(|a| !a.disabled) {
+            if ipv4_in_cidr(gw_ip, &a.address).is_some() {
+                return Some(ResolvedHop {
+                    gateway: Some(gw_ip),
+                    interface: a.interface.clone(),
+                });
+            }
+        }
+        let mut candidates: Vec<(u8, u8, u8, &crate::RouteRecord)> = routes
+            .iter()
+            .filter(|r| {
+                !r.disabled
+                    && r.active
+                    && !r.blackhole
+                    && r.id != route.id
+                    && r.scope <= route.target_scope
+            })
+            .filter_map(|r| {
+                ipv4_in_cidr(gw_ip, &r.dst_address).map(|prefix| (prefix, r.distance, r.scope, r))
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+                .then(a.3.id.cmp(&b.3.id))
+        });
+        let (_, _, _, via) = candidates.first()?;
+        inner(routes, addresses, via, visited)
+    }
+    inner(routes, addresses, route, &mut Vec::new())
+}
+
+/// A kernel route to install: one (dst, distance) group with every resolved
+/// ECMP leg. Legs that are disabled, check-gateway-down or unresolved are
+/// omitted; a group with no legs installs nothing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedRoute {
+    pub dst_address: String,
+    pub distance: u8,
+    pub blackhole: bool,
+    pub hops: Vec<ResolvedHop>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn plan_kernel_routes(
+    routes: &[crate::RouteRecord],
+    addresses: &[crate::IpAddressRecord],
+) -> Vec<PlannedRoute> {
+    let mut groups: std::collections::BTreeMap<(String, u8), PlannedRoute> =
+        std::collections::BTreeMap::new();
+    for r in routes.iter().filter(|r| !r.disabled && !r.dynamic) {
+        let entry = groups
+            .entry((r.dst_address.clone(), r.distance))
+            .or_insert_with(|| PlannedRoute {
+                dst_address: r.dst_address.clone(),
+                distance: r.distance,
+                blackhole: r.blackhole,
+                hops: Vec::new(),
+            });
+        if r.blackhole || !r.active {
+            continue;
+        }
+        if let Some(hop) = resolve_route_gateway(routes, addresses, r)
+            && !entry.hops.contains(&hop)
+        {
+            entry.hops.push(hop);
+        }
+    }
+    groups
+        .into_values()
+        .filter(|g| g.blackhole || !g.hops.is_empty())
+        .collect()
 }
 
 /// Merge saved IPv4 address records with the addresses currently present in the kernel.
@@ -424,7 +559,7 @@ fn dhcp_clients_for_restore(snap: &crate::StateSnapshot) -> Vec<crate::DhcpClien
 
 #[cfg(target_os = "linux")]
 pub mod native {
-    use super::{parse_ipv4_gateway, parse_ipv6_gateway, route_collides};
+    use super::{parse_ipv6_gateway, route_collides};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr};
@@ -437,7 +572,7 @@ pub mod native {
         InfoData, InfoKind, InfoVrf, LinkAttribute, LinkFlag, LinkInfo,
     };
     use netlink_packet_route::neighbour::{NeighbourAttribute, NeighbourState};
-    use netlink_packet_route::route::{RouteAddress, RouteAttribute};
+    use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteNextHop, RouteProtocol};
     use rtnetlink::{Handle, IpVersion, new_connection};
     use tokio::runtime::Runtime;
 
@@ -490,6 +625,9 @@ pub mod native {
             ("/proc/sys/net/bridge/bridge-nf-call-iptables", "0\n"),
             ("/proc/sys/net/bridge/bridge-nf-call-ip6tables", "0\n"),
             ("/proc/sys/net/bridge/bridge-nf-filter-vlan-tagged", "0\n"),
+            // ECMP: hash on L4 ports too, like RouterOS per-connection ECMP,
+            // so new connections to one destination spread over the legs.
+            ("/proc/sys/net/ipv4/fib_multipath_hash_policy", "1\n"),
         ];
         for (path, val) in sysctls {
             if Path::new(path).exists() {
@@ -952,6 +1090,7 @@ pub mod native {
                     let mut gateway = String::new();
                     let mut oif_name = String::new();
                     let mut priority: u32 = 1;
+                    let mut legs: Vec<(String, String)> = Vec::new();
                     for attr in &msg.attributes {
                         match attr {
                             RouteAttribute::Destination(RouteAddress::Inet(ip)) => dst_ip = *ip,
@@ -964,6 +1103,21 @@ pub mod native {
                                 }
                             }
                             RouteAttribute::Priority(p) => priority = *p,
+                            RouteAttribute::MultiPath(hops) => {
+                                for hop in hops {
+                                    let mut gw = String::new();
+                                    for ha in &hop.attributes {
+                                        if let RouteAttribute::Gateway(RouteAddress::Inet(g)) = ha {
+                                            gw = g.to_string();
+                                        }
+                                    }
+                                    let iface = ifaces
+                                        .get(&hop.interface_index)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    legs.push((gw, iface));
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -976,24 +1130,35 @@ pub mod native {
                     // Blackhole routes (e.g. RTBH installed by BIRD) have no gateway or interface.
                     let blackhole =
                         msg.header.kind == netlink_packet_route::route::RouteType::BlackHole;
-                    if blackhole {
-                        gateway = "blackhole".to_string();
-                    } else if gateway.is_empty() && !oif_name.is_empty() {
-                        gateway = oif_name.clone();
+                    if legs.is_empty() {
+                        legs.push((gateway, oif_name));
                     }
-                    out.push(RouteRecord {
-                        id: format!("*K{idx:X}"),
-                        dst_address: dst,
-                        gateway,
-                        interface: oif_name,
-                        distance: priority.min(255) as u8,
-                        blackhole,
-                        dynamic,
-                        protocol: protocol.to_string(),
-                        disabled: false,
-                        comment: String::new(),
-                    });
-                    idx += 1;
+                    for (gateway, oif_name) in legs {
+                        let gateway = if blackhole {
+                            "blackhole".to_string()
+                        } else if gateway.is_empty() {
+                            oif_name.clone()
+                        } else {
+                            gateway
+                        };
+                        out.push(RouteRecord {
+                            id: format!("*K{idx:X}"),
+                            dst_address: dst.clone(),
+                            gateway,
+                            interface: oif_name,
+                            distance: priority.min(255) as u8,
+                            blackhole,
+                            dynamic,
+                            protocol: protocol.to_string(),
+                            disabled: false,
+                            comment: String::new(),
+                            scope: crate::default_route_scope(),
+                            target_scope: crate::default_route_target_scope(),
+                            check_gateway: String::new(),
+                            active: true,
+                        });
+                        idx += 1;
+                    }
                 }
                 Ok(out)
             })
@@ -1072,63 +1237,107 @@ pub mod native {
             })
         }
 
-        fn add_kernel_route_v4(
-            &self,
-            dst: &str,
-            gateway: &str,
-            distance: u8,
-        ) -> Result<(), String> {
+        /// Re-render one (dst, distance) group into the kernel: delete the
+        /// static/boot kernel route for the group, then install the planned
+        /// route -- a single next hop, an RTA_MULTIPATH ECMP route when
+        /// several legs resolve, or nothing when no leg is active/resolved
+        /// (RouterOS inactive route). DHCP/BGP/connected routes (other
+        /// protocols) are never touched.
+        fn render_route_group(&self, dst: &str, distance: u8) -> Result<(), String> {
+            let routes = self.shadow.list_routes();
+            let addresses = self.shadow.list_addresses();
+            let planned = super::plan_kernel_routes(&routes, &addresses)
+                .into_iter()
+                .find(|g| g.dst_address == dst && g.distance == distance);
             let (IpAddr::V4(dst_ip), prefix) = openros_model::Value::parse_cidr(dst)
                 .ok_or_else(|| format!("invalid IPv4 dst-address '{dst}'"))?
             else {
                 return Err(format!("expected IPv4 dst-address, got '{dst}'"));
             };
-            let handle = self.handle.clone();
-            // [E-01] Install RTN_BLACKHOLE route natively via Netlink
-            if gateway.eq_ignore_ascii_case("blackhole") {
-                return self.run_nl(async move {
-                    let mut req = handle
-                        .route()
-                        .add()
-                        .v4()
-                        .destination_prefix(dst_ip, prefix)
-                        .replace();
-                    req.message_mut().header.kind =
-                        netlink_packet_route::route::RouteType::BlackHole;
-                    if distance > 0 {
-                        req.message_mut()
-                            .attributes
-                            .push(RouteAttribute::Priority(distance as u32));
-                    }
-                    req.execute()
-                        .await
-                        .map_err(|e| format!("netlink blackhole route add failed: {e}"))
-                });
+            // Resolve hop interface names to ifindexes before going async.
+            let mut hops: Vec<(Option<Ipv4Addr>, u32)> = Vec::new();
+            if let Some(plan) = &planned {
+                for hop in &plan.hops {
+                    let oif = self.find_ifindex(&hop.interface).map_err(|_| {
+                        format!("gateway interface '{}' does not exist", hop.interface)
+                    })?;
+                    hops.push((hop.gateway, oif));
+                }
             }
-            // gateway=<address>, gateway=<address>%<interface>, or a bare
-            // interface name (e.g. gateway=ether1)
-            let (gw_ip, gw_iface) = parse_ipv4_gateway(gateway)?;
-            let oif = match gw_iface {
-                Some(name) => Some(self.find_ifindex(name)?),
-                None => None,
-            };
+            let blackhole = planned.as_ref().is_some_and(|g| g.blackhole);
+            let handle = self.handle.clone();
             self.run_nl(async move {
+                // Delete the previous static/boot route for this group.
+                let mut existing = handle.route().get(IpVersion::V4).execute();
+                let mut stale = Vec::new();
+                while let Ok(Some(msg)) = existing.try_next().await {
+                    if msg.header.table != 254
+                        || msg.header.destination_prefix_length != prefix
+                        || !matches!(
+                            msg.header.protocol,
+                            RouteProtocol::Static | RouteProtocol::Boot | RouteProtocol::Unspec
+                        )
+                    {
+                        continue;
+                    }
+                    let dst_match = prefix == 0
+                        || msg.attributes.iter().any(|a| {
+                            matches!(a, RouteAttribute::Destination(RouteAddress::Inet(ip)) if *ip == dst_ip)
+                        });
+                    let prio = msg
+                        .attributes
+                        .iter()
+                        .find_map(|a| match a {
+                            RouteAttribute::Priority(p) => Some(*p),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    if dst_match && prio == u32::from(distance) {
+                        stale.push(msg);
+                    }
+                }
+                for msg in stale {
+                    let _ = handle.route().del(msg).execute().await;
+                }
+                if planned.is_none() {
+                    return Ok::<(), String>(());
+                }
                 let mut req = handle
                     .route()
                     .add()
                     .v4()
                     .destination_prefix(dst_ip, prefix)
                     .replace();
-                if let Some(gw_ip) = gw_ip {
-                    req = req.gateway(gw_ip);
-                }
-                if let Some(oif) = oif {
+                if blackhole {
+                    req.message_mut().header.kind =
+                        netlink_packet_route::route::RouteType::BlackHole;
+                } else if hops.len() == 1 {
+                    let (gw, oif) = hops[0];
+                    if let Some(gw) = gw {
+                        req = req.gateway(gw);
+                    }
                     req = req.output_interface(oif);
+                } else {
+                    let next_hops = hops
+                        .iter()
+                        .map(|(gw, oif)| {
+                            let mut hop = RouteNextHop::default();
+                            hop.interface_index = *oif;
+                            if let Some(gw) = gw {
+                                hop.attributes
+                                    .push(RouteAttribute::Gateway(RouteAddress::Inet(*gw)));
+                            }
+                            hop
+                        })
+                        .collect();
+                    req.message_mut()
+                        .attributes
+                        .push(RouteAttribute::MultiPath(next_hops));
                 }
                 if distance > 0 {
                     req.message_mut()
                         .attributes
-                        .push(RouteAttribute::Priority(distance as u32));
+                        .push(RouteAttribute::Priority(u32::from(distance)));
                 }
                 req.execute()
                     .await
@@ -1136,56 +1345,19 @@ pub mod native {
             })
         }
 
-        fn del_kernel_route_v4(&self, dst: &str, gateway: &str) {
-            let Some((IpAddr::V4(dst_ip), prefix)) = openros_model::Value::parse_cidr(dst) else {
-                return;
-            };
-            let is_blackhole = gateway.eq_ignore_ascii_case("blackhole");
-            let (gw_ip, gw_oif) = match parse_ipv4_gateway(gateway) {
-                Ok((ip, Some(name))) => {
-                    let oif = self
-                        .ifindex_map()
-                        .into_iter()
-                        .find(|(_, n)| n == name)
-                        .map(|(idx, _)| idx);
-                    (ip, oif)
+        /// Re-render every configured route group (boot/restore/replay and
+        /// after address changes that may resolve recursive gateways).
+        fn render_all_route_groups(&self) {
+            let mut groups: std::collections::BTreeSet<(String, u8)> =
+                std::collections::BTreeSet::new();
+            for r in self.shadow.list_routes() {
+                if !r.dynamic {
+                    groups.insert((r.dst_address, r.distance));
                 }
-                Ok((ip, None)) => (ip, None),
-                Err(_) => (None, None),
-            };
-            let handle = self.handle.clone();
-            self.run_nl(async move {
-                let mut routes = handle.route().get(IpVersion::V4).execute();
-                while let Ok(Some(msg)) = routes.try_next().await {
-                    if msg.header.table != 254 || msg.header.destination_prefix_length != prefix {
-                        continue;
-                    }
-                    let dst_match = prefix == 0
-                        || msg.attributes.iter().any(|a| {
-                            matches!(a, RouteAttribute::Destination(RouteAddress::Inet(ip)) if *ip == dst_ip)
-                        });
-                    let gw_match = if is_blackhole {
-                        msg.header.kind == netlink_packet_route::route::RouteType::BlackHole
-                    } else {
-                        let gw_ok = match gw_ip {
-                            Some(gw) => msg.attributes.iter().any(|a| {
-                                matches!(a, RouteAttribute::Gateway(RouteAddress::Inet(g)) if *g == gw)
-                            }),
-                            None => true,
-                        };
-                        let oif_ok = gw_oif.is_none_or(|oif| {
-                            msg.attributes
-                                .iter()
-                                .any(|a| matches!(a, RouteAttribute::Oif(i) if *i == oif))
-                        });
-                        gw_ok && oif_ok
-                    };
-                    if dst_match && gw_match {
-                        let _ = handle.route().del(msg).execute().await;
-                        break;
-                    }
-                }
-            });
+            }
+            for (dst, distance) in groups {
+                let _ = self.render_route_group(&dst, distance);
+            }
         }
 
         fn kernel_arp(&self) -> Result<Vec<ArpRecord>, String> {
@@ -2061,7 +2233,13 @@ pub mod native {
                 out.push(s.clone());
             }
             for k in kernel_routes {
-                if seen.insert((k.dst_address.clone(), k.gateway.clone())) {
+                // A configured group's kernel legs carry the *resolved*
+                // gateway, which differs from the configured recursive
+                // gateway; the shadow rows already represent the group.
+                let configured_group = shadow_routes.iter().any(|r| {
+                    !r.disabled && r.dst_address == k.dst_address && r.distance == k.distance
+                });
+                if !configured_group && seen.insert((k.dst_address.clone(), k.gateway.clone())) {
                     out.push(k);
                 }
             }
@@ -2075,15 +2253,50 @@ pub mod native {
             distance: u8,
             comment: String,
         ) -> Result<String, String> {
-            // [E-05] Reject duplicate active (dst-address, distance) so routes never silently
-            // overwrite each other in the Linux FIB.
-            if route_collides(&self.shadow.list_routes(), None, &dst, distance) {
+            self.add_route_ext(
+                dst,
+                gateway,
+                distance,
+                comment,
+                crate::default_route_scope(),
+                crate::default_route_target_scope(),
+                String::new(),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn add_route_ext(
+            &mut self,
+            dst: String,
+            gateway: String,
+            distance: u8,
+            comment: String,
+            scope: u8,
+            target_scope: u8,
+            check_gateway: String,
+        ) -> Result<String, String> {
+            // Exact duplicates are refused; same dst+distance with another
+            // gateway is an ECMP leg and installs as multipath.
+            if route_collides(&self.shadow.list_routes(), None, &dst, distance, &gateway) {
                 return Err(format!(
-                    "route for '{dst}' with distance {distance} already exists; use a different distance for failover"
+                    "route for '{dst}' with distance {distance} and gateway '{gateway}' already exists"
                 ));
             }
-            self.add_kernel_route_v4(&dst, &gateway, distance)?;
-            self.shadow.add_route(dst, gateway, distance, comment)
+            let id = self.shadow.add_route_ext(
+                dst.clone(),
+                gateway,
+                distance,
+                comment,
+                scope,
+                target_scope,
+                check_gateway,
+            )?;
+            if let Err(err) = self.render_route_group(&dst, distance) {
+                let _ = self.shadow.remove_route(&id);
+                let _ = self.render_route_group(&dst, distance);
+                return Err(err);
+            }
+            Ok(id)
         }
 
         fn set_route(
@@ -2094,6 +2307,32 @@ pub mod native {
             distance: Option<u8>,
             disabled: Option<bool>,
             comment: Option<String>,
+        ) -> Result<(), String> {
+            self.set_route_ext(
+                id_or_index,
+                dst,
+                gateway,
+                distance,
+                disabled,
+                comment,
+                None,
+                None,
+                None,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn set_route_ext(
+            &mut self,
+            id_or_index: &str,
+            dst: Option<String>,
+            gateway: Option<String>,
+            distance: Option<u8>,
+            disabled: Option<bool>,
+            comment: Option<String>,
+            scope: Option<u8>,
+            target_scope: Option<u8>,
+            check_gateway: Option<String>,
         ) -> Result<(), String> {
             let live = self.list_routes();
             let idx = MockBackend::resolve_index_or_name_pub(
@@ -2107,32 +2346,43 @@ pub mod native {
             let new_gw = gateway.clone().unwrap_or_else(|| old.gateway.clone());
             let new_dist = distance.unwrap_or(old.distance);
             let new_dis = disabled.unwrap_or(old.disabled);
-
-            // [idpanyoet #46] Apply the same duplicate-route guard `add_route` already has
-            // ([E-05]): editing `dst-address`/`distance` via `set` must not let two active
-            // routes collide on the same (dst-address, distance) pair either -- `add` already
-            // refuses to create that collision directly, but `set` used to let you reach the
-            // exact same state by editing an existing, non-colliding route into one, silently
-            // leaving two entries that overwrite each other in the kernel FIB.
-            if !new_dis && route_collides(&live, Some(&old.id), &new_dst, new_dist) {
+            if !new_dis && route_collides(&live, Some(&old.id), &new_dst, new_dist, &new_gw) {
                 return Err(format!(
-                    "route for '{new_dst}' with distance {new_dist} already exists; use a different distance for failover"
+                    "route for '{new_dst}' with distance {new_dist} and gateway '{new_gw}' already exists"
                 ));
             }
-
-            if !old.disabled {
-                self.del_kernel_route_v4(&old.dst_address, &old.gateway);
-            }
-            if !new_dis && let Err(err) = self.add_kernel_route_v4(&new_dst, &new_gw, new_dist) {
-                // [E-04] Roll back to the previous kernel route if the replacement fails
-                if !old.disabled {
-                    let _ = self.add_kernel_route_v4(&old.dst_address, &old.gateway, old.distance);
-                }
+            self.shadow.set_route_ext(
+                &old.id,
+                dst,
+                gateway,
+                distance,
+                disabled,
+                comment,
+                scope,
+                target_scope,
+                check_gateway,
+            )?;
+            // Re-render both the old and new groups; a render failure rolls
+            // the shadow back to the previous record.
+            let render = self
+                .render_route_group(&old.dst_address, old.distance)
+                .and_then(|()| self.render_route_group(&new_dst, new_dist));
+            if let Err(err) = render {
+                let _ = self.shadow.set_route_ext(
+                    &old.id,
+                    Some(old.dst_address.clone()),
+                    Some(old.gateway.clone()),
+                    Some(old.distance),
+                    Some(old.disabled),
+                    Some(old.comment.clone()),
+                    Some(old.scope),
+                    Some(old.target_scope),
+                    Some(old.check_gateway.clone()),
+                );
+                let _ = self.render_route_group(&old.dst_address, old.distance);
+                let _ = self.render_route_group(&new_dst, new_dist);
                 return Err(err);
             }
-            let _ = self
-                .shadow
-                .set_route(&old.id, dst, gateway, distance, disabled, comment);
             Ok(())
         }
 
@@ -2145,21 +2395,28 @@ pub mod native {
                 |r| &r.dst_address,
             )?;
             let rec = live[idx].clone();
-            if !rec.disabled {
-                self.del_kernel_route_v4(&rec.dst_address, &rec.gateway);
-            }
             let _ = self.shadow.remove_route(&rec.id);
-            // [E-05] Re-install any remaining active shadow routes for the same destination
-            for rem in self.shadow.list_routes() {
-                if !rem.disabled && rem.dst_address == rec.dst_address {
-                    let _ = self.add_kernel_route_v4(&rem.dst_address, &rem.gateway, rem.distance);
-                }
-            }
-            Ok(())
+            self.render_route_group(&rec.dst_address, rec.distance)
         }
 
         fn set_route_disabled(&mut self, id_or_index: &str, disabled: bool) -> Result<(), String> {
             self.set_route(id_or_index, None, None, None, Some(disabled), None)
+        }
+
+        fn set_route_active(&mut self, id_or_index: &str, active: bool) -> Result<(), String> {
+            let live = self.list_routes();
+            let idx = MockBackend::resolve_index_or_name_pub(
+                &live,
+                id_or_index,
+                |r| &r.id,
+                |r| &r.dst_address,
+            )?;
+            let rec = live[idx].clone();
+            if rec.active == active {
+                return Ok(());
+            }
+            self.shadow.set_route_active(&rec.id, active)?;
+            self.render_route_group(&rec.dst_address, rec.distance)
         }
 
         fn list_ipv6_addresses(&self) -> Vec<Ipv6AddressRecord> {
@@ -3327,34 +3584,16 @@ pub mod native {
                 }
             }
 
-            // Reconcile static IPv4 routes
-            let old_routes = self.shadow.list_routes();
-            let wanted = |r: &RouteRecord| {
-                snapshot.routes.iter().any(|n| {
-                    !n.disabled
-                        && n.dst_address == r.dst_address
-                        && n.gateway == r.gateway
-                        && n.distance == r.distance
-                })
-            };
-            for r in &old_routes {
-                // Deleting a route ignores its distance, so keep one only if none with the same
-                // destination and gateway has to go.
-                let kept = old_routes
-                    .iter()
-                    .filter(|o| {
-                        !o.disabled && o.dst_address == r.dst_address && o.gateway == r.gateway
-                    })
-                    .all(wanted);
-                if !r.disabled && !kept {
-                    self.del_kernel_route_v4(&r.dst_address, &r.gateway);
-                }
-            }
-            for r in &snapshot.routes {
-                if !r.disabled && !r.dynamic {
-                    let _ = self.add_kernel_route_v4(&r.dst_address, &r.gateway, r.distance);
-                }
-            }
+            // Static IPv4 routes are re-rendered as (dst, distance) groups
+            // after the shadow restore below; remember the old groups so
+            // ones the snapshot drops are deleted from the kernel too.
+            let old_route_groups: std::collections::BTreeSet<(String, u8)> = self
+                .shadow
+                .list_routes()
+                .into_iter()
+                .filter(|r| !r.dynamic)
+                .map(|r| (r.dst_address, r.distance))
+                .collect();
 
             // Reconcile DHCP clients
             let old_clients = self.shadow.list_dhcp_clients();
@@ -3389,6 +3628,10 @@ pub mod native {
             let next_generics = snapshot.generic_tables.clone();
             let res = self.shadow.restore(snapshot);
             if res.is_ok() {
+                for (dst, distance) in &old_route_groups {
+                    let _ = self.render_route_group(dst, *distance);
+                }
+                self.render_all_route_groups();
                 for tbl in tier3_tables {
                     let before = prev_generics.get(tbl).cloned().unwrap_or_default();
                     let after = next_generics.get(tbl).cloned().unwrap_or_default();
@@ -3525,20 +3768,10 @@ pub mod native {
                     let _ = self.add_kernel_ipv4(&a.interface, &a.address, peer);
                 }
             }
-            let live: BTreeSet<(String, String)> = self
-                .kernel_ipv4_routes()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|r| (r.dst_address, r.gateway))
-                .collect();
-            for r in self.shadow.list_routes() {
-                if !r.disabled
-                    && !r.dynamic
-                    && !live.contains(&(r.dst_address.clone(), r.gateway.clone()))
-                {
-                    let _ = self.add_kernel_route_v4(&r.dst_address, &r.gateway, r.distance);
-                }
-            }
+            // Re-render every configured group: recursive gateways resolve
+            // against the addresses just replayed, ECMP legs install as
+            // one multipath route, unresolved/check-down legs stay out.
+            self.render_all_route_groups();
             for a6 in self.shadow.list_ipv6_addresses() {
                 if !a6.disabled && !a6.address.is_empty() && !a6.interface.is_empty() {
                     Self::run_cmd_best_effort(
@@ -4851,34 +5084,98 @@ mod tests {
             protocol: String::new(),
             disabled,
             comment: String::new(),
+            scope: crate::default_route_scope(),
+            target_scope: crate::default_route_target_scope(),
+            check_gateway: String::new(),
+            active: true,
         }
     }
 
     #[test]
     fn route_collision_guard_covers_add_and_set_the_same_way() {
-        // `add_route` already refused to create two active routes sharing (dst, distance)
-        // ([E-05]) -- `set_route` used to have no equivalent check, so editing an existing
-        // route's `distance`/`dst-address` could reach the exact same colliding state `add`
-        // was designed to prevent, silently leaving two routes that overwrite each other in the
-        // Linux FIB.
+        // Exact (dst, distance, gateway) duplicates collide; the same
+        // dst+distance with a different gateway is an ECMP leg.
         let routes = vec![
             route_rec("*1", "10.0.0.0/24", 1, false),
             route_rec("*2", "10.0.0.0/24", 2, false),
             route_rec("*3", "10.0.0.0/24", 3, true), // disabled: never collides
         ];
+        assert!(route_collides(&routes, None, "10.0.0.0/24", 1, "1.1.1.1"));
+        assert!(!route_collides(&routes, None, "10.0.0.0/24", 1, "2.2.2.2")); // ECMP leg
+        assert!(!route_collides(&routes, None, "10.0.0.0/24", 4, "1.1.1.1"));
+        assert!(route_collides(
+            &routes,
+            Some("*2"),
+            "10.0.0.0/24",
+            1,
+            "1.1.1.1"
+        ));
+        assert!(!route_collides(
+            &routes,
+            Some("*1"),
+            "10.0.0.0/24",
+            1,
+            "1.1.1.1"
+        ));
+        assert!(!route_collides(&routes, None, "10.0.0.0/24", 3, "1.1.1.1"));
+    }
 
-        // add_route's case: no `exclude_id`, a brand new route colliding with *1.
-        assert!(route_collides(&routes, None, "10.0.0.0/24", 1));
-        // A genuinely new distance does not collide.
-        assert!(!route_collides(&routes, None, "10.0.0.0/24", 4));
+    #[test]
+    fn recursive_ecmp_plan_resolves_through_check_routes() {
+        // Field pattern: /32 check routes scope=10, two recursive defaults
+        // scope=30 target-scope=11 check-gateway=ping.
+        let mut check1 = route_rec("*1", "8.8.8.8/32", 1, false);
+        check1.gateway = "10.0.0.1".into();
+        check1.scope = 10;
+        check1.target_scope = 10;
+        let mut check2 = route_rec("*2", "1.1.1.1/32", 1, false);
+        check2.gateway = "10.0.1.1".into();
+        check2.scope = 10;
+        check2.target_scope = 10;
+        let mut def1 = route_rec("*3", "0.0.0.0/0", 1, false);
+        def1.gateway = "8.8.8.8".into();
+        def1.scope = 30;
+        def1.target_scope = 11;
+        def1.check_gateway = "ping".into();
+        let mut def2 = route_rec("*4", "0.0.0.0/0", 1, false);
+        def2.gateway = "1.1.1.1".into();
+        def2.scope = 30;
+        def2.target_scope = 11;
+        def2.check_gateway = "ping".into();
+        let mut a1 = addr_rec("*A1", "10.0.0.2/24", false);
+        a1.interface = "ether1".into();
+        let mut a2 = addr_rec("*A2", "10.0.1.2/24", false);
+        a2.interface = "ether3".into();
+        let addresses = vec![a1, a2];
+        let routes = vec![check1, check2, def1.clone(), def2.clone()];
 
-        // set_route's case: editing *2's distance to 1 would collide with *1.
-        assert!(route_collides(&routes, Some("*2"), "10.0.0.0/24", 1));
-        // Editing *1 itself (same id excluded) to its own current (dst, distance) is not a
-        // collision -- a no-op edit must not lock you out of your own route.
-        assert!(!route_collides(&routes, Some("*1"), "10.0.0.0/24", 1));
-        // A disabled route never blocks anything, even at the exact same (dst, distance).
-        assert!(!route_collides(&routes, None, "10.0.0.0/24", 3));
+        let plan = plan_kernel_routes(&routes, &addresses);
+        let default = plan
+            .iter()
+            .find(|g| g.dst_address == "0.0.0.0/0")
+            .expect("default group planned");
+        assert_eq!(default.hops.len(), 2, "both ECMP legs resolve: {plan:?}");
+        assert!(default.hops.iter().any(|h| h.interface == "ether1"));
+        assert!(default.hops.iter().any(|h| h.interface == "ether3"));
+
+        // check-gateway down on one leg: only the healthy leg installs.
+        let mut down = routes.clone();
+        down[2].active = false;
+        let plan = plan_kernel_routes(&down, &addresses);
+        let default = plan.iter().find(|g| g.dst_address == "0.0.0.0/0").unwrap();
+        assert_eq!(default.hops.len(), 1);
+        assert_eq!(default.hops[0].interface, "ether3");
+
+        // target-scope too small to use the scope-10 check routes: the
+        // recursive gateway does not resolve and no default installs.
+        let mut narrow = routes;
+        narrow[2].target_scope = 9;
+        narrow[3].target_scope = 9;
+        let plan = plan_kernel_routes(&narrow, &addresses);
+        assert!(
+            plan.iter().all(|g| g.dst_address != "0.0.0.0/0"),
+            "unresolved recursive default must stay inactive: {plan:?}"
+        );
     }
 
     #[test]

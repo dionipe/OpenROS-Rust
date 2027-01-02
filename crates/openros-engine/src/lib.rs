@@ -7363,7 +7363,7 @@ impl<B: SystemBackend> Engine<B> {
                 let routes = self.backend.list_routes();
                 let mut rows = Vec::new();
                 let mut lines = vec![
-                    "Flags: X - DISABLED, D - DYNAMIC".to_string(),
+                    "Flags: X - DISABLED, D - DYNAMIC, A - ACTIVE".to_string(),
                     " #    DST-ADDRESS        GATEWAY            DIST  COMMENT".to_string(),
                 ];
                 for (i, r) in routes.iter().enumerate() {
@@ -7374,6 +7374,19 @@ impl<B: SystemBackend> Engine<B> {
                     if r.dynamic {
                         flags.push('D');
                     }
+                    if r.active && !r.disabled {
+                        flags.push('A');
+                    }
+                    // ECMP leg: another active route shares dst+distance.
+                    let ecmp = !r.disabled
+                        && r.active
+                        && routes.iter().any(|o| {
+                            o.id != r.id
+                                && !o.disabled
+                                && o.active
+                                && o.dst_address == r.dst_address
+                                && o.distance == r.distance
+                        });
                     lines.push(format!(
                         " {:<2} {:<2} {:<18} {:<18} {:<5} {}",
                         i, flags, r.dst_address, r.gateway, r.distance, r.comment
@@ -7383,6 +7396,14 @@ impl<B: SystemBackend> Engine<B> {
                     row.insert("dst-address".into(), r.dst_address.clone());
                     row.insert("gateway".into(), r.gateway.clone());
                     row.insert("distance".into(), r.distance.to_string());
+                    row.insert("scope".into(), r.scope.to_string());
+                    row.insert("target-scope".into(), r.target_scope.to_string());
+                    row.insert("check-gateway".into(), r.check_gateway.clone());
+                    row.insert(
+                        "active".into(),
+                        if r.active && !r.disabled { "yes" } else { "no" }.into(),
+                    );
+                    row.insert("ecmp".into(), if ecmp { "yes" } else { "no" }.into());
                     row.insert(
                         "disabled".into(),
                         if r.disabled { "yes" } else { "no" }.into(),
@@ -7432,15 +7453,58 @@ impl<B: SystemBackend> Engine<B> {
                     .transpose()?
                     .unwrap_or(1);
                 let comment = kv.get("comment").cloned().unwrap_or_default();
-                let id = self.backend.add_route(dst, gateway, distance, comment)?;
+                let scope = parse_route_scope(kv.get("scope"), "scope")?
+                    .unwrap_or_else(openros_sys::default_route_scope);
+                let target_scope = parse_route_scope(kv.get("target-scope"), "target-scope")?
+                    .unwrap_or_else(openros_sys::default_route_target_scope);
+                let check_gateway =
+                    parse_check_gateway(kv.get("check-gateway"))?.unwrap_or_default();
+                if is_blackhole && !check_gateway.is_empty() {
+                    return Err(
+                        "refused: check-gateway on a blackhole route has no gateway to check"
+                            .into(),
+                    );
+                }
+                // RouterOS gateway=ip1,ip2 is one ECMP route; store one leg
+                // per gateway so each can fail over independently.
+                let gateways: Vec<String> = gateway
+                    .split(',')
+                    .map(|g| g.trim().to_string())
+                    .filter(|g| !g.is_empty())
+                    .collect();
+                if gateways.is_empty() {
+                    return Err("missing parameter 'gateway'".into());
+                }
+                let mut ids: Vec<String> = Vec::new();
+                for gw in gateways {
+                    match self.backend.add_route_ext(
+                        dst.clone(),
+                        gw,
+                        distance,
+                        comment.clone(),
+                        scope,
+                        target_scope,
+                        check_gateway.clone(),
+                    ) {
+                        Ok(id) => ids.push(id),
+                        Err(err) => {
+                            for id in &ids {
+                                let _ = self.backend.remove_route(id);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
                 if kv
                     .get("disabled")
                     .and_then(|v| Value::parse_bool(v))
                     .unwrap_or(false)
                 {
-                    self.backend.set_route_disabled(&id, true)?;
+                    for id in &ids {
+                        self.backend.set_route_disabled(id, true)?;
+                    }
                 }
-                Ok(ret_output(id))
+                Ok(ret_output(ids.into_iter().next().unwrap_or_default()))
             }
             ("ip/route", "set") => {
                 if let Some(tbl) = kv.get("table")
@@ -7464,14 +7528,26 @@ impl<B: SystemBackend> Engine<B> {
                     .map(|v| Value::parse_bool(v).ok_or_else(|| format!("invalid boolean '{v}'")))
                     .transpose()?;
                 let comment = kv.get("comment").cloned();
+                let scope = parse_route_scope(kv.get("scope"), "scope")?;
+                let target_scope = parse_route_scope(kv.get("target-scope"), "target-scope")?;
+                let check_gateway = parse_check_gateway(kv.get("check-gateway"))?;
+                if gateway.as_deref().is_some_and(|g| g.contains(',')) {
+                    return Err(
+                        "refused: gateway list on 'set' would split one route into ECMP legs; use add/remove per leg"
+                            .into(),
+                    );
+                }
                 for t in targets {
-                    self.backend.set_route(
+                    self.backend.set_route_ext(
                         &t,
                         dst.clone(),
                         gateway.clone(),
                         distance,
                         disabled,
                         comment.clone(),
+                        scope,
+                        target_scope,
+                        check_gateway.clone(),
                     )?;
                 }
                 Ok(CommandOutput::empty())
@@ -11638,6 +11714,15 @@ impl<B: SystemBackend> Engine<B> {
                     format!("gateway={}", quote_rsc(&r.gateway)),
                     format!("distance={}", r.distance),
                 ];
+                if r.scope != openros_sys::default_route_scope() {
+                    parts.push(format!("scope={}", r.scope));
+                }
+                if r.target_scope != openros_sys::default_route_target_scope() {
+                    parts.push(format!("target-scope={}", r.target_scope));
+                }
+                if !r.check_gateway.is_empty() {
+                    parts.push(format!("check-gateway={}", r.check_gateway));
+                }
                 if r.disabled {
                     parts.push("disabled=yes".into());
                 }
@@ -12254,6 +12339,32 @@ fn is_ip_or_cidr_or_range(value: &str) -> bool {
         return addr.trim().parse::<std::net::IpAddr>().is_ok();
     }
     false
+}
+
+/// Parse a RouterOS route scope/target-scope value (0..=255).
+fn parse_route_scope(value: Option<&String>, name: &str) -> Result<Option<u8>, String> {
+    value
+        .map(|v| {
+            v.trim()
+                .parse::<u8>()
+                .map_err(|_| format!("invalid {name} '{v}' (expected 0..255)"))
+        })
+        .transpose()
+}
+
+/// Parse RouterOS check-gateway: empty (clear), ping or arp.
+fn parse_check_gateway(value: Option<&String>) -> Result<Option<String>, String> {
+    value
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            match v.as_str() {
+                "" | "ping" | "arp" => Ok(v),
+                _ => Err(format!(
+                    "invalid check-gateway '{v}' (expected ping or arp)"
+                )),
+            }
+        })
+        .transpose()
 }
 
 fn extra_supported_props(menu_path: &str) -> &'static [&'static str] {
@@ -18370,6 +18481,82 @@ mod tests {
         assert_eq!(engine.prompt("admin"), "[admin@OpenROS-Rust] /ip > ");
         engine.execute("/", "admin").unwrap();
         assert_eq!(engine.prompt("admin"), "[admin@OpenROS-Rust] > ");
+    }
+
+    #[test]
+    fn route_ecmp_scope_and_check_gateway_properties() {
+        let mut engine = Engine::new(MockBackend::new());
+        // Recursive ECMP pattern: check routes + two checked defaults.
+        engine
+            .execute(
+                "/ip route add dst-address=8.8.8.8/32 gateway=10.0.0.1 scope=10 target-scope=10",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/ip route add dst-address=0.0.0.0/0 gateway=8.8.8.8 distance=1 scope=30 target-scope=11 check-gateway=ping",
+                "admin",
+            )
+            .unwrap();
+        engine
+            .execute(
+                "/ip route add dst-address=0.0.0.0/0 gateway=1.1.1.1 distance=1 scope=30 target-scope=11 check-gateway=ping",
+                "admin",
+            )
+            .unwrap();
+        let out = engine.execute("/ip route print", "admin").unwrap();
+        let defaults: Vec<_> = out
+            .rows
+            .iter()
+            .filter(|r| r.get("dst-address").map(String::as_str) == Some("0.0.0.0/0"))
+            .collect();
+        assert_eq!(defaults.len(), 2);
+        assert!(
+            defaults
+                .iter()
+                .all(|r| r.get("ecmp").map(String::as_str) == Some("yes"))
+        );
+        assert!(
+            defaults
+                .iter()
+                .all(|r| r.get("check-gateway").map(String::as_str) == Some("ping"))
+        );
+        assert!(
+            defaults
+                .iter()
+                .all(|r| r.get("target-scope").map(String::as_str) == Some("11"))
+        );
+        // Invalid values are refused clearly, not stored.
+        assert!(
+            engine
+                .execute(
+                    "/ip route add gateway=10.0.0.1 check-gateway=bogus",
+                    "admin"
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .execute("/ip route add gateway=10.0.0.1 scope=999", "admin")
+                .is_err()
+        );
+        // gateway=ip1,ip2 splits into two ECMP legs.
+        engine
+            .execute(
+                "/ip route add dst-address=10.9.0.0/24 gateway=10.0.0.1,10.0.1.1",
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(
+            engine
+                .backend()
+                .list_routes()
+                .iter()
+                .filter(|r| r.dst_address == "10.9.0.0/24")
+                .count(),
+            2
+        );
     }
 
     #[test]

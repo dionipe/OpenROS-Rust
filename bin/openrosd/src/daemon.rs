@@ -2377,6 +2377,80 @@ pub fn run_unified_daemon(
             });
         }
 
+        // 7a-3b. Route check-gateway worker: ping/arp each checked route's
+        // gateway every 2s; two consecutive failures make the route
+        // inactive (its ECMP leg leaves the kernel multipath route), one
+        // success brings it back. Mirrors RouterOS check-gateway failover.
+        {
+            let eng = Arc::clone(&shared.engine);
+            tokio::spawn(async move {
+                let mut failures: BTreeMap<String, u32> = BTreeMap::new();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    let routes = {
+                        let g = eng.lock().expect("engine mutex poisoned");
+                        g.backend().list_routes()
+                    };
+                    for route in routes.iter().filter(|r| {
+                        !r.disabled && !r.dynamic && !r.check_gateway.is_empty()
+                    }) {
+                        // Gateway may be ip, ip%iface or a bare interface;
+                        // only an address can be probed.
+                        let host = route
+                            .gateway
+                            .split('%')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_string();
+                        if host.parse::<std::net::Ipv4Addr>().is_err() {
+                            continue;
+                        }
+                        let res = openros_daemons::netwatch::run_netwatch_probe(
+                            "icmp",
+                            &host,
+                            None,
+                            Duration::from_secs(1),
+                        )
+                        .await;
+                        let mut up = res.up;
+                        if up && route.check_gateway == "arp" {
+                            // ARP check: the echo above forces resolution;
+                            // require a complete neighbour entry for the
+                            // (on-link) gateway.
+                            let g = eng.lock().expect("engine mutex poisoned");
+                            up = g.backend().list_arp().iter().any(|a| a.address == host);
+                        }
+                        let count = failures.entry(route.id.clone()).or_insert(0);
+                        if up {
+                            *count = 0;
+                        } else {
+                            *count += 1;
+                        }
+                        let want_active = *count < 2;
+                        if want_active != route.active {
+                            let mut g = eng.lock().expect("engine mutex poisoned");
+                            if g.backend_mut()
+                                .set_route_active(&route.id, want_active)
+                                .is_ok()
+                            {
+                                g.record_log(
+                                    "route,info",
+                                    format!(
+                                        "route {} via {} check-gateway={} -> {}",
+                                        route.dst_address,
+                                        route.gateway,
+                                        route.check_gateway,
+                                        if want_active { "active" } else { "inactive" }
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         // 7a-4. Live `/system/watchdog` ping monitor
         {
             let eng = Arc::clone(&shared.engine);
