@@ -11,6 +11,7 @@ pub mod hotspot;
 pub mod ipsec;
 pub mod m2;
 pub mod routing_mpls;
+mod secrets;
 pub mod transport;
 mod windows;
 
@@ -91,9 +92,6 @@ impl WinboxCredentials {
     /// passwords never need to be stored on disk. Falls back to deriving from `password` only for
     /// legacy unhashed/empty entries (never hashing `$6$` or `pbkdf2_sha256$` strings).
     pub fn sync_from_users(&mut self, user_rows: &[BTreeMap<String, String>]) {
-        if user_rows.is_empty() {
-            return;
-        }
         let mut next = BTreeMap::new();
         for u in user_rows {
             if u.get("disabled").map(String::as_str) == Some("yes") {
@@ -1378,11 +1376,37 @@ fn list_objects_for_path<B: SystemBackend + 'static>(
     found_any.then_some(all_objs)
 }
 
+/// Whether the account behind an open session still exists and may use WinBox.
+fn session_is_active<B: SystemBackend>(
+    session: &SessionState,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> bool {
+    let guard = engine.lock().expect("engine mutex poisoned");
+    // The engine still trusts the name `admin` without a `/user` row, for the local console.
+    let has_account = guard
+        .backend()
+        .list_generic("user")
+        .iter()
+        .any(|u| u.get("name") == Some(&session.username));
+    has_account
+        && guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
+        && guard.actor_has_policy(&session.username, openros_auth::Policy::Winbox)
+}
+
 fn collect_subscription_events<B: SystemBackend + 'static>(
     session: &mut SessionState,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> Vec<M2Message> {
-    if session.subscriptions.is_empty() {
+    let mut events = subscription_events(session, engine);
+    secrets::withhold(&mut events, None, &session.username, engine);
+    events
+}
+
+fn subscription_events<B: SystemBackend + 'static>(
+    session: &mut SessionState,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> Vec<M2Message> {
+    if session.subscriptions.is_empty() || !session_is_active(session, engine) {
         return Vec::new();
     }
     let keys: Vec<(Vec<u32>, Vec<u32>)> = session.subscriptions.keys().cloned().collect();
@@ -1496,6 +1520,18 @@ fn dispatch_message<B: SystemBackend + 'static>(
     msg: &M2Message,
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> Vec<M2Message> {
+    let msg = secrets::keep_stored(msg, &session.username, engine);
+    let path = msg.get_u32_array(SYS_TO).unwrap_or(&[]).to_vec();
+    let mut replies = dispatch_unmasked(session, &msg, engine);
+    secrets::withhold(&mut replies, Some(&path), &session.username, engine);
+    replies
+}
+
+fn dispatch_unmasked<B: SystemBackend + 'static>(
+    session: &mut SessionState,
+    msg: &M2Message,
+    engine: &Arc<Mutex<Engine<B>>>,
+) -> Vec<M2Message> {
     let to = msg.get_u32_array(SYS_TO).unwrap_or(&[]);
     let cmd = msg.get_u32(SYS_CMD).unwrap_or(0);
 
@@ -1533,17 +1569,12 @@ fn dispatch_message<B: SystemBackend + 'static>(
     // [R-01], [V-03], OR-31 & OR-34: Re-verify user exists, is enabled, and holds Winbox/Read
     // (plus Write/Policy for mutations) on EVERY WinBox message so deleted/disabled users are
     // immediately cut off.
-    {
-        let guard = engine.lock().expect("engine mutex poisoned");
-        let is_active = guard.actor_has_policy(&session.username, openros_auth::Policy::Read)
-            && guard.actor_has_policy(&session.username, openros_auth::Policy::Winbox);
-        if !is_active {
-            return vec![error_reply(
-                msg,
-                ERR_FAILED,
-                "session revoked: user disabled or lacks winbox/read policy",
-            )];
-        }
+    if !session_is_active(session, engine) {
+        return vec![error_reply(
+            msg,
+            ERR_FAILED,
+            "session revoked: user disabled or lacks winbox/read policy",
+        )];
     }
 
     let is_read_only_winbox = matches!(
@@ -3036,6 +3067,33 @@ fn append_vpn_ppp_iface_fields(o: &mut M2Message, iface: &openros_sys::Interface
     }
 }
 
+/// Traffic counted between two samples of a kernel interface counter.
+/// A raw value below the previous sample means the interface was
+/// recreated (PPPoE/VLAN redial, driver reload) and counting restarted
+/// from zero, so everything in the new raw value arrived since the
+/// reset. A plain saturating subtraction reported a zero rate for one
+/// interval; a wrapping subtraction would report a near-u64::MAX spike.
+fn iface_counter_delta(prev: u64, raw: u64) -> u64 {
+    raw.checked_sub(prev).unwrap_or(raw)
+}
+
+/// `Reset Traffic Counters` offsets rebased after an interface
+/// recreation. An offset taken from the previous incarnation sits above
+/// the restarted raw counter and would pin the displayed total at zero
+/// until the new counter climbs past it, so such offsets drop to zero.
+/// A raw zero keeps its offset: an unreadable sysfs entry also reports
+/// zero, and the displayed total is zero either way until traffic
+/// appears, at which point the offset rebases.
+fn iface_counter_base_after_reset(raw: [u64; 8], base: [u64; 8]) -> [u64; 8] {
+    let mut out = base;
+    for i in 0..8 {
+        if raw[i] > 0 && raw[i] < base[i] {
+            out[i] = 0;
+        }
+    }
+    out
+}
+
 fn append_iface_traffic_stats(
     session: &mut SessionState,
     o: &mut M2Message,
@@ -3044,11 +3102,17 @@ fn append_iface_traffic_stats(
     now: Instant,
 ) {
     let raw = read_sys_net_stats(iface_name);
-    let base = session
+    let stored_base = session
         .iface_counter_offsets
         .get(iface_name)
         .copied()
         .unwrap_or([0; 8]);
+    let base = iface_counter_base_after_reset(raw, stored_base);
+    if base != stored_base {
+        session
+            .iface_counter_offsets
+            .insert(iface_name.to_string(), base);
+    }
     let rx_bytes = raw[0].saturating_sub(base[0]);
     let tx_bytes = raw[1].saturating_sub(base[1]);
     let rx_pkts = raw[2].saturating_sub(base[2]);
@@ -3062,10 +3126,12 @@ fn append_iface_traffic_stats(
         if let Some(&prev) = session.iface_prev_stats.get(iface_name) {
             let dt = now.duration_since(prev.ts).as_secs_f64();
             if dt >= 0.5 {
-                let new_rx_bps = ((raw[0].saturating_sub(prev.rx_bytes) as f64) * 8.0 / dt) as u64;
-                let new_tx_bps = ((raw[1].saturating_sub(prev.tx_bytes) as f64) * 8.0 / dt) as u64;
-                let new_rx_pps = ((raw[2].saturating_sub(prev.rx_pkts) as f64) / dt) as u32;
-                let new_tx_pps = ((raw[3].saturating_sub(prev.tx_pkts) as f64) / dt) as u32;
+                let new_rx_bps =
+                    ((iface_counter_delta(prev.rx_bytes, raw[0]) as f64) * 8.0 / dt) as u64;
+                let new_tx_bps =
+                    ((iface_counter_delta(prev.tx_bytes, raw[1]) as f64) * 8.0 / dt) as u64;
+                let new_rx_pps = ((iface_counter_delta(prev.rx_pkts, raw[2]) as f64) / dt) as u32;
+                let new_tx_pps = ((iface_counter_delta(prev.tx_pkts, raw[3]) as f64) / dt) as u32;
                 session.iface_prev_stats.insert(
                     iface_name.to_string(),
                     IfaceRateSample {
@@ -5633,6 +5699,9 @@ fn drain_terminal_streams<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
 ) -> Vec<M2Message> {
     let mut events = Vec::new();
+    if session.terminals.is_empty() || !session_is_active(session, engine) {
+        return events;
+    }
     for (&handle, chan) in &mut session.terminals {
         let mut out_bytes = Vec::new();
         let mut finished = false;
@@ -5988,6 +6057,19 @@ fn handle_gui_transfer<B: SystemBackend>(
                 if let Some(fname) = safe_name
                     && let Ok(bytes) = std::fs::read(dir.join(fname))
                 {
+                    // A backup is still a backup under another name.
+                    if openros_backup::is_backup_data(&bytes)
+                        && !engine
+                            .lock()
+                            .expect("engine mutex poisoned")
+                            .actor_has_policy(&session.username, openros_auth::Policy::Sensitive)
+                    {
+                        return error_reply(
+                            msg,
+                            ERR_FAILED,
+                            "not enough permissions (requires sensitive)",
+                        );
+                    }
                     bytes
                 } else {
                     return error_reply(msg, ERR_NO_ITEM, "cannot open source file");
@@ -9534,6 +9616,28 @@ mod tests {
     }
 
     #[test]
+    fn emptied_user_table_drops_credentials_and_open_sessions() {
+        let mut creds = WinboxCredentials::with_admin_password("initialpw");
+        creds.sync_from_users(&[]);
+        assert!(creds.lookup("admin").is_none());
+
+        let mut engine = Engine::new(openros_sys::MockBackend::new());
+        for line in [
+            "/user add name=noc group=full password=StrongPass123!",
+            "/user remove admin",
+        ] {
+            engine.execute(line, "system").expect(line);
+        }
+        let engine = Arc::new(Mutex::new(engine));
+        let mut session = SessionState::new("admin".into());
+        let mut list = M2Message::new();
+        list.add_u32_array(SYS_TO, vec![20, 0]);
+        list.add_u32(SYS_CMD, STD_LIST);
+        let replies = dispatch_message(&mut session, &list, &engine);
+        assert!(replies[0].get_u32(SYS_ERRNO).is_some());
+    }
+
+    #[test]
     fn or01_winbox_rejects_blank_and_locked_password_accounts() {
         let creds_default = WinboxCredentials::with_admin_password("");
         assert!(
@@ -9628,6 +9732,212 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    /// Text, list and raw fields, at any depth, that contain `needle`.
+    fn fields_with(msg: &M2Message, needle: &str, out: &mut Vec<u32>) {
+        use crate::m2::M2Value;
+        for (id, value) in &msg.fields {
+            let found = match value {
+                M2Value::Str(s) => s.contains(needle),
+                M2Value::StrArray(a) => a.iter().any(|s| s.contains(needle)),
+                M2Value::Raw(b) => b.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                M2Value::Msg(m) => {
+                    fields_with(m, needle, out);
+                    false
+                }
+                M2Value::MsgArray(all) => {
+                    for m in all {
+                        fields_with(m, needle, out);
+                    }
+                    false
+                }
+                _ => false,
+            };
+            if found {
+                out.push(*id);
+            }
+        }
+    }
+
+    #[test]
+    fn winbox_secret_columns_stay_with_accounts_holding_the_sensitive_policy() {
+        const MARK: &str = "hunter2SECRET";
+        let mut engine = Engine::new(MockBackend::new());
+        for line in [
+            "/user add name=wr group=write password=Pw-123456",
+            "/interface gre add name=gre1 remote-address=192.0.2.3 ipsec-secret=hunter2SECRET",
+            "/interface ipip add name=ipip1 remote-address=192.0.2.4 ipsec-secret=hunter2SECRET",
+            "/interface wireguard add name=wg0 listen-port=51820 private-key=QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU=",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+        let hex: String = MARK.bytes().map(|b| format!("{b:02x}")).collect();
+        for (table, keys) in [
+            ("interface/macsec", &["cak"][..]),
+            (
+                "interface/wireguard/peers",
+                &["private-key", "preshared-key"],
+            ),
+            ("interface/l2tp-server/server", &["ipsec-secret"]),
+            ("interface/l2tp-server/l2tp-secret", &["secret"]),
+            ("ppp/secret", &["password"]),
+            ("tool/e-mail", &["password"]),
+            ("ip/hotspot/user", &["password"]),
+            ("ip/ipsec/identity", &["secret", "password"]),
+            ("caps-man/interface", &["security.passphrase"]),
+            ("caps-man/security", &["passphrase"]),
+            ("caps-man/configuration", &["security.passphrase"]),
+            ("caps-man/access-list", &["private-passphrase"]),
+            ("user-manager/advanced", &["private-password"]),
+            ("user-manager/router", &["shared-secret"]),
+            ("user-manager/user", &["password", "otp-secret"]),
+            ("tool/romon", &["secrets"]),
+            ("tool/romon/port", &["secrets"]),
+            ("iot/mqtt/brokers", &["password"]),
+            ("container/envs", &["value"]),
+            ("container/config", &["password"]),
+        ] {
+            let mut row = BTreeMap::from([("name".to_string(), "row1".to_string())]);
+            for key in keys {
+                let value = if *key == "cak" { &hex } else { MARK };
+                row.insert((*key).to_string(), value.to_string());
+            }
+            let backend = engine.backend_mut();
+            let existing = backend.list_generic(table);
+            match existing.first().and_then(|r| r.get(".id")) {
+                Some(id) => backend.set_generic(table, id, row).unwrap(),
+                None => {
+                    backend.add_generic(table, row).unwrap();
+                }
+            }
+        }
+        let engine = Arc::new(Mutex::new(engine));
+        let paths: [&[u32]; 22] = [
+            &[20, 0],
+            &[20, 110],
+            &[27, 31],
+            &[27, 33],
+            &[27, 101],
+            &[40],
+            &[63, 1],
+            &[85, 14],
+            &[88, 150],
+            &[88, 152],
+            &[100, 2],
+            &[100, 3],
+            &[100, 4],
+            &[127, 1],
+            &[127, 2],
+            &[130, 6],
+            &[143, 2],
+            &[146, 3],
+            &[146, 5],
+            &[88, 161],
+            &[88, 153],
+            &[27, 100],
+        ];
+        let seen = |user: &str| {
+            let mut session = SessionState::new(user.into());
+            let mut leaks = Vec::new();
+            for path in paths {
+                for cmd in [STD_LIST, STD_GET, STD_ITEM_GET, STD_SUBSCRIBE] {
+                    let mut msg = M2Message::new();
+                    msg.add_u32_array(SYS_TO, path.to_vec());
+                    msg.add_u32(SYS_CMD, cmd);
+                    for reply in dispatch_message(&mut session, &msg, &engine) {
+                        let mut ids = Vec::new();
+                        fields_with(&reply, MARK, &mut ids);
+                        leaks.extend(ids.into_iter().map(|id| (path.to_vec(), id)));
+                    }
+                }
+            }
+            leaks.sort();
+            leaks.dedup();
+            leaks
+        };
+        let admin_windows: std::collections::BTreeSet<Vec<u32>> =
+            seen("admin").into_iter().map(|(path, _)| path).collect();
+        assert!(
+            admin_windows.len() >= 17,
+            "fixtures reach too few windows: {admin_windows:?}"
+        );
+        assert_eq!(seen("wr"), Vec::new());
+
+        // The WireGuard interface key has its own column, which also carries MAC addresses.
+        let mut session = SessionState::new("wr".into());
+        let mut list = M2Message::new();
+        list.add_u32_array(SYS_TO, vec![20, 0]);
+        list.add_u32(SYS_CMD, STD_LIST);
+        let mut subscribe = M2Message::new();
+        subscribe.add_u32_array(SYS_TO, vec![27, 101]);
+        subscribe.add_u32_array(SYS_FROM, vec![0, 8]);
+        subscribe.add_u32(SYS_CMD, STD_SUBSCRIBE);
+        dispatch_message(&mut session, &subscribe, &engine);
+        for reply in dispatch_message(&mut session, &list, &engine) {
+            let mut ids = Vec::new();
+            fields_with(&reply, "QUJDREVGR0hJSktM", &mut ids);
+            assert_eq!(ids, Vec::<u32>::new());
+        }
+        // Live updates go through the same filter.
+        engine
+            .lock()
+            .unwrap()
+            .execute("/ppp secret set row1 comment=changed", "admin")
+            .unwrap();
+        let events = collect_subscription_events(&mut session, &engine);
+        assert!(!events.is_empty(), "the change must reach the subscriber");
+        for event in events {
+            let mut ids = Vec::new();
+            fields_with(&event, MARK, &mut ids);
+            assert_eq!(ids, Vec::<u32>::new());
+        }
+
+        // Saving a window sends the withheld column back empty.
+        let stored = || engine.lock().unwrap().backend().list_generic("ppp/secret")[0].clone();
+        let mut session = SessionState::new("wr".into());
+        let mut save = M2Message::new();
+        save.add_u32_array(SYS_TO, vec![27, 101]);
+        save.add_u32(SYS_CMD, STD_SET);
+        save.add_u32(STD_ID, stable_obj_id(&stored()[".id"]));
+        save.add_string(0x02, "");
+        save.add_string(crate::m2::STD_COMMENT, "edited");
+        dispatch_message(&mut session, &save, &engine);
+        assert_eq!(stored().get("comment").map(String::as_str), Some("edited"));
+        assert_eq!(stored().get("password").map(String::as_str), Some(MARK));
+
+        // The peer window can also say "no key" as a mode instead of an empty string.
+        let peer = || {
+            engine
+                .lock()
+                .unwrap()
+                .backend()
+                .list_generic("interface/wireguard/peers")[0]
+                .clone()
+        };
+        let before = peer();
+        let mut save = M2Message::new();
+        save.add_u32_array(SYS_TO, vec![20, 110]);
+        save.add_u32(SYS_CMD, STD_SET);
+        save.add_u32(STD_ID, stable_obj_id(&before[".id"]));
+        save.add_u32(0x401, 0);
+        save.add_u32(0x402, 0);
+        save.add_u32_array(0x00FF_0014, vec![0x400, 0x401, 0x3F1, 0x402]);
+        save.add_string(crate::m2::STD_COMMENT, "edited");
+        dispatch_message(&mut session, &save, &engine);
+        assert_eq!(peer().get("private-key"), before.get("private-key"));
+        assert_eq!(peer().get("preshared-key"), before.get("preshared-key"));
+
+        // The configuration text of a container is only sent on a real router.
+        let mut reply = M2Message::new();
+        let mut container = M2Message::new();
+        container.add_string(0x1E, MARK);
+        reply.add_msg_array(STD_OBJECTS, vec![container]);
+        let mut replies = [reply];
+        crate::secrets::withhold(&mut replies, Some(&[146, 1]), "wr", &engine);
+        let mut ids = Vec::new();
+        fields_with(&replies[0], MARK, &mut ids);
+        assert_eq!(ids, Vec::<u32>::new());
+    }
 }
 
 #[cfg(test)]
@@ -9677,5 +9987,38 @@ mod reserved_id_tests {
         assert!(id != 0 && id != u32::MAX);
         assert_eq!(stable_obj_id("*FFFFFFFE"), 0xFFFF_FFFE);
         assert_eq!(stable_obj_id("*2"), 2);
+    }
+}
+
+#[cfg(test)]
+mod iface_counter_reset_tests {
+    use super::*;
+
+    #[test]
+    fn rate_delta_counts_traffic_after_a_counter_reset() {
+        assert_eq!(iface_counter_delta(1_000, 1_500), 500);
+        assert_eq!(iface_counter_delta(1_000, 1_000), 0);
+        // Interface recreated (PPPoE/VLAN redial, driver reload): the raw
+        // counter restarted below the previous sample, so the traffic since
+        // the reset is the new raw value, not zero for one interval.
+        assert_eq!(iface_counter_delta(1_000_000, 25_000), 25_000);
+        assert_eq!(iface_counter_delta(1_000_000, 0), 0);
+        // A wrapped counter must not turn into a near-u64::MAX spike.
+        assert_eq!(iface_counter_delta(u64::MAX - 10, 5), 5);
+    }
+
+    #[test]
+    fn reset_offset_from_a_previous_incarnation_does_not_pin_totals_at_zero() {
+        let raw = [25_000, 900, 40, 0, 2, 0, 1, 0];
+        let base = [1_000_000, 500, 900, 10, 5, 0, 1, 0];
+        // Counters below their offset rebase to zero; counters still above
+        // it keep it. A raw zero keeps its offset: that is also what an
+        // unreadable sysfs entry reports, and the displayed total is zero
+        // either way until traffic appears.
+        assert_eq!(
+            iface_counter_base_after_reset(raw, base),
+            [0, 500, 0, 10, 0, 0, 1, 0]
+        );
+        assert_eq!(iface_counter_base_after_reset(base, base), base);
     }
 }

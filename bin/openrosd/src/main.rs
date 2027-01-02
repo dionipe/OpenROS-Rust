@@ -687,16 +687,18 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            match openros_script::import_rsc_transactional(&mut engine, &source, "admin", dry_run) {
-                Ok(n) => {
+            match openros_script::import_rsc_reporting(&mut engine, &source, "admin", dry_run) {
+                Ok(report) => {
                     println!(
-                        "{} {n} configuration statements from {path}",
+                        "{} {} configuration statements from {path}",
                         if dry_run {
                             "Validated (dry-run)"
                         } else {
                             "Imported"
-                        }
+                        },
+                        report.statements
                     );
+                    print!("{}", report.password_note());
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
@@ -777,6 +779,18 @@ fn main() -> ExitCode {
                     eprintln!("usage: openrosd backup <save|verify|load> <file> --passphrase <pw>");
                     ExitCode::FAILURE
                 }
+            }
+        }
+        // Exit status only: the SSH login shell uses it to pick the SFTP access mode.
+        #[cfg(unix)]
+        "may-write" => {
+            let actor = std::env::var("USER").unwrap_or_default();
+            let allowed = daemon::IpcCliSession::connect(&daemon::ipc_socket_path(), &actor)
+                .is_ok_and(|mut session| session.may_write());
+            if allowed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
             }
         }
         "version" | "--version" | "-V" => {
