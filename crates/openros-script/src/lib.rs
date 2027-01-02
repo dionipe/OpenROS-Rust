@@ -1631,4 +1631,26 @@ mod tests {
         assert!(note.starts_with("No password: alice, bob."), "{note}");
         assert!(!note.contains("Carol-pass-1"));
     }
+
+    #[test]
+    fn imported_container_env_values_stay_out_of_the_log() {
+        let dir = std::env::temp_dir().join(format!("openros-env-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("envs.rsc"),
+            "/container envs\nadd name=a key=A value=ImportSecret!1\n",
+        )
+        .unwrap();
+        let mut engine = Engine::new(MockBackend::new());
+        engine.set_files_dir(dir.clone());
+        let mut vm = ScriptVm::new();
+        let mut ctx = Vec::new();
+        execute_cli_line(&mut vm, &mut engine, &mut ctx, "/import envs.rsc", "admin").unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(engine.backend().list_generic("container/envs").len(), 1);
+        let log = engine.execute("/log print", "admin").unwrap().text;
+        assert!(log.contains("name=a"), "{log}");
+        assert!(!log.contains("ImportSecret!1"), "{log}");
+    }
 }
