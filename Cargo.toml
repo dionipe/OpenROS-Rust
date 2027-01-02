@@ -56,3 +56,10 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Password hashing and WinBox EC-SRP5 are far too slow unoptimised; this keeps the
+# tests that log in (such as the rights matrix) quick.
+[profile.dev.package]
+sha2 = { opt-level = 3 }
+num-bigint = { opt-level = 3 }
+openros-auth = { opt-level = 3 }

@@ -846,6 +846,84 @@ fn parse_ros_filter_rule_fallback(
     (prefix, action, local_pref, med)
 }
 
+/// Parse a RouterOS time value into milliseconds. Accepts the canonical
+/// clock form (`00:03:00`, optionally week/day-prefixed), unit suffixes
+/// (`3m`, `1m30s`, `1s500ms`, `300ms`) and a bare number, which counts in
+/// `plain_unit_ms` (seconds for BGP hold-time, milliseconds for BFD).
+fn parse_routeros_duration_ms(raw: &str, plain_unit_ms: u64) -> Option<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return n.checked_mul(plain_unit_ms);
+    }
+    if s.contains(':') {
+        let mut parts = s.split(':');
+        let first = parts.next()?;
+        let (mut total_ms, mut cur, mut had_digit) = (0u64, 0u64, false);
+        for ch in first.chars() {
+            if let Some(d) = ch.to_digit(10) {
+                cur = cur.checked_mul(10)?.checked_add(d as u64)?;
+                had_digit = true;
+            } else if had_digit {
+                let mult = match ch {
+                    'w' | 'W' => 7 * 86_400_000,
+                    'd' | 'D' => 86_400_000,
+                    _ => return None,
+                };
+                total_ms = total_ms.checked_add(cur.checked_mul(mult)?)?;
+                cur = 0;
+                had_digit = false;
+            } else {
+                return None;
+            }
+        }
+        if !had_digit {
+            return None;
+        }
+        let rest: Option<Vec<u64>> = parts.map(|p| p.parse::<u64>().ok()).collect();
+        let rest = rest?;
+        let clock_ms = match rest.as_slice() {
+            [m, sec] => ((cur * 60 + m) * 60 + sec) * 1_000,
+            [sec] => cur * 60_000 + sec * 1_000,
+            _ => return None,
+        };
+        return total_ms.checked_add(clock_ms);
+    }
+    let (mut total_ms, mut cur, mut had_digit, mut chars) =
+        (0u64, 0u64, false, s.chars().peekable());
+    while let Some(ch) = chars.next() {
+        if let Some(d) = ch.to_digit(10) {
+            cur = cur.checked_mul(10)?.checked_add(d as u64)?;
+            had_digit = true;
+            continue;
+        }
+        if !had_digit {
+            return None;
+        }
+        let mult = match ch {
+            'w' | 'W' => 7 * 86_400_000,
+            'd' | 'D' => 86_400_000,
+            'h' | 'H' => 3_600_000,
+            'm' | 'M' if chars.peek().is_some_and(|c| matches!(c, 's' | 'S')) => {
+                chars.next();
+                1
+            }
+            'm' | 'M' => 60_000,
+            's' | 'S' => 1_000,
+            _ => return None,
+        };
+        total_ms = total_ms.checked_add(cur.checked_mul(mult)?)?;
+        cur = 0;
+        had_digit = false;
+    }
+    if had_digit {
+        return None;
+    }
+    Some(total_ms)
+}
+
 /// Build a [`RoutingConfig`] from the engine's generic tables (`routing/*` and `mpls/ldp`).
 pub fn routing_config_from_tables(
     tables: &BTreeMap<String, Vec<BTreeMap<String, String>>>,
@@ -925,7 +1003,8 @@ pub fn routing_config_from_tables(
             let hold_time = r
                 .get("hold-time")
                 .or_else(|| tmpl.and_then(|t| t.get("hold-time")))
-                .and_then(|s| s.trim_end_matches('s').parse::<u32>().ok())
+                .and_then(|s| parse_routeros_duration_ms(s, 1_000))
+                .map(|ms| (ms / 1_000) as u32)
                 .filter(|&v| v > 0);
             cfg.bgp.push(BgpConnection {
                 name: r.get("name").cloned().unwrap_or_else(|| "bgp".into()),
@@ -1094,11 +1173,13 @@ pub fn routing_config_from_tables(
             }
             let min_tx_ms = r
                 .get("min-tx")
-                .and_then(|s| s.trim_end_matches("ms").parse().ok())
+                .and_then(|s| parse_routeros_duration_ms(s, 1))
+                .map(|ms| ms as u32)
                 .unwrap_or(300);
             let min_rx_ms = r
                 .get("min-rx")
-                .and_then(|s| s.trim_end_matches("ms").parse().ok())
+                .and_then(|s| parse_routeros_duration_ms(s, 1))
+                .map(|ms| ms as u32)
                 .unwrap_or(300);
             let multiplier = r
                 .get("multiplier")
@@ -2402,5 +2483,48 @@ bgp_isp1   BGP        ---        up     03:39:19.118  Established
 
         // Legitimate, normal-looking values still render fine.
         assert!(render_frr_config(&base).is_ok());
+    }
+
+    #[test]
+    fn canonical_routeros_durations_reach_bgp_and_bfd() {
+        let row = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        for (raw, secs) in [
+            ("180", 180),
+            ("180s", 180),
+            ("3m", 180),
+            ("00:03:00", 180),
+            ("1m30s", 90),
+        ] {
+            let tables = BTreeMap::from([(
+                "routing/bgp/connection".to_string(),
+                vec![row(&[("name", "peer1"), ("hold-time", raw)])],
+            )]);
+            let cfg = routing_config_from_tables(&tables);
+            assert_eq!(cfg.bgp[0].hold_time, Some(secs), "hold-time={raw}");
+        }
+        for (raw, ms) in [
+            ("300", 300),
+            ("300ms", 300),
+            ("1s", 1_000),
+            ("00:00:01", 1_000),
+            ("1s500ms", 1_500),
+        ] {
+            let tables = BTreeMap::from([(
+                "routing/bfd/configuration".to_string(),
+                vec![row(&[
+                    ("interfaces", "ether1"),
+                    ("min-tx", raw),
+                    ("min-rx", raw),
+                ])],
+            )]);
+            let cfg = routing_config_from_tables(&tables);
+            assert_eq!(cfg.bfd[0].min_tx_ms, ms, "min-tx={raw}");
+            assert_eq!(cfg.bfd[0].min_rx_ms, ms, "min-rx={raw}");
+        }
     }
 }
