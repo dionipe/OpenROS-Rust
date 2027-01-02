@@ -39,8 +39,10 @@ pub fn parse_query(pkt: &[u8]) -> Option<DnsQuestion> {
     if (flags & 0x8000) != 0 || ((flags >> 11) & 0x0F) != 0 {
         return None;
     }
+    // Only the first question is parsed, matched and cached, so a packet
+    // claiming more questions would smuggle the rest past validation.
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
-    if qdcount == 0 {
+    if qdcount != 1 {
         return None;
     }
 
@@ -169,6 +171,48 @@ pub fn build_servfail(query_pkt: &[u8], q: &DnsQuestion) -> Vec<u8> {
 /// response must never be cached. NOERROR and NXDOMAIN are definitive.
 fn is_server_error_response(raw: &[u8]) -> bool {
     raw.len() >= 12 && matches!(raw[3] & 0x0F, 1 | 2 | 4 | 5)
+}
+
+/// True only when `raw` is a complete IN-class response whose single
+/// question is exactly (`qname`, `qtype`): the cache key carries no class,
+/// so anything else cached under it would be served to IN queries verbatim.
+fn cacheable_response(raw: &[u8], qname: &str, qtype: u16) -> bool {
+    // QR=1, opcode 0, TC=0 (a truncated answer must not be replayed to a
+    // client retrying over TCP because of the truncation), QDCOUNT=1.
+    if raw.len() < 12
+        || raw[2] & 0x80 == 0
+        || raw[2] & 0x7A != 0
+        || u16::from_be_bytes([raw[4], raw[5]]) != 1
+    {
+        return false;
+    }
+    let mut pos = 12usize;
+    let mut labels = Vec::new();
+    loop {
+        let Some(&len) = raw.get(pos) else {
+            return false;
+        };
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        let len = usize::from(len);
+        if len & 0xC0 != 0 || pos + len > raw.len() {
+            return false;
+        }
+        let Ok(label) = std::str::from_utf8(&raw[pos..pos + len]) else {
+            return false;
+        };
+        if label.contains('.') || label.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return false;
+        }
+        labels.push(label.to_ascii_lowercase());
+        pos += len;
+    }
+    pos + 4 <= raw.len()
+        && labels.join(".") == qname.trim_end_matches('.').to_ascii_lowercase()
+        && u16::from_be_bytes([raw[pos], raw[pos + 1]]) == qtype
+        && u16::from_be_bytes([raw[pos + 2], raw[pos + 3]]) == QCLASS_IN
 }
 
 fn build_error_response(query_pkt: &[u8], q: &DnsQuestion, rcode: u16) -> Vec<u8> {
@@ -598,6 +642,12 @@ impl DnsResolver {
     /// Resolve locally via static records, adlist, or cache. Returns `None` if upstream lookup needed.
     pub fn resolve_local(&mut self, query_pkt: &[u8], now: Instant) -> Option<Vec<u8>> {
         let q = parse_query(query_pkt)?;
+        // Static records, the adlist and the cache are IN-class data. A
+        // query in another class (e.g. CH) must go upstream instead of
+        // being answered with an IN record or a cached IN response.
+        if q.qclass != QCLASS_IN {
+            return None;
+        }
 
         // 1. Static records first
         if q.qtype == QTYPE_A
@@ -695,7 +745,9 @@ impl DnsResolver {
     ) {
         // Never cache a server-error response: it would shadow a later
         // successful answer from another upstream until the TTL expires.
-        if is_server_error_response(&raw_response) {
+        if is_server_error_response(&raw_response)
+            || !cacheable_response(&raw_response, &qname, qtype)
+        {
             return;
         }
         let now = Instant::now();
@@ -775,13 +827,14 @@ fn response_matches_question(
     if u16::from_be_bytes([resp[0], resp[1]]) != expected_txid {
         return false;
     }
-    // Must be a response (QR=1)
-    if (resp[2] & 0x80) == 0 {
+    // Must be a standard-query response (QR=1, opcode 0)
+    if (resp[2] & 0x80) == 0 || (resp[2] >> 3) & 0x0F != 0 {
         return false;
     }
-    // Question count must be >= 1 and wire question section must match (ASCII case-insensitive)
+    // Exactly one question, matching the query on the wire (ASCII
+    // case-insensitive); extra claimed questions are never validated.
     let qdcount = u16::from_be_bytes([resp[4], resp[5]]);
-    if qdcount == 0 {
+    if qdcount != 1 {
         return false;
     }
     let q_sec = &query[12..q.question_end];
@@ -1121,6 +1174,53 @@ mod tests {
         // A cached SERVFAIL would shadow a later successful upstream answer.
         assert!(res.resolve_local(&q, Instant::now()).is_none());
         assert!(res.cache_snapshot(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn non_in_qclass_and_multi_question_never_use_local_or_cache() {
+        let mut res = DnsResolver::default();
+        res.add_static("nas.lan", IpAddr::V4(Ipv4Addr::new(192, 168, 88, 20)));
+
+        // A CH-class query must not be answered with the IN static record;
+        // it belongs to the upstream, not the local IN-only data.
+        let mut ch = build_query(0x4444, "nas.lan", QTYPE_A);
+        let n = ch.len();
+        ch[n - 2..].copy_from_slice(&3u16.to_be_bytes()); // QCLASS=CH
+        assert!(res.resolve_local(&ch, Instant::now()).is_none());
+
+        // Multiple questions are undefined for a forwarder that only
+        // parses, matches and caches the first one.
+        let mut multi = build_query(0x4445, "nas.lan", QTYPE_A);
+        multi[4..6].copy_from_slice(&2u16.to_be_bytes()); // QDCOUNT=2
+        assert!(parse_query(&multi).is_none());
+        assert!(res.resolve_local(&multi, Instant::now()).is_none());
+
+        // A CH-class upstream answer cached under (name, qtype) would be
+        // served verbatim to the next IN query for the same name.
+        let pq = parse_query(&ch).unwrap();
+        let ch_resp = build_ip_response(&ch, &pq, IpAddr::V4(Ipv4Addr::new(10, 9, 9, 9)), 60);
+        res.insert_cache("nas.lan".into(), QTYPE_A, ch_resp, Duration::from_secs(60));
+        let in_q = build_query(0x4446, "other.lan", QTYPE_A);
+        assert!(res.resolve_local(&in_q, Instant::now()).is_none());
+        assert!(
+            res.cache_snapshot(Instant::now())
+                .iter()
+                .all(|e| e.is_static),
+            "CH answer must not enter the IN cache"
+        );
+
+        // A truncated (TC=1) answer must not be cached and replayed to a
+        // client that retries over TCP precisely because of truncation.
+        let q = build_query(0x4447, "big.test", QTYPE_A);
+        let pq = parse_query(&q).unwrap();
+        let mut tc_resp = build_ip_response(&q, &pq, IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1)), 60);
+        tc_resp[2] |= 0x02; // TC
+        res.insert_cache("big.test".into(), QTYPE_A, tc_resp, Duration::from_secs(60));
+        assert!(res.resolve_local(&q, Instant::now()).is_none());
+
+        // The normal IN path still works.
+        let q = build_query(0x4448, "nas.lan", QTYPE_A);
+        assert!(res.resolve_local(&q, Instant::now()).is_some());
     }
 
     #[test]
