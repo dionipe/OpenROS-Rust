@@ -652,6 +652,55 @@ pub struct VrfRecord {
     pub comment: String,
 }
 
+/// First routing table id handed out to a VRF created without `table=`.
+pub const VRF_TABLE_ID_BASE: u32 = 100;
+
+/// Linux reserves these routing table ids: 0 (unspec), 253 (default),
+/// 254 (main) and 255 (local). A VRF must never claim one of them, or its
+/// routes would land in a table the rest of the system already uses.
+pub fn vrf_table_id_is_reserved(table: u32) -> bool {
+    matches!(table, 0 | 253 | 254 | 255)
+}
+
+/// Lowest free VRF table id at or above [`VRF_TABLE_ID_BASE`], skipping ids
+/// already owned by an existing VRF and the reserved ids. Returns `None`
+/// only when the whole u32 space above the base is exhausted; the scan
+/// stops after at most `existing.len() + 4` steps because every step either
+/// passes an id an existing VRF owns or one of the reserved ids.
+pub fn next_free_vrf_table_id(existing: &[VrfRecord]) -> Option<u32> {
+    let mut candidate = VRF_TABLE_ID_BASE;
+    loop {
+        if !vrf_table_id_is_reserved(candidate) && !existing.iter().any(|v| v.table == candidate) {
+            return Some(candidate);
+        }
+        candidate = candidate.checked_add(1)?;
+    }
+}
+
+/// Validate a VRF about to be created against the existing ones. Sharing a
+/// table id would merge two routing domains into one kernel table, so a
+/// duplicate is refused instead of silently accepted.
+pub fn check_vrf_add(existing: &[VrfRecord], name: &str, table: u32) -> Result<(), String> {
+    if name.trim().is_empty() {
+        return Err("VRF name cannot be empty".into());
+    }
+    if existing.iter().any(|v| v.name == name) {
+        return Err(format!("VRF '{name}' already exists"));
+    }
+    if vrf_table_id_is_reserved(table) {
+        return Err(format!(
+            "VRF table {table} is reserved (0=unspec, 253=default, 254=main, 255=local)"
+        ));
+    }
+    if let Some(owner) = existing.iter().find(|v| v.table == table) {
+        return Err(format!(
+            "VRF table {table} is already used by VRF '{}'",
+            owner.name
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallRuleRecord {
     pub id: String,
@@ -3746,12 +3795,7 @@ impl SystemBackend for MockBackend {
         table: u32,
         comment: String,
     ) -> Result<String, String> {
-        if name.trim().is_empty() {
-            return Err("VRF name cannot be empty".into());
-        }
-        if self.vrfs.iter().any(|v| v.name == name) {
-            return Err(format!("VRF '{name}' already exists"));
-        }
+        check_vrf_add(&self.vrfs, &name, table)?;
         let id = self.alloc_id();
         self.vrfs.push(VrfRecord {
             id: id.clone(),

@@ -391,7 +391,7 @@ pub mod native {
         DnsSettings, DnsStaticRecord, FirewallRuleRecord, InterfaceListMemberRecord,
         InterfaceListRecord, InterfaceRecord, IpAddressRecord, IpPoolRecord, Ipv6AddressRecord,
         Ipv6RouteRecord, MockBackend, ResourceSnapshot, RouteRecord, StateSnapshot, SystemBackend,
-        VlanRecord, VlanUpdate, VrfRecord, expand_vlan_ids,
+        VlanRecord, VlanUpdate, VrfRecord, check_vrf_add, expand_vlan_ids,
     };
 
     use super::{deterministic_port_names, parse_proc_meminfo, parse_proc_uptime};
@@ -2523,6 +2523,9 @@ pub mod native {
             table: u32,
             comment: String,
         ) -> Result<String, String> {
+            // Validate before touching the kernel so a duplicate/reserved
+            // table id cannot leave a half-created VRF device behind.
+            check_vrf_add(&self.shadow.list_vrfs(), &name, table)?;
             let handle = self.handle.clone();
             let vrf_name = name.clone();
             self.run_nl(async move {

@@ -22,6 +22,7 @@ use openros_model::{MENUS, MenuSpec, Value, resolve_prefix};
 use openros_store::{ChangeHistory, ConfigStore};
 use openros_sys::{
     BridgePortUpdate, BridgeUpdate, DnsSettings, StateSnapshot, SystemBackend, VlanUpdate,
+    next_free_vrf_table_id,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7595,11 +7596,19 @@ impl<B: SystemBackend> Engine<B> {
                             .collect()
                     })
                     .unwrap_or_default();
-                let table: u32 = kv
+                // Without table= each VRF gets its own routing table id;
+                // defaulting every VRF to the same id would merge their
+                // routing domains. An explicit table= is validated by the
+                // backend (duplicate/reserved ids are refused).
+                let table: u32 = match kv
                     .get("table")
                     .map(|t| t.parse().map_err(|_| format!("invalid table '{t}'")))
                     .transpose()?
-                    .unwrap_or(100);
+                {
+                    Some(table) => table,
+                    None => next_free_vrf_table_id(&self.backend.list_vrfs())
+                        .ok_or("no free VRF routing table id")?,
+                };
                 let comment = kv.get("comment").cloned().unwrap_or_default();
                 let id = self.backend.add_vrf(name, interfaces, table, comment)?;
                 Ok(ret_output(id))
@@ -17826,6 +17835,52 @@ mod tests {
                 .execute("/interface ethernet monitor does-not-exist", "admin")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn vrf_add_allocates_distinct_table_ids() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute("/ip vrf add name=tenant-a", "admin")
+            .unwrap();
+        engine
+            .execute("/ip vrf add name=tenant-b", "admin")
+            .unwrap();
+        let tables: Vec<u32> = engine
+            .backend()
+            .list_vrfs()
+            .iter()
+            .map(|v| v.table)
+            .collect();
+        assert_eq!(tables, vec![100, 101]);
+
+        // An explicit table already owned by another VRF must be refused,
+        // not silently shared (that would merge the two routing domains).
+        let dup = engine.execute("/ip vrf add name=tenant-c table=100", "admin");
+        assert!(dup.is_err(), "duplicate VRF table accepted: {dup:?}");
+        // Reserved Linux table ids (main) must be refused too.
+        let reserved = engine.execute("/ip vrf add name=tenant-d table=254", "admin");
+        assert!(
+            reserved.is_err(),
+            "reserved VRF table accepted: {reserved:?}"
+        );
+        assert_eq!(engine.backend().list_vrfs().len(), 2);
+
+        // Explicit free ids still work, and auto-allocation keeps picking
+        // the lowest unused id.
+        engine
+            .execute("/ip vrf add name=tenant-e table=200", "admin")
+            .unwrap();
+        engine
+            .execute("/ip vrf add name=tenant-f", "admin")
+            .unwrap();
+        let tables: Vec<u32> = engine
+            .backend()
+            .list_vrfs()
+            .iter()
+            .map(|v| v.table)
+            .collect();
+        assert_eq!(tables, vec![100, 101, 200, 102]);
     }
 
     #[test]
