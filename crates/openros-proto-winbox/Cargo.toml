@@ -9,6 +9,7 @@ aes = { workspace = true }
 cbc = { workspace = true }
 hmac = { workspace = true }
 num-bigint = { workspace = true }
+openros-backup = { path = "../openros-backup" }
 openros-auth = { path = "../openros-auth" }
 openros-cli = { path = "../openros-cli" }
 openros-daemons = { path = "../openros-daemons" }

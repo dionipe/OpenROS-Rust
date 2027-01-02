@@ -474,7 +474,19 @@ fn sync_runtime_services(rt: &SharedRuntime) {
         .get("user/ssh-keys")
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    sync_ssh_passwd(&users, ssh_key_rows);
+    // The same rights that a download through WinBox asks for.
+    let backup_readers: Vec<&str> = {
+        let auth = rt.auth.lock().expect("auth mutex poisoned");
+        users
+            .iter()
+            .filter_map(|u| u.get("name").map(String::as_str))
+            .filter(|name| {
+                auth.has_policy(name, openros_auth::Policy::Ftp)
+                    && auth.has_policy(name, openros_auth::Policy::Sensitive)
+            })
+            .collect()
+    };
+    sync_ssh_passwd(&backup_readers, &users, ssh_key_rows);
 
     // 3. Sync live DNS caching proxy
     {
@@ -1138,6 +1150,11 @@ fn script_touches_user_mgmt(script: &str) -> bool {
 /// Highest SSH uid handed out since boot (cleared on reboot).
 const SSH_UID_MARK: &str = "/run/openros-ssh.next-uid";
 
+/// A stored user name becomes a home directory and a field of `/etc/passwd`.
+fn ssh_account_name_ok(name: &str) -> bool {
+    openros_engine::is_plain_name(name) && !name.contains(|c: char| c == ':' || c.is_control())
+}
+
 /// SSH uids for `names`. The IPC socket identifies a session by its uid, so an
 /// account keeps the uid it already has in `passwd`, and a uid is never handed to
 /// another account while sessions of its former owner may still be running.
@@ -1211,7 +1228,49 @@ fn write_authorized_keys(path: &Path, keys: &[String]) {
     }
 }
 
+/// `group` file content with the accounts that may read backup files.
+fn with_backup_group(group: &str, members: &[&str]) -> String {
+    let mut lines: Vec<String> = group
+        .lines()
+        .filter(|line| !line.starts_with("openros-backup:"))
+        .map(str::to_string)
+        .collect();
+    let gid = openros_backup::BACKUP_GID;
+    lines.push(format!("openros-backup:x:{gid}:{}", members.join(",")));
+    lines.push(String::new());
+    lines.join("\n")
+}
+
+/// Put the backup group into the `group` file at `path` without losing other
+/// groups: a file that cannot be read is left alone, and the new content replaces
+/// the old one in a single rename.
+fn update_group_file(path: &Path, members: &[&str]) -> std::io::Result<()> {
+    // Command sessions and the watcher thread both get here.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let group = std::fs::read_to_string(path)?;
+    let next = with_backup_group(&group, members);
+    if next == group {
+        return Ok(());
+    }
+    let temporary = path.with_extension(format!("openros-{}", std::process::id()));
+    let written = std::fs::write(&temporary, next).and_then(|()| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o644))?;
+        }
+        std::fs::rename(&temporary, path)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
 fn sync_ssh_passwd(
+    backup_readers: &[&str],
     user_rows: &[BTreeMap<String, String>],
     ssh_key_rows: &[BTreeMap<String, String>],
 ) {
@@ -1226,6 +1285,10 @@ fn sync_ssh_passwd(
         .and_then(|u| u.get("password"))
         .map(String::as_str)
         .unwrap_or("");
+    if let Err(e) = update_group_file(Path::new("/etc/group"), backup_readers) {
+        eprintln!("warning: cannot update /etc/group: {e}");
+    }
+
     // Hardened production posture: root is always locked & cannot log in via SSH
     let mut lines = vec!["root:x:0:0:root:/root:/sbin/nologin".to_string()];
     let mut shadow_lines = vec!["root:!:19700:0:99999:7:::".to_string()];
@@ -1262,7 +1325,7 @@ fn sync_ssh_passwd(
         .iter()
         .filter(|u| u.get("disabled").map(String::as_str) != Some("yes"))
         .filter_map(|u| u.get("name").map(String::as_str))
-        .filter(|name| *name != "root" && !name.trim().is_empty())
+        .filter(|name| *name != "root" && !name.trim().is_empty() && ssh_account_name_ok(name))
         .collect();
     let mark = std::fs::read_to_string(SSH_UID_MARK)
         .ok()
@@ -1279,7 +1342,7 @@ fn sync_ssh_passwd(
         let Some(name) = u.get("name") else {
             continue;
         };
-        if name == "root" || name.trim().is_empty() {
+        if name == "root" || name.trim().is_empty() || !ssh_account_name_ok(name) {
             continue;
         }
         added_any = true;
@@ -1575,6 +1638,8 @@ pub fn run_unified_daemon(
         );
     }
 
+    engine.warn_unsafe_names();
+
     // Apply firewall rules, IP/IPv6 sysctl settings, QoS, IPsec, and VPN/PPP services on daemon startup
     {
         let boot_snap = engine.backend().snapshot();
@@ -1603,6 +1668,10 @@ pub fn run_unified_daemon(
         openros_engine::apply_ip_and_ipv6_settings_from_snapshot(&boot_snap);
         // [D-06] Re-apply Simple Queue / Queue Tree via unified QoS compiler at boot
         let _ = openros_engine::apply_qos_from_snapshot(&boot_snap);
+        for problem in openros_engine::vpn_render_problems(&boot_snap) {
+            eprintln!("warning: {problem}");
+            engine.record_log("ppp,warning", problem);
+        }
         let _ = openros_engine::apply_vpn_and_ppp_from_snapshot(&boot_snap);
         // [F-03] Apply IPsec swanctl.conf on boot (retry briefly if charon VICI socket is still coming up)
         if boot_snap
@@ -1667,6 +1736,21 @@ pub fn run_unified_daemon(
     });
 
     sync_runtime_services(&shared);
+
+    // Backups left by an earlier release, then files that arrive by upload.
+    let files_dir = shared
+        .engine
+        .lock()
+        .expect("engine mutex poisoned")
+        .files_dir()
+        .to_path_buf();
+    openros_backup::protect_backups(&files_dir);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            openros_backup::protect_backups(&files_dir);
+        }
+    });
     openros_daemons::romon::spawn_romon_listener(Arc::clone(&shared.romon_state));
 
     let webfig_tls = load_webfig_tls();
@@ -3456,6 +3540,47 @@ impl CliSession for IpcCliSession {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn updating_the_backup_group_keeps_the_other_groups() {
+        let dir = std::env::temp_dir().join(format!("openros-group-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("group");
+
+        // Nothing to read: nothing is written.
+        assert!(super::update_group_file(&path, &["admin"]).is_err());
+        assert!(!path.exists());
+
+        let others = "root:x:0:\nfrr:x:101:\nfrrvty:x:102:frr\nopenros:x:103:\n";
+        std::fs::write(&path, others).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for turn in 0..50 {
+                        let members: &[&str] = if turn % 2 == 0 { &["admin"] } else { &[] };
+                        super::update_group_file(&path, members).unwrap();
+                    }
+                });
+            }
+        });
+        super::update_group_file(&path, &["admin"]).unwrap();
+        let gid = openros_backup::BACKUP_GID;
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{others}openros-backup:x:{gid}:admin\n")
+        );
+
+        // An unchanged file is not replaced, and no temporary file stays behind.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inode = std::fs::metadata(&path).unwrap().ino();
+            super::update_group_file(&path, &["admin"]).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
 
     /// A router with one account, `nobody`, which is uid 65534 in `/etc/passwd`.
