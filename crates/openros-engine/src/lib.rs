@@ -1090,10 +1090,10 @@ impl<B: SystemBackend> Engine<B> {
                 return Ok(CommandOutput::message(self.export_all_for(inc_sens)));
             }
             "/ping" | "ping" | "/tool/ping" | "tool/ping" => {
-                return self.exec_ping(&tokens[1..]);
+                return self.exec_ping(&tokens[1..], actor);
             }
             "/traceroute" | "traceroute" | "/tool/traceroute" | "tool/traceroute" => {
-                return self.exec_traceroute(&tokens[1..]);
+                return self.exec_traceroute(&tokens[1..], actor);
             }
             "/undo" | "undo" if tokens.len() == 1 => {
                 if !self.actor_has_policy(actor, openros_auth::Policy::Write) {
@@ -1151,13 +1151,13 @@ impl<B: SystemBackend> Engine<B> {
 
         if tokens.len() >= 2 && matches!(tokens[0].as_str(), "/tool" | "tool") {
             if tokens[1] == "ping" {
-                return self.exec_ping(&tokens[2..]);
+                return self.exec_ping(&tokens[2..], actor);
             }
             if tokens[1] == "traceroute" {
-                return self.exec_traceroute(&tokens[2..]);
+                return self.exec_traceroute(&tokens[2..], actor);
             }
             if tokens[1] == "torch" {
-                return self.exec_torch(&tokens[2..]);
+                return self.exec_torch(&tokens[2..], actor);
             }
         }
 
@@ -1207,13 +1207,13 @@ impl<B: SystemBackend> Engine<B> {
                     }
                 }
                 if menu_path == "tool/ping" {
-                    return self.exec_ping(&args);
+                    return self.exec_ping(&args, actor);
                 }
                 if menu_path == "tool/traceroute" {
-                    return self.exec_traceroute(&args);
+                    return self.exec_traceroute(&args, actor);
                 }
                 if menu_path == "tool/torch" {
-                    return self.exec_torch(&args);
+                    return self.exec_torch(&args, actor);
                 }
                 self.context = menu_path.split('/').map(String::from).collect();
                 Ok(CommandOutput::empty())
@@ -2531,7 +2531,22 @@ impl<B: SystemBackend> Engine<B> {
         }
     }
 
-    fn exec_torch(&self, args: &[String]) -> Result<CommandOutput, String> {
+    /// Ping, traceroute and torch are read-only verbs on the resolved-menu
+    /// path, which demands `Policy::Read` before dispatch. The shortcut
+    /// spellings (`/ping`, `/tool ping`, `/tool torch`, ...) return before
+    /// that check, so the tools enforce it themselves: an account that may
+    /// only open a terminal (winbox/web/rest-api, no read) must not probe
+    /// the network from the router or read live per-flow torch metadata.
+    fn require_read_policy(&self, actor: &str) -> Result<(), String> {
+        if self.actor_has_policy(actor, openros_auth::Policy::Read) {
+            Ok(())
+        } else {
+            Err("not enough permissions".into())
+        }
+    }
+
+    fn exec_torch(&self, args: &[String], actor: &str) -> Result<CommandOutput, String> {
+        self.require_read_policy(actor)?;
         let (pos, kv) = parse_args(args);
         let iface = kv
             .get("interface")
@@ -2751,7 +2766,8 @@ impl<B: SystemBackend> Engine<B> {
         })
     }
 
-    fn exec_ping(&self, args: &[String]) -> Result<CommandOutput, String> {
+    fn exec_ping(&self, args: &[String], actor: &str) -> Result<CommandOutput, String> {
+        self.require_read_policy(actor)?;
         let (pos, kv) = parse_args(args);
         let host = kv
             .get("address")
@@ -2797,7 +2813,8 @@ impl<B: SystemBackend> Engine<B> {
         Ok(CommandOutput::message(text))
     }
 
-    fn exec_traceroute(&self, args: &[String]) -> Result<CommandOutput, String> {
+    fn exec_traceroute(&self, args: &[String], actor: &str) -> Result<CommandOutput, String> {
+        self.require_read_policy(actor)?;
         let (pos, kv) = parse_args(args);
         let host = kv
             .get("address")
@@ -9997,7 +10014,7 @@ impl<B: SystemBackend> Engine<B> {
                 Ok(CommandOutput::empty())
             }
 
-            ("tool/torch", "print") => self.exec_torch(args),
+            ("tool/torch", "print") => self.exec_torch(args, actor),
             ("interface/wireguard/peers", "print") => {
                 let raw_rows = self.backend.list_generic("interface/wireguard/peers");
                 let live_wg = read_wg_peer_dump();
@@ -19873,6 +19890,47 @@ mod tests {
                 .execute("/system reset-configuration", "admin")
                 .is_ok(),
             "full admin can run /system reset-configuration"
+        );
+    }
+
+    #[test]
+    fn tool_shortcuts_require_read_policy_like_the_verb_path() {
+        let mut engine = Engine::new(MockBackend::new());
+        for line in [
+            "/user group add name=terminal-only policy=winbox,web,rest-api",
+            "/user add name=limited group=terminal-only password=<redacted>",
+            "/user add name=viewer group=read password=<redacted>",
+        ] {
+            engine.execute(line, "admin").unwrap();
+        }
+
+        // The resolved-verb path already classifies ping/traceroute/torch as
+        // read-only verbs and demands Policy::Read; every shortcut spelling of
+        // the same tools must demand it too, or an account that may only open
+        // a terminal (winbox/web/rest-api, no read) can still probe the
+        // network from the router and read live per-flow torch metadata.
+        for line in [
+            "/ping 192.0.2.1 count=1",
+            "ping 192.0.2.1 count=1",
+            "/tool/ping 192.0.2.1 count=1",
+            "/tool ping 192.0.2.1 count=1",
+            "/traceroute 192.0.2.1",
+            "/tool/traceroute 192.0.2.1",
+            "/tool traceroute 192.0.2.1",
+            "/tool torch interface=ether1 duration=1",
+        ] {
+            let err = engine
+                .execute(line, "limited")
+                .expect_err("tool shortcuts must require the read policy");
+            assert!(err.contains("not enough permissions"), "{line}: {err}");
+        }
+
+        // A read account keeps working through the same shortcuts.
+        assert!(engine.execute("/ping 192.0.2.1 count=1", "viewer").is_ok());
+        assert!(
+            engine
+                .execute("/tool ping 192.0.2.1 count=1", "viewer")
+                .is_ok()
         );
     }
 
