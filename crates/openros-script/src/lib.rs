@@ -12,7 +12,7 @@
 //! - `/import` declarative `.rsc` replay with `dry_run` mode
 //! - Event hooks (`DhcpLease`, `PppUp`, `PppDown`, `NetwatchUp`, `NetwatchDown`)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use openros_engine::{CommandOutput, Engine};
 use openros_sys::SystemBackend;
@@ -402,12 +402,16 @@ impl ScriptVm {
         for ops in [
             &["||"][..],
             &["&&"],
+            &["|"],
+            &["^"],
+            &["&"],
             &["!="],
             &["<="],
             &[">="],
             &["="],
             &["<"],
             &[">"],
+            &["<<", ">>"],
             &["."],
             &["+"],
             &["-"],
@@ -846,14 +850,72 @@ pub fn import_rsc_transactional<B: SystemBackend>(
     actor: &str,
     dry_run: bool,
 ) -> Result<usize, String> {
+    import_rsc_reporting(engine, source, actor, dry_run).map(|report| report.statements)
+}
+
+/// What an import did, for the message shown to the operator.
+pub struct ImportReport {
+    pub statements: usize,
+    /// Accounts this import left without a password, which therefore cannot log in.
+    pub needs_password: Vec<String>,
+}
+
+impl ImportReport {
+    /// A line naming those accounts, or nothing when there are none.
+    pub fn password_note(&self) -> String {
+        if self.needs_password.is_empty() {
+            return String::new();
+        }
+        format!(
+            "No password: {}. Set one (/user set <name> password=... disabled=no) before they can log in.\n",
+            self.needs_password.join(", ")
+        )
+    }
+}
+
+fn locked_accounts<B: SystemBackend>(engine: &Engine<B>) -> BTreeSet<String> {
+    engine
+        .backend()
+        .list_generic("user")
+        .into_iter()
+        // The locked-password marks of `openros_auth::is_locked_password`.
+        .filter(|row| matches!(row.get("password").map(String::as_str), Some("!" | "*")))
+        .filter_map(|mut row| row.remove("name"))
+        .collect()
+}
+
+fn import_counting_locked<B: SystemBackend>(
+    engine: &mut Engine<B>,
+    source: &str,
+    actor: &str,
+) -> Result<ImportReport, String> {
+    let before = locked_accounts(engine);
+    let statements = import_rsc(engine, source, actor)?;
+    let needs_password = locked_accounts(engine)
+        .difference(&before)
+        .cloned()
+        .collect();
+    Ok(ImportReport {
+        statements,
+        needs_password,
+    })
+}
+
+/// [`import_rsc_transactional`] that also reports the accounts still waiting for a password.
+pub fn import_rsc_reporting<B: SystemBackend>(
+    engine: &mut Engine<B>,
+    source: &str,
+    actor: &str,
+    dry_run: bool,
+) -> Result<ImportReport, String> {
     if dry_run {
         // [H-06] Run dry-run on an isolated MockBackend snapshot so the live kernel is never touched.
         let mut mock = openros_sys::MockBackend::new();
         mock.restore(engine.backend().snapshot())?;
         let mut dry_engine = Engine::new(mock);
-        return import_rsc(&mut dry_engine, source, actor);
+        return import_counting_locked(&mut dry_engine, source, actor);
     }
-    import_rsc(engine, source, actor)
+    import_counting_locked(engine, source, actor)
 }
 
 /// Execute a single interactive CLI line with full RouterOS scripting support:
@@ -914,12 +976,14 @@ pub fn execute_cli_line<B: SystemBackend>(
             .map_err(|e| format!("failed to read '{}': {e}", path.display()))?;
         let saved_ctx = engine.context().to_vec();
         engine.set_context(Vec::new());
-        let count = import_rsc_transactional(engine, &source, actor, dry_run);
+        let report = import_rsc_reporting(engine, &source, actor, dry_run);
         engine.set_context(saved_ctx);
-        let n = count?;
+        let report = report?;
         return Ok(CommandOutput::message(format!(
-            "{} {n} lines from {raw_name}\n",
-            if dry_run { "Validated" } else { "Imported" }
+            "{} {} lines from {raw_name}\n{}",
+            if dry_run { "Validated" } else { "Imported" },
+            report.statements,
+            report.password_note()
         )));
     }
 
@@ -1186,7 +1250,17 @@ fn split_binary_op<'a>(s: &'a str, ops: &[&'a str]) -> Option<(&'a str, &'a str,
             {
                 continue;
             }
-            if (op == "<" || op == ">") && bytes.get(i + 1) == Some(&b'=') {
+            if (op == "<" || op == ">")
+                && (bytes.get(i + 1) == Some(&b'=')
+                    || bytes[i - 1] == bytes[i]
+                    || bytes.get(i + 1) == Some(&bytes[i]))
+            {
+                continue;
+            }
+            // Avoid splitting `&&`/`||` when searching for bitwise `&`/`|`
+            if (op == "&" || op == "|")
+                && (bytes[i - 1] == bytes[i] || bytes.get(i + 1) == Some(&bytes[i]))
+            {
                 continue;
             }
             // Only treat `.` as string concat when surrounded by spaces or quotes/vars
@@ -1238,6 +1312,22 @@ fn apply_binary_op(op: &str, lhs: ScriptVal, rhs: ScriptVal) -> Result<ScriptVal
         "<=" => Ok(ScriptVal::Bool(lhs.as_i64()? <= rhs.as_i64()?)),
         ">" => Ok(ScriptVal::Bool(lhs.as_i64()? > rhs.as_i64()?)),
         ">=" => Ok(ScriptVal::Bool(lhs.as_i64()? >= rhs.as_i64()?)),
+        "&" => Ok(ScriptVal::Int(lhs.as_i64()? & rhs.as_i64()?)),
+        "|" => Ok(ScriptVal::Int(lhs.as_i64()? | rhs.as_i64()?)),
+        "^" => Ok(ScriptVal::Int(lhs.as_i64()? ^ rhs.as_i64()?)),
+        "<<" | ">>" => {
+            let shift =
+                u32::try_from(rhs.as_i64()?).map_err(|_| "shift count out of range".to_string())?;
+            let value = lhs.as_i64()?;
+            let shifted = if op == "<<" {
+                value.checked_shl(shift)
+            } else {
+                value.checked_shr(shift)
+            };
+            shifted
+                .map(ScriptVal::Int)
+                .ok_or_else(|| "shift count out of range".to_string())
+        }
         "&&" => Ok(ScriptVal::Bool(lhs.is_truthy() && rhs.is_truthy())),
         "||" => Ok(ScriptVal::Bool(lhs.is_truthy() || rhs.is_truthy())),
         _ => Err(format!("unsupported operator '{op}'")),
@@ -1395,6 +1485,30 @@ mod tests {
     }
 
     #[test]
+    fn bitwise_operators_evaluate_as_integers() {
+        let mut engine = Engine::new(openros_sys::MockBackend::default());
+        let mut vm = ScriptVm::new();
+        let out = vm
+            .eval(
+                ":put (5 & 3); :put (5 | 3); :put (5 ^ 3); :put (1 << 4); \
+                 :put (256 >> 4); :put (1 + 2 << 3); :put (2 * 3 & 6); \
+                 :put (1 | 2 & 3); :put (-8 >> 2); :put ((5 & 3) = 1); \
+                 :put (true && true); :put (false || true)",
+                &mut engine,
+                "admin",
+            )
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                "1", "7", "6", "16", "16", "24", "6", "3", "-2", "true", "true", "true"
+            ]
+        );
+        assert!(vm.eval(":put (1 << 64)", &mut engine, "admin").is_err());
+        assert!(vm.eval(":put (1 << -1)", &mut engine, "admin").is_err());
+    }
+
+    #[test]
     fn script_builtins_len_typeof_pick() {
         let mut engine = Engine::new(openros_sys::MockBackend::default());
         let mut vm = ScriptVm::new();
@@ -1495,5 +1609,26 @@ mod tests {
                 .iter()
                 .any(|u| u.get("name").map(String::as_str) == Some("extra"))
         );
+    }
+
+    #[test]
+    fn import_names_the_accounts_that_need_a_password() {
+        let mut engine = Engine::new(openros_sys::MockBackend::new());
+        // Already locked before the import, so not something this import left behind.
+        engine
+            .execute("/user add name=keyonly group=read", "admin")
+            .unwrap();
+        let source = "/user add name=alice group=write disabled=yes\n\
+                      /user add name=bob group=read disabled=yes\n\
+                      /user add name=carol group=read password=Carol-pass-1\n";
+
+        let preview = import_rsc_reporting(&mut engine, source, "admin", true).unwrap();
+        assert_eq!(preview.needs_password, ["alice", "bob"]);
+
+        let report = import_rsc_reporting(&mut engine, source, "admin", false).unwrap();
+        assert_eq!(report.needs_password, ["alice", "bob"]);
+        let note = report.password_note();
+        assert!(note.starts_with("No password: alice, bob."), "{note}");
+        assert!(!note.contains("Carol-pass-1"));
     }
 }
