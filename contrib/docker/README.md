@@ -109,11 +109,12 @@ docker compose logs -f openros
 docker compose ps
 ```
 
-The example exposes the default service ports on all interfaces. If you change
-a port in `/ip service`, update the matching mapping in `docker-compose.yml`.
-On an untrusted network, restrict the published ports to localhost (for example
-`"127.0.0.1:8291:8291"`) or firewall them on the host until the admin password
-is set.
+The example binds management ports to `127.0.0.1` by default. Use an SSH
+tunnel, a reverse proxy, or a trusted management network address to reach
+WebFig/WinBox/API/SSH; never publish those ports publicly before setting an
+admin password. If you change a port in `/ip service`, update the matching
+mapping in `docker-compose.yml`. Publish only the WireGuard UDP port needed for
+the tunnel.
 
 Persistent state is stored in `./rw` on the host:
 
@@ -177,6 +178,33 @@ Environment options supported by `entrypoint.sh`:
 
 Persistent state must be mounted at `/rw`; `openrosd` reads its config, keys,
 and marker files from that fixed path.
+
+## Container hardening
+
+The example `docker-compose.yml` applies these defaults:
+
+- `security_opt: no-new-privileges:true`.
+- `cap_drop: ALL` followed by only `NET_ADMIN`, `NET_RAW`, `NET_BIND_SERVICE`,
+  `CHOWN`, `SETGID`, and `SETUID`. The latter three are required by the
+  entrypoint and Dropbear when OpenROS switches to the account shell; add any
+  other capability only when a feature explicitly needs it.
+- Writable container root filesystem (do **not** add `read_only: true`): the
+  daemon updates `/etc/passwd`, `/etc/shadow`, and `/etc/resolv.conf` when
+  accounts or DNS settings change. The image pre-creates `/etc/dropbear` as a
+  symlink to `/rw/etc/dropbear` and adds `/bin/openrosd-ssh-shell` to
+  `/etc/shells`, while `/run` and `/tmp` remain writable tmpfs mounts.
+- Management ports bound to `127.0.0.1`; publish the WireGuard UDP port only
+  when needed.
+- `pids_limit`, `mem_limit`, `cpus`, and bounded `json-file` logging to limit
+  resource and disk exhaustion.
+- `init: true` and a healthcheck over the container IPC socket.
+
+Run OpenROS as root inside the container (nftables, netlink, Dropbear, and the
+entrypoint's ownership changes need it), but do not mount the Docker socket,
+host root filesystem, or unrelated host paths into the container. Pin the image
+tag or digest in production, back up `/rw`, and rotate credentials after any
+suspected exposure. If you enable WebFig HTTPS or API TLS, terminate it with
+valid certificates rather than disabling verification.
 
 ## Capabilities and networking
 

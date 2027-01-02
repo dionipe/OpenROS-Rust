@@ -59,7 +59,10 @@ COPY contrib/docker/openrosd-ssh-shell /bin/openrosd-ssh-shell
 COPY contrib/docker/entrypoint.sh /usr/local/bin/openros-entrypoint
 
 RUN chmod 0755 /bin/openrosd /bin/openrosd-ssh-shell /usr/local/bin/openros-entrypoint \
-    && mkdir -p /rw /run/openros-ssh/admin/.ssh /etc/openros/packages.d /etc/dropbear
+    && mkdir -p /rw /run/openros-ssh/admin/.ssh /etc/openros/packages.d \
+    && ln -s /rw/etc/dropbear /etc/dropbear \
+    && (grep -qx '/bin/openrosd-ssh-shell' /etc/shells 2>/dev/null \
+        || printf '%s\n' '/bin/openrosd-ssh-shell' >> /etc/shells)
 
 EXPOSE 22 53/udp 80 443 8291 8728 8729
 

@@ -5,24 +5,27 @@ RW_DIR="/rw"
 
 mkdir -p \
     "/run/openros-ssh/admin/.ssh" \
-    "/etc/openros/packages.d" \
     "$RW_DIR/etc/openros" \
     "$RW_DIR/etc/dropbear" \
     "$RW_DIR/files" \
     "$RW_DIR/packages" \
     "$RW_DIR/upgrade"
 
-# /etc is writable but ephemeral in a container; keep Dropbear host keys on /rw.
+mkdir -p "/etc/openros/packages.d" 2>/dev/null || true
+
+# /etc is ephemeral in a container; keep Dropbear host keys on /rw. The image
+# pre-creates this symlink so the container can run with a read-only rootfs.
 if [ ! -L /etc/dropbear ]; then
-    rm -rf /etc/dropbear
-    ln -s "$RW_DIR/etc/dropbear" /etc/dropbear
+    rm -rf /etc/dropbear 2>/dev/null || true
+    ln -s "$RW_DIR/etc/dropbear" /etc/dropbear 2>/dev/null || true
 fi
 
+chmod 700 "$RW_DIR/etc/dropbear" 2>/dev/null || true
 chmod 1777 "$RW_DIR/files" 2>/dev/null || true
 chown -R 1000:1000 /run/openros-ssh/admin 2>/dev/null || true
 
 if [ -f /etc/shells ] && ! grep -qx '/bin/openrosd-ssh-shell' /etc/shells; then
-    printf '%s\n' '/bin/openrosd-ssh-shell' >> /etc/shells
+    printf '%s\n' '/bin/openrosd-ssh-shell' >> /etc/shells 2>/dev/null || true
 fi
 
 # Self-signed WebFig HTTPS certificate, persisted on /rw (openrosd reads /rw first).
@@ -41,6 +44,7 @@ fi
 SSH_KEY="$RW_DIR/etc/dropbear/dropbear_ed25519_host_key"
 if [ ! -s "$SSH_KEY" ] && [ -x /usr/bin/dropbearkey ]; then
     dropbearkey -t ed25519 -f "$SSH_KEY" >/dev/null 2>&1 || true
+    chmod 600 "$SSH_KEY" 2>/dev/null || true
 fi
 
 # Native Dropbear SSH. Root login and blank passwords are rejected.
