@@ -641,8 +641,9 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openros-auth"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
+ "getrandom",
  "hmac",
  "num-bigint",
  "pbkdf2",
@@ -653,11 +654,12 @@ dependencies = [
 
 [[package]]
 name = "openros-backup"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "aes",
  "cbc",
  "hmac",
+ "libc",
  "openros-sys",
  "pbkdf2",
  "serde_json",
@@ -667,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "openros-cli"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "nix 0.29.0",
  "openros-engine",
@@ -679,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "openros-daemons"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "regex",
  "serde",
@@ -690,14 +692,14 @@ dependencies = [
 
 [[package]]
 name = "openros-ebpf"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "openros-engine"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "libc",
  "openros-auth",
@@ -718,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "openros-firewall"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "openros-sys",
  "serde",
@@ -727,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "openros-model"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -735,14 +737,14 @@ dependencies = [
 
 [[package]]
 name = "openros-pkgsig"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "ed25519-dalek",
 ]
 
 [[package]]
 name = "openros-proto-rest"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "base64",
  "openros-auth",
@@ -760,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "openros-proto-rosapi"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "openros-auth",
  "openros-engine",
@@ -772,13 +774,14 @@ dependencies = [
 
 [[package]]
 name = "openros-proto-winbox"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "aes",
  "cbc",
  "hmac",
  "num-bigint",
  "openros-auth",
+ "openros-backup",
  "openros-cli",
  "openros-daemons",
  "openros-engine",
@@ -797,14 +800,14 @@ dependencies = [
 
 [[package]]
 name = "openros-qos"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "openros-routing"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -812,7 +815,7 @@ dependencies = [
 
 [[package]]
 name = "openros-script"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "openros-engine",
  "openros-sys",
@@ -820,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "openros-store"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "openros-sys",
  "serde",
@@ -829,7 +832,7 @@ dependencies = [
 
 [[package]]
 name = "openros-sys"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "futures",
  "genetlink",
@@ -848,14 +851,14 @@ dependencies = [
 
 [[package]]
 name = "openros-verify"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "openros-pkgsig",
 ]
 
 [[package]]
 name = "openros-vpn"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
  "base64",
  "num-bigint",
@@ -865,8 +868,9 @@ dependencies = [
 
 [[package]]
 name = "openrosd"
-version = "0.8.15"
+version = "0.9.0"
 dependencies = [
+ "num-bigint",
  "openros-auth",
  "openros-backup",
  "openros-cli",
@@ -884,6 +888,7 @@ dependencies = [
  "openros-sys",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
 ]
 

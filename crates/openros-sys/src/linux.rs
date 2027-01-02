@@ -110,6 +110,55 @@ pub fn parse_pool_range(range: &str) -> Result<(std::net::Ipv4Addr, std::net::Ip
     }
 }
 
+/// Split a RouterOS gateway into its address part and optional `%interface`
+/// scope, e.g. `fe80::1%ether1` -> `("fe80::1", Some("ether1"))`.
+fn split_gateway_scope(gateway: &str) -> Result<(&str, Option<&str>), String> {
+    let gateway = gateway.trim();
+    match gateway.split_once('%') {
+        Some((address, interface)) => {
+            let interface = interface.trim();
+            if address.trim().is_empty() || interface.is_empty() || interface.contains('%') {
+                return Err(format!("invalid gateway '{gateway}'"));
+            }
+            Ok((address.trim(), Some(interface)))
+        }
+        None => Ok((gateway, None)),
+    }
+}
+
+/// Parse an IPv4 route gateway: an address, `address%interface`, or a bare
+/// interface name. Returns `(address, interface)`.
+pub fn parse_ipv4_gateway(
+    gateway: &str,
+) -> Result<(Option<std::net::Ipv4Addr>, Option<&str>), String> {
+    let (address, interface) = split_gateway_scope(gateway)?;
+    match address.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => Ok((Some(ip), interface)),
+        Err(_) if interface.is_none() && !address.is_empty() => Ok((None, Some(address))),
+        Err(_) => Err(format!("invalid IPv4 gateway '{gateway}'")),
+    }
+}
+
+/// Parse an IPv6 route gateway: an address, `address%interface`, or a bare
+/// interface name. A link-local address requires its `%interface` scope.
+pub fn parse_ipv6_gateway(
+    gateway: &str,
+) -> Result<(Option<std::net::Ipv6Addr>, Option<&str>), String> {
+    let (address, interface) = split_gateway_scope(gateway)?;
+    match address.parse::<std::net::Ipv6Addr>() {
+        Ok(ip) => {
+            if ip.is_unicast_link_local() && interface.is_none() {
+                return Err(format!(
+                    "link-local IPv6 gateway '{gateway}' needs an interface, e.g. '{gateway}%ether1'"
+                ));
+            }
+            Ok((Some(ip), interface))
+        }
+        Err(_) if interface.is_none() && !address.is_empty() => Ok((None, Some(address))),
+        Err(_) => Err(format!("invalid IPv6 gateway '{gateway}'")),
+    }
+}
+
 /// Render a `dnsmasq.conf` file from the router's DHCP server, pool, network, lease, and DNS state.
 pub fn render_dnsmasq_config(state: &StateSnapshot) -> String {
     let mut lines = vec![
@@ -290,12 +339,39 @@ pub(crate) fn merge_ipv4_records(
     out
 }
 
+/// DHCP clients a restore has to stop and to start. A running client whose settings do not
+/// change is left alone, because restarting it releases its lease.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dhcp_restore_plan<'a>(
+    old: &'a [crate::DhcpClientRecord],
+    new: &'a [crate::DhcpClientRecord],
+    running: impl Fn(&str) -> bool,
+) -> (Vec<&'a str>, Vec<&'a crate::DhcpClientRecord>) {
+    let same = |a: &crate::DhcpClientRecord, b: &crate::DhcpClientRecord| {
+        !a.disabled
+            && !b.disabled
+            && a.interface == b.interface
+            && a.add_default_route == b.add_default_route
+            && a.use_peer_dns == b.use_peer_dns
+    };
+    let stop = old
+        .iter()
+        .filter(|o| !o.disabled && !new.iter().any(|n| same(o, n)))
+        .map(|o| o.interface.as_str())
+        .collect();
+    let start = new
+        .iter()
+        .filter(|n| !n.disabled && !(running(&n.interface) && old.iter().any(|o| same(o, n))))
+        .collect();
+    (stop, start)
+}
+
 #[cfg(target_os = "linux")]
 pub mod native {
-    use super::route_collides;
+    use super::{parse_ipv4_gateway, parse_ipv6_gateway, route_collides};
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr};
     use std::path::Path;
     use std::str::FromStr;
 
@@ -343,7 +419,7 @@ pub mod native {
     }
 
     /// Perform early boot router initialization matching original OpenROS `rc.boot` & `openros_ports.py`:
-    /// - Enable router kernel sysctls (`promote_secondaries`, `keep_addr_on_down`, IPv4/IPv6 forwarding)
+    /// - Enable router kernel sysctls (`promote_secondaries`, `keep_addr_on_down`) with IPv4/IPv6 forwarding off
     /// - Deterministically rename physical Ethernet ports (`eth0`/`ens3` -> `ether1`, `ether2`, ...)
     /// - Bring physical Ethernet ports and loopback UP so interfaces are immediately usable.
     pub fn boot_init() -> Result<Vec<(String, String)>, String> {
@@ -352,8 +428,9 @@ pub mod native {
             ("/proc/sys/net/ipv4/conf/all/rp_filter", "0\n"),
             ("/proc/sys/net/ipv4/conf/default/rp_filter", "0\n"),
             ("/proc/sys/net/ipv6/conf/all/keep_addr_on_down", "1\n"),
-            ("/proc/sys/net/ipv4/ip_forward", "1\n"),
-            ("/proc/sys/net/ipv6/conf/all/forwarding", "1\n"),
+            // Off until a firewall ruleset is loaded, see `openros_engine::apply_forwarding`.
+            ("/proc/sys/net/ipv4/ip_forward", "0\n"),
+            ("/proc/sys/net/ipv6/conf/all/forwarding", "0\n"),
             ("/proc/sys/net/bridge/bridge-nf-call-iptables", "0\n"),
             ("/proc/sys/net/bridge/bridge-nf-call-ip6tables", "0\n"),
             ("/proc/sys/net/bridge/bridge-nf-filter-vlan-tagged", "0\n"),
@@ -972,45 +1049,35 @@ pub mod native {
                         .map_err(|e| format!("netlink blackhole route add failed: {e}"))
                 });
             }
-            if let Ok(gw_ip) = Ipv4Addr::from_str(gateway) {
-                self.run_nl(async move {
-                    let mut req = handle
-                        .route()
-                        .add()
-                        .v4()
-                        .destination_prefix(dst_ip, prefix)
-                        .gateway(gw_ip)
-                        .replace();
-                    if distance > 0 {
-                        req.message_mut()
-                            .attributes
-                            .push(RouteAttribute::Priority(distance as u32));
-                    }
-                    req.execute()
-                        .await
-                        .map_err(|e| format!("netlink route add failed: {e}"))
-                })
-            } else {
-                // Allow interface gateway (e.g. gateway=ether1)
-                let oif = self.find_ifindex(gateway)?;
-                self.run_nl(async move {
-                    let mut req = handle
-                        .route()
-                        .add()
-                        .v4()
-                        .destination_prefix(dst_ip, prefix)
-                        .output_interface(oif)
-                        .replace();
-                    if distance > 0 {
-                        req.message_mut()
-                            .attributes
-                            .push(RouteAttribute::Priority(distance as u32));
-                    }
-                    req.execute()
-                        .await
-                        .map_err(|e| format!("netlink route add failed: {e}"))
-                })
-            }
+            // gateway=<address>, gateway=<address>%<interface>, or a bare
+            // interface name (e.g. gateway=ether1)
+            let (gw_ip, gw_iface) = parse_ipv4_gateway(gateway)?;
+            let oif = match gw_iface {
+                Some(name) => Some(self.find_ifindex(name)?),
+                None => None,
+            };
+            self.run_nl(async move {
+                let mut req = handle
+                    .route()
+                    .add()
+                    .v4()
+                    .destination_prefix(dst_ip, prefix)
+                    .replace();
+                if let Some(gw_ip) = gw_ip {
+                    req = req.gateway(gw_ip);
+                }
+                if let Some(oif) = oif {
+                    req = req.output_interface(oif);
+                }
+                if distance > 0 {
+                    req.message_mut()
+                        .attributes
+                        .push(RouteAttribute::Priority(distance as u32));
+                }
+                req.execute()
+                    .await
+                    .map_err(|e| format!("netlink route add failed: {e}"))
+            })
         }
 
         fn del_kernel_route_v4(&self, dst: &str, gateway: &str) {
@@ -1018,7 +1085,18 @@ pub mod native {
                 return;
             };
             let is_blackhole = gateway.eq_ignore_ascii_case("blackhole");
-            let gw_ip = Ipv4Addr::from_str(gateway).ok();
+            let (gw_ip, gw_oif) = match parse_ipv4_gateway(gateway) {
+                Ok((ip, Some(name))) => {
+                    let oif = self
+                        .ifindex_map()
+                        .into_iter()
+                        .find(|(_, n)| n == name)
+                        .map(|(idx, _)| idx);
+                    (ip, oif)
+                }
+                Ok((ip, None)) => (ip, None),
+                Err(_) => (None, None),
+            };
             let handle = self.handle.clone();
             self.run_nl(async move {
                 let mut routes = handle.route().get(IpVersion::V4).execute();
@@ -1033,12 +1111,18 @@ pub mod native {
                     let gw_match = if is_blackhole {
                         msg.header.kind == netlink_packet_route::route::RouteType::BlackHole
                     } else {
-                        match gw_ip {
+                        let gw_ok = match gw_ip {
                             Some(gw) => msg.attributes.iter().any(|a| {
                                 matches!(a, RouteAttribute::Gateway(RouteAddress::Inet(g)) if *g == gw)
                             }),
                             None => true,
-                        }
+                        };
+                        let oif_ok = gw_oif.is_none_or(|oif| {
+                            msg.attributes
+                                .iter()
+                                .any(|a| matches!(a, RouteAttribute::Oif(i) if *i == oif))
+                        });
+                        gw_ok && oif_ok
                     };
                     if dst_match && gw_match {
                         let _ = handle.route().del(msg).execute().await;
@@ -2132,20 +2216,30 @@ pub mod native {
             else {
                 return Err(format!("expected IPv6 dst-address, got '{dst}'"));
             };
-            let gw_ip = Ipv6Addr::from_str(&gateway)
-                .map_err(|_| format!("invalid IPv6 gateway '{gateway}'"))?;
+            // gateway=<address>, gateway=<address>%<interface> (required for
+            // link-local), or a bare interface name
+            let (gw_ip, gw_iface) = parse_ipv6_gateway(&gateway)?;
+            let oif = match gw_iface {
+                Some(name) => Some(self.find_ifindex(name)?),
+                None => None,
+            };
             // [E-06] Honor `distance` as IPv6 route metric/priority so failover routes coexist
             let metric = u32::from(distance.max(1));
             let handle = self.handle.clone();
             self.run_nl(async move {
-                handle
+                let mut req = handle
                     .route()
                     .add()
                     .v6()
                     .destination_prefix(dst_ip, prefix)
-                    .gateway(gw_ip)
-                    .priority(metric)
-                    .execute()
+                    .priority(metric);
+                if let Some(gw_ip) = gw_ip {
+                    req = req.gateway(gw_ip);
+                }
+                if let Some(oif) = oif {
+                    req = req.output_interface(oif);
+                }
+                req.execute()
                     .await
                     .map_err(|e| format!("netlink IPv6 route add failed: {e}"))
             })?;
@@ -2159,7 +2253,18 @@ pub mod native {
                 if let Some((IpAddr::V6(dst_ip), prefix)) =
                     openros_model::Value::parse_cidr(&rec.dst_address)
                 {
-                    let want_gw = Ipv6Addr::from_str(&rec.gateway).ok();
+                    let (want_gw, want_oif) = match parse_ipv6_gateway(&rec.gateway) {
+                        Ok((ip, Some(name))) => {
+                            let oif = self
+                                .ifindex_map()
+                                .into_iter()
+                                .find(|(_, n)| n == name)
+                                .map(|(idx, _)| idx);
+                            (ip, oif)
+                        }
+                        Ok((ip, None)) => (ip, None),
+                        Err(_) => (None, None),
+                    };
                     let want_metric = u32::from(rec.distance.max(1));
                     let handle = self.handle.clone();
                     self.run_nl(async move {
@@ -2170,6 +2275,8 @@ pub mod native {
                                     || msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(RouteAddress::Inet6(ip)) if *ip == dst_ip)));
                             let gw_ok = want_gw.is_none_or(|g| {
                                 msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Gateway(RouteAddress::Inet6(ip)) if *ip == g))
+                            }) && want_oif.is_none_or(|oif| {
+                                msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Oif(i) if *i == oif))
                             });
                             let prio_ok = msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Priority(p) if *p == want_metric))
                                 || !msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Priority(_)));
@@ -2195,8 +2302,16 @@ pub mod native {
             let rec = existing[idx].clone();
             if let Some((IpAddr::V6(dst_ip), prefix)) =
                 openros_model::Value::parse_cidr(&rec.dst_address)
-                && let Ok(gw_ip) = Ipv6Addr::from_str(&rec.gateway)
+                && let Ok((gw_ip, gw_iface)) = parse_ipv6_gateway(&rec.gateway)
             {
+                let oif = match gw_iface {
+                    Some(name) => self
+                        .ifindex_map()
+                        .into_iter()
+                        .find(|(_, n)| n == name)
+                        .map(|(idx, _)| idx),
+                    None => None,
+                };
                 let metric = u32::from(rec.distance.max(1));
                 let handle = self.handle.clone();
                 if disabled {
@@ -2206,7 +2321,11 @@ pub mod native {
                             let dst_ok = msg.header.destination_prefix_length == prefix
                                 && (prefix == 0
                                     || msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Destination(RouteAddress::Inet6(ip)) if *ip == dst_ip)));
-                            let gw_ok = msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Gateway(RouteAddress::Inet6(ip)) if *ip == gw_ip));
+                            let gw_ok = gw_ip.is_none_or(|g| {
+                                msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Gateway(RouteAddress::Inet6(ip)) if *ip == g))
+                            }) && oif.is_none_or(|o| {
+                                msg.attributes.iter().any(|a| matches!(a, RouteAttribute::Oif(i) if *i == o))
+                            });
                             if dst_ok && gw_ok {
                                 let _ = handle.route().del(msg).execute().await;
                                 break;
@@ -2215,14 +2334,19 @@ pub mod native {
                     });
                 } else {
                     self.run_nl(async move {
-                        handle
+                        let mut req = handle
                             .route()
                             .add()
                             .v6()
                             .destination_prefix(dst_ip, prefix)
-                            .gateway(gw_ip)
-                            .priority(metric)
-                            .execute()
+                            .priority(metric);
+                        if let Some(gw_ip) = gw_ip {
+                            req = req.gateway(gw_ip);
+                        }
+                        if let Some(oif) = oif {
+                            req = req.output_interface(oif);
+                        }
+                        req.execute()
                             .await
                             .map_err(|e| format!("netlink IPv6 route enable failed: {e}"))
                     })?;
@@ -3130,8 +3254,24 @@ pub mod native {
 
             // Reconcile static IPv4 routes
             let old_routes = self.shadow.list_routes();
+            let wanted = |r: &RouteRecord| {
+                snapshot.routes.iter().any(|n| {
+                    !n.disabled
+                        && n.dst_address == r.dst_address
+                        && n.gateway == r.gateway
+                        && n.distance == r.distance
+                })
+            };
             for r in &old_routes {
-                if !r.disabled {
+                // Deleting a route ignores its distance, so keep one only if none with the same
+                // destination and gateway has to go.
+                let kept = old_routes
+                    .iter()
+                    .filter(|o| {
+                        !o.disabled && o.dst_address == r.dst_address && o.gateway == r.gateway
+                    })
+                    .all(wanted);
+                if !r.disabled && !kept {
                     self.del_kernel_route_v4(&r.dst_address, &r.gateway);
                 }
             }
@@ -3142,14 +3282,24 @@ pub mod native {
             }
 
             // Reconcile DHCP clients
-            for old in self.shadow.list_dhcp_clients() {
-                stop_udhcpc(&old.interface);
+            let old_clients = self.shadow.list_dhcp_clients();
+            let (stop, start) = super::dhcp_restore_plan(
+                &old_clients,
+                &snapshot.dhcp_clients,
+                dhcp_client_in_place,
+            );
+            for iface in stop {
+                stop_udhcpc(iface);
             }
-            for c in &snapshot.dhcp_clients {
-                if !c.disabled {
-                    let _ = start_udhcpc(&c.interface, c.add_default_route, c.use_peer_dns);
+            // Clients started on an existing link; the others are looked at again below.
+            let mut started = BTreeSet::new();
+            for c in start {
+                let _ = start_udhcpc(&c.interface, c.add_default_route, c.use_peer_dns);
+                if self.find_ifindex(&c.interface).is_ok() {
+                    started.insert(c.interface.clone());
                 }
             }
+            let next_clients = snapshot.dhcp_clients.clone();
 
             let tier3_tables = [
                 "interface/wireguard",
@@ -3171,6 +3321,17 @@ pub mod native {
                 for tbl in tier3_tables {
                     let before = prev_generics.get(tbl).cloned().unwrap_or_default();
                     let after = next_generics.get(tbl).cloned().unwrap_or_default();
+                    // Applying the bonding table takes the slaves down, so leave it alone while
+                    // nothing changed and every bond still exists.
+                    if tbl == "interface/bonding"
+                        && before == after
+                        && after
+                            .iter()
+                            .filter_map(|r| r.get("name"))
+                            .all(|n| self.find_ifindex(n).is_ok())
+                    {
+                        continue;
+                    }
                     let _ = self.apply_tier3_linux(tbl, &before, &after);
                 }
                 for br in &restored_bridges {
@@ -3217,8 +3378,8 @@ pub mod native {
                         }
                     }
                 }
-                for name in disabled_ifaces {
-                    let _ = self.set_link_state(&name, true);
+                for name in &disabled_ifaces {
+                    let _ = self.set_link_state(name, true);
                 }
 
                 // [E-08] Replay non-default interface MTUs, VRFs, IPv6 addresses, IPv6 routes,
@@ -3262,6 +3423,17 @@ pub mod native {
                     }
                 }
                 self.replay_static_l3();
+
+                // A link created or recreated above has no leased address yet. Disabled
+                // interfaces are skipped because the client's hook brings its link up.
+                for c in next_clients.iter().filter(|c| !c.disabled) {
+                    if !disabled_ifaces.contains(&c.interface)
+                        && !started.contains(&c.interface)
+                        && !dhcp_client_in_place(&c.interface)
+                    {
+                        let _ = start_udhcpc(&c.interface, c.add_default_route, c.use_peer_dns);
+                    }
+                }
             }
             res
         }
@@ -3330,20 +3502,16 @@ pub mod native {
                     } else {
                         r6.dst_address.as_str()
                     };
-                    if r6.gateway.parse::<std::net::Ipv6Addr>().is_ok() {
-                        Self::run_cmd_best_effort(
-                            ip,
-                            &[
-                                "-6",
-                                "route",
-                                "replace",
-                                dst,
-                                "via",
-                                &r6.gateway,
-                                "metric",
-                                &metric,
-                            ],
-                        );
+                    if let Ok((Some(gw), iface)) = parse_ipv6_gateway(&r6.gateway) {
+                        let gw = gw.to_string();
+                        let mut args = vec!["-6", "route", "replace", dst, "via", &gw];
+                        if let Some(iface) = iface {
+                            args.push("dev");
+                            args.push(iface);
+                        }
+                        args.push("metric");
+                        args.push(&metric);
+                        Self::run_cmd_best_effort(ip, &args);
                     } else {
                         Self::run_cmd_best_effort(
                             ip,
@@ -4288,6 +4456,21 @@ pub mod native {
         format!("/run/openros-dhcp-{iface}.state")
     }
 
+    /// Whether the client still runs and the address it leased is still on its interface. The
+    /// address is gone when the link was recreated underneath a running client.
+    fn dhcp_client_in_place(iface: &str) -> bool {
+        let leased = fs::read_to_string(dhcp_state_path(iface))
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find_map(|l| l.strip_prefix("address="))
+                    .map(String::from)
+            })
+            .unwrap_or_default();
+        signal_udhcpc(iface, "-0")
+            && (leased.is_empty() || current_ipv4_addrs_on_iface(iface).contains(&leased))
+    }
+
     fn ensure_dhcp_hook_script() -> String {
         let primary = "/sbin/openros-dhcp-hook";
         if Path::new(primary).exists() {
@@ -4525,6 +4708,33 @@ mod tests {
     }
 
     #[test]
+    fn restore_keeps_running_dhcp_clients_that_do_not_change() {
+        let client = |iface: &str, add_default_route| crate::DhcpClientRecord {
+            id: iface.into(),
+            interface: iface.into(),
+            add_default_route,
+            use_peer_dns: true,
+            disabled: false,
+            status: String::new(),
+            address: String::new(),
+            gateway: String::new(),
+            comment: String::new(),
+        };
+        let old = [client("ether1", true), client("ether2", true)];
+        let (stop, start) = dhcp_restore_plan(&old, &old, |_| true);
+        assert!(stop.is_empty() && start.is_empty(), "lease released");
+
+        // A changed, removed, or no longer running client is still handled.
+        let new = [client("ether1", false)];
+        let (stop, start) = dhcp_restore_plan(&old, &new, |_| true);
+        assert_eq!(stop, ["ether1", "ether2"]);
+        assert_eq!(start, [&new[0]]);
+        let (stop, start) = dhcp_restore_plan(&old, &old, |iface| iface != "ether2");
+        assert!(stop.is_empty());
+        assert_eq!(start, [&old[1]]);
+    }
+
+    #[test]
     fn merged_ipv4_records_have_unique_ids() {
         // A saved record that kept a `*D1` id (persisted dynamic address) and a new
         // kernel-only address must not both end up as `*D1`.
@@ -4714,5 +4924,43 @@ mod tests {
         assert!(conf.contains("dhcp-option=option:router,192.168.88.1"));
         assert!(conf.contains("dhcp-option=option:dns-server,192.168.88.1"));
         assert!(conf.contains("dhcp-host=02:00:00:00:00:55,192.168.88.55"));
+    }
+
+    #[test]
+    fn gateway_interface_scope_is_parsed_for_ipv4_and_ipv6() {
+        // RouterOS scope syntax: gateway=<address>%<interface>, plus a bare
+        // interface name as gateway.
+        assert_eq!(
+            parse_ipv6_gateway("fe80::1%ether1").unwrap(),
+            (Some("fe80::1".parse().unwrap()), Some("ether1"))
+        );
+        assert_eq!(
+            parse_ipv6_gateway("2001:db8::1").unwrap(),
+            (Some("2001:db8::1".parse().unwrap()), None)
+        );
+        assert_eq!(
+            parse_ipv6_gateway("ether1").unwrap(),
+            (None, Some("ether1"))
+        );
+        // A link-local gateway is ambiguous without its interface.
+        assert!(parse_ipv6_gateway("fe80::1").is_err());
+        assert!(parse_ipv6_gateway("fe80::1%").is_err());
+        assert!(parse_ipv6_gateway("fe80::1%ether1%ether2").is_err());
+        assert!(parse_ipv6_gateway("not-an-address%ether1").is_err());
+
+        assert_eq!(
+            parse_ipv4_gateway("192.0.2.1%ether1").unwrap(),
+            (Some("192.0.2.1".parse().unwrap()), Some("ether1"))
+        );
+        assert_eq!(
+            parse_ipv4_gateway("192.0.2.1").unwrap(),
+            (Some("192.0.2.1".parse().unwrap()), None)
+        );
+        assert_eq!(
+            parse_ipv4_gateway("ether1").unwrap(),
+            (None, Some("ether1"))
+        );
+        assert!(parse_ipv4_gateway("192.0.2.1%").is_err());
+        assert!(parse_ipv4_gateway("999.0.2.1%ether1").is_err());
     }
 }
