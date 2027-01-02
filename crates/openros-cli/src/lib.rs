@@ -312,14 +312,29 @@ pub fn parse_streaming_command(line: &str, ctx: &[String]) -> Option<(String, Ve
     let mut iface: Option<String> = None;
     let mut max_hops: u32 = 15;
     let mut proto_udp = false;
+    let mut do_not_fragment = false;
 
     for tok in &tokens[arg_start..] {
-        if let Some((k, v)) = tok.split_once('=') {
+        if *tok == "do-not-fragment" {
+            do_not_fragment = true;
+        } else if let Some((k, v)) = tok.split_once('=') {
             let v = v.trim_matches('"');
             match k {
                 "address" => host = Some(v.to_string()),
-                "count" => count = v.parse::<u32>().ok(),
-                "size" => size = v.parse::<u32>().ok(),
+                "count" => {
+                    // count=0 is RouterOS for unbounded; an unparsable count
+                    // must not silently become unbounded too.
+                    let parsed = v.parse::<u32>().ok()?;
+                    count = (parsed > 0).then_some(parsed);
+                }
+                "size" => size = Some(v.parse::<u32>().ok()?),
+                "do-not-fragment" => {
+                    do_not_fragment = match v.to_ascii_lowercase().as_str() {
+                        "yes" | "true" => true,
+                        "no" | "false" => false,
+                        _ => return None,
+                    };
+                }
                 "interface" | "src-address" => iface = Some(v.to_string()),
                 "max-hops" => {
                     if let Ok(n) = v.parse::<u32>() {
@@ -345,9 +360,19 @@ pub fn parse_streaming_command(line: &str, ctx: &[String]) -> Option<(String, Ve
         }
         args.push("-W".to_string());
         args.push("2".to_string());
-        if let Some(s) = size {
-            args.push("-s".to_string());
-            args.push(s.clamp(16, 1472).to_string());
+        // RouterOS size= counts the whole IP packet (default 56); Linux
+        // ping -s counts only the ICMP payload, so subtract the IP+ICMP
+        // headers (28 bytes for IPv4, 48 for IPv6).
+        let overhead: u32 = if host.contains(':') { 48 } else { 28 };
+        let packet_size = size.unwrap_or(56);
+        if !(overhead..=65535).contains(&packet_size) {
+            return None;
+        }
+        args.push("-s".to_string());
+        args.push((packet_size - overhead).to_string());
+        if do_not_fragment {
+            args.push("-M".to_string());
+            args.push("do".to_string());
         }
         if let Some(ifc) = iface {
             args.push("-I".to_string());
@@ -1115,7 +1140,14 @@ fn parameters_for(menu: &MenuSpec, verb: &str) -> Vec<&'static str> {
         ],
         ("user", "add" | "set") => vec!["name", "group", "password", "disabled", "comment"],
         ("user/group", "add" | "set") => vec!["name", "policy", "comment"],
-        ("tool/ping", _) => vec!["address", "count", "size", "interface"],
+        ("tool/ping", _) => vec![
+            "address",
+            "count",
+            "size",
+            "interface",
+            "src-address",
+            "do-not-fragment",
+        ],
         ("tool/traceroute", _) => vec!["address", "max-hops", "interface"],
         (_, "comment") => vec!["comment", "numbers"],
         (_, "remove" | "enable" | "disable" | "renew" | "release") => vec!["numbers"],
@@ -2084,6 +2116,29 @@ mod tests {
                 true
             )
         );
+    }
+
+    #[test]
+    fn ping_size_count_and_do_not_fragment_follow_routeros() {
+        // RouterOS size= is the whole IP packet; Linux ping -s is payload only.
+        let (_, args) =
+            parse_streaming_command("/ping 192.0.2.1 count=3 size=1500 do-not-fragment", &[])
+                .unwrap();
+        assert_eq!(
+            args,
+            ["-c", "3", "-W", "2", "-s", "1472", "-M", "do", "192.0.2.1"]
+        );
+        // Default RouterOS size is a 56-byte packet (28 bytes of IPv4 payload).
+        let (_, args) = parse_streaming_command("/ping 192.0.2.1 count=1", &[]).unwrap();
+        assert_eq!(args, ["-c", "1", "-W", "2", "-s", "28", "192.0.2.1"]);
+        // IPv6 header is 40 bytes, so size=1500 leaves 1452 payload bytes.
+        let (_, args) =
+            parse_streaming_command("/ping 2001:db8::1 count=1 size=1500", &[]).unwrap();
+        assert_eq!(args, ["-c", "1", "-W", "2", "-s", "1452", "2001:db8::1"]);
+        // An invalid count must not silently become an unbounded ping.
+        assert!(parse_streaming_command("/ping 192.0.2.1 count=abc", &[]).is_none());
+        assert!(parse_streaming_command("/ping 192.0.2.1 size=27", &[]).is_none());
+        assert!(parse_streaming_command("/ping 192.0.2.1 size=banana", &[]).is_none());
     }
 
     #[test]

@@ -242,6 +242,44 @@ Aktifkan **CAPsMAN → Manager → Enabled = yes** di WinBox 4 atau WebFig untuk
 
 Unduhan paket selalu memakai rilis yang ditanyakan ulang saat itu (GitHub Releases, atau `OPENROS_UPDATE_URL` yang disetel operator di server). URL yang tersimpan di konfigurasi tidak dipakai, sertifikat TLS selalu diperiksa saat mengunduh (`check-certificate=no` hanya berlaku untuk `check-for-updates`), dan paket utama maupun ekstra wajib cocok dengan `SHA256SUMS` rilis yang diambil lewat HTTPS.
 
+### Upgrade dari 0.8.15 atau lebih lama
+Rilis sampai 0.8.15 belum memeriksa tanda tangan paket saat boot, jadi periksa sendiri berkas unduhan sebelum diunggah.
+
+1. Di router: `/system backup save` dan `/export`, lalu salin hasilnya ke luar router.
+2. Di komputer: unduh `.orospkg` dan `SHA256SUMS` dari halaman rilis, lalu `sha256sum -c --ignore-missing SHA256SUMS`.
+3. Unggah `.orospkg` ke **Files** (WinBox, WebFig, atau SFTP).
+4. Jalankan `/system reboot`, lalu periksa versi dengan `/system package print`.
+
+Sesudah versi baru terpasang, hanya paket bertanda tangan sah yang diterima.
+
+### Kunci tanda tangan rilis
+Setiap paket `.orospkg` ditandatangani dengan kunci privat Ed25519, dan kunci publiknya ditanam ke image yang sama. Router hanya menerima paket dari kunci yang ditanam di versi yang sedang berjalan.
+
+**Membuat** (sekali, di mesin build):
+```bash
+umask 077
+openssl genpkey -algorithm ED25519 -out release.key
+openssl pkey -in release.key -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'   # kunci publik (hex)
+sudo OPENROS_PKG_SIGN_KEY="$PWD/release.key" bash image/build.sh
+```
+Pakai variabel yang sama untuk `image/build-extra-pkg.sh` dan `image/build-m90n-iot.sh`. Tanpa variabel itu, build membuat kunci sementara di `~/.cache/openros-rust/pkg-signing.key`. Jangan merilis image berkunci sementara: bila cache hilang, router tidak bisa lagi menerima pembaruan.
+
+**Menyimpan**: jangan taruh kunci privat di repositori, image, atau log CI. Simpan terenkripsi di luar mesin build, dengan satu salinan cadangan offline. Di CI, pakai penyimpan rahasia dan hapus berkasnya sesudah build.
+
+**Mengganti**: router lama hanya percaya kunci lama, jadi perlu satu rilis peralihan yang berisi kunci publik baru tetapi ditandatangani kunci lama.
+1. Build rilis peralihan dengan `OPENROS_PKG_SIGN_KEY` menunjuk kunci **baru**.
+2. Tanda tangani ulang paket sistemnya dengan kunci **lama**:
+```bash
+mkdir ulang && tar -xf rilis.orospkg -C ulang
+openssl pkeyutl -sign -inkey lama.key -rawin -in ulang/SHA256SUMS -out ulang/SHA256SUMS.sig
+tar -cf rilis-peralihan.orospkg -C ulang $(tar -tf rilis.orospkg)
+```
+3. Buat ulang `SHA256SUMS` rilis untuk berkas yang benar-benar diterbitkan, dengan nama akhirnya. Tanpa ini pembaruan online menolak paket karena checksum tidak cocok.
+4. Pasang rilis peralihan di semua router sebelum menerbitkan paket yang hanya ditandatangani kunci baru. Paket ekstra untuk rilis itu dan sesudahnya ditandatangani kunci baru.
+5. Coba dulu di satu router cadangan.
+
+Bila kunci lama bocor, pemegangnya bisa membuat paket yang diterima router sampai router itu berpindah kunci. Segera terbitkan rilis peralihan, atau pasang ulang dari image baru.
+
 ### 8 Paket Ekstra Modular (OverlayFS)
 Pasang online dengan `/system package update download package=<nama>` lalu `/system reboot`, atau upload file `.orospkg` ke **Files**:
 
@@ -315,7 +353,7 @@ curl -X POST -u admin: -H "X-OpenROS-Request: 1" http://192.168.88.1/rest/system
 
 ## 11. Security Hardening, Hardware/WWAN, Adaptive Memory, RoMON & Portal Web (v0.8.5–v0.9.0)
 
-- **Security Baseline & Major Feature Update (`v0.9.0` — 80/80 Security Audit Remediation + PR #38–#83)**:
+- **Security Baseline & Major Feature Update (`v0.9.0` — 80/80 Security Audit Remediation + PR #38–#152)**:
   - **Tanda Tangan Paket Ed25519 & Plaintext LAN Gate (PR #54, #81)**: Seluruh paket `.orospkg` (core maupun extra) kini ditandatangani dengan Ed25519 (`SHA256SUMS.sig`) dan diverifikasi *fail-closed* oleh `openros-verify` di initramfs; listener plaintext `www`/`api`/`winbox` menerapkan gerbang provisioning LAN saat first-boot.
   - **Hardening Autentikasi, RBAC & Konfigurasi (Tahap 1–3, 7–8 + GHSA-2v52-v4c2-932j + PR #55, #61, #63, #64, #70, #75)**: Tolak sandi kosong di semua layanan jaringan (khusus konsol lokal), UID SSH stabil tanpa reuse & blokir `scp -O` di container shell, redaksi `Policy::Sensitive` menyeluruh di CLI/REST/ROSAPI/export, kunci backup acak per perangkat, verifikasi PBKDF2/EC-SRP5 di luar lock global, Safe Mode per-sesi dengan auto-rollback saat WinBox putus, `/import` atomik + komentar multi-baris, validasi username REST generic & HAProxy `proxy-lb`.
   - **Firewall Fail-Closed, IPv6 & Layanan Jaringan (Tahap 4–6, 9 + PR #56, #58, #59, #60, #62, #67, #71, #77, #78, #82)**: Pre-validasi `nft -c` + last-known-good & emergency ruleset, default WAN firewall khusus instalasi baru/reset multi-port, chain IPv6 `mangle`/`raw` lengkap & seluruh 8 nilai `reject-with`, validasi DNS upstream TXID/question/peer & loop guard `QR=1`, proteksi DHCPv4 `DECLINE`/`RELEASE`/static reservation & relay lintas interface, SNTP connected-socket + originate nonce, pembatasan tabel & debounce disk RoMON/MNDP/CAPsMAN, hardening container non-root termasuk migrasi upgrade, serta validasi injeksi `pppd`/`swanctl.conf`/`frr.conf`/`accel-chap-secrets`.
