@@ -2752,9 +2752,11 @@ impl<B: SystemBackend> Engine<B> {
             openros_daemons::torch::TorchSnapshot::default()
         };
 
+        // Local ASN/owner enrichment (cached table only, no queries).
+        let asn_table = openros_daemons::asn_enrich::AsnTable::load_default();
         let mut lines = vec![
             format!("Torch on {iface} ({duration_secs}s sample):"),
-            "ETH-PROTO  PROTO   SRC-ADDRESS             DST-ADDRESS             VLAN  DSCP  TX         RX         TX-P  RX-P".to_string(),
+            "ETH-PROTO  PROTO   SRC-ADDRESS             DST-ADDRESS             DST-ASN    DST-OWNER            SERVICE      VLAN  DSCP  TX         RX         TX-P  RX-P".to_string(),
         ];
         let mut rows = Vec::new();
         for r in snap.rows.iter().take(40) {
@@ -2772,12 +2774,26 @@ impl<B: SystemBackend> Engine<B> {
             };
             let vlan = r.vlan_id.map(|v| v.to_string()).unwrap_or_default();
             let dscp = r.dscp.map(|d| d.to_string()).unwrap_or_default();
+            let (dst_asn, dst_owner) = match r.dst_ip {
+                Some(ip) => match asn_table.enrich(ip).asn {
+                    Some(info) => (format!("AS{}", info.asn), info.owner),
+                    None => (
+                        String::new(),
+                        format!("{:?}", openros_daemons::asn_enrich::ip_scope(ip)).to_lowercase(),
+                    ),
+                },
+                None => (String::new(), String::new()),
+            };
+            let service = openros_daemons::asn_enrich::service_hint(r.ip_proto, r.dst_port);
             lines.push(format!(
-                "{:<10} {:<7} {:<23} {:<23} {:<5} {:<5} {:<10} {:<10} {:<5} {}",
+                "{:<10} {:<7} {:<23} {:<23} {:<10} {:<20} {:<12} {:<5} {:<5} {:<10} {:<10} {:<5} {}",
                 eth,
                 proto,
                 src,
                 dst,
+                dst_asn,
+                dst_owner,
+                service,
                 vlan,
                 dscp,
                 fmt_rate(r.tx_bps),
@@ -2790,6 +2806,13 @@ impl<B: SystemBackend> Engine<B> {
             row.insert("protocol".into(), proto);
             row.insert("src-address".into(), src);
             row.insert("dst-address".into(), dst);
+            if !dst_asn.is_empty() {
+                row.insert("dst-asn".into(), dst_asn);
+            }
+            if !dst_owner.is_empty() {
+                row.insert("dst-owner".into(), dst_owner);
+            }
+            row.insert("service".into(), service.to_string());
             if !vlan.is_empty() {
                 row.insert("vlan".into(), vlan);
             }
