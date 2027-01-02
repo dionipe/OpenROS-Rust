@@ -3167,6 +3167,26 @@ fn validate_generic_rest_fields(
     Ok(())
 }
 
+/// Tables reachable through `/rest/generic/<table>` CRUD. The generic surface exists for
+/// WebFig extra-package panels, so it is limited to known RouterOS menus (the embedded
+/// 7.24.8 schema plus the core menu registry) and the few WebFig-only tables that have
+/// no RouterOS menu of their own. Anything else -- internal bookkeeping tables such as
+/// `interface/rename-map`, or invented names -- is refused instead of being created as
+/// a new persistent table by any caller holding only the `write` policy.
+fn generic_rest_table_allowed(table: &str) -> bool {
+    const WEBFIG_ONLY_TABLES: &[&str] = &[
+        "container/list",
+        "ip/firewall/cgnat-pba",
+        "user-manager/group",
+        "user-manager/settings",
+    ];
+    WEBFIG_ONLY_TABLES.contains(&table)
+        || openros_model::MENUS.iter().any(|m| m.path == table)
+        || openros_model::schema::RouterOsSchema::embedded_7248()
+            .menus
+            .contains(table)
+}
+
 fn handle_generic_rest<B: SystemBackend>(
     method: &str,
     rest_table: &str,
@@ -3174,6 +3194,22 @@ fn handle_generic_rest<B: SystemBackend>(
     engine: &Arc<Mutex<Engine<B>>>,
     actor: &str,
 ) -> HttpResponse {
+    // PATCH/DELETE address one row as `<table>/<id>`; every other method addresses
+    // the table itself.
+    let table = if matches!(method, "PATCH" | "DELETE") {
+        rest_table
+            .rsplit_once('/')
+            .map_or(rest_table, |(table, _id)| table)
+    } else {
+        rest_table
+    };
+    if !generic_rest_table_allowed(table) {
+        return HttpResponse::json(
+            404,
+            "Not Found",
+            &json!({"error": 404, "message": format!("no such table '{table}'")}),
+        );
+    }
     match method {
         "GET" => {
             let (mut rows, live, hide_env_values) = {
@@ -5511,6 +5547,66 @@ mod tests {
             };
             assert_eq!(handle_http_request(&patch, &engine, &auth).status, 200);
             assert_eq!(owner().as_deref(), Some("noc"), "{selector}");
+        }
+    }
+
+    #[test]
+    fn generic_rest_rejects_tables_outside_the_known_menu_allowlist() {
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let auth = Arc::new(Mutex::new(AuthStore::with_admin_password("pw123")));
+        let mut hdrs = BTreeMap::new();
+        hdrs.insert("authorization".into(), basic_hdr("admin", "pw123"));
+        hdrs.insert("x-openros-request".into(), "1".into());
+
+        // Internal bookkeeping and invented tables must not be reachable through the
+        // generic REST CRUD surface, for reads or writes.
+        for (method, path) in [
+            ("PUT", "/rest/generic/interface/rename-map"),
+            ("POST", "/rest/generic/interface/rename-map"),
+            ("GET", "/rest/generic/interface/rename-map"),
+            ("PUT", "/rest/generic/totally/invented-table"),
+            ("PATCH", "/rest/generic/interface/rename-map/*1"),
+            ("DELETE", "/rest/generic/interface/rename-map/*1"),
+        ] {
+            let req = HttpRequest {
+                method: method.into(),
+                path: path.into(),
+                headers: hdrs.clone(),
+                body: br#"{"name":"x","value":"y"}"#.to_vec(),
+            };
+            assert_eq!(
+                handle_http_request(&req, &engine, &auth).status,
+                404,
+                "{method} {path} must be refused"
+            );
+        }
+        assert!(
+            engine
+                .lock()
+                .unwrap()
+                .backend()
+                .list_generic("interface/rename-map")
+                .is_empty(),
+            "refused writes must not persist rows"
+        );
+
+        // Known RouterOS menus and the WebFig-only generic tables keep working.
+        for path in [
+            "/rest/generic/system/scheduler",
+            "/rest/generic/container/list",
+            "/rest/generic/user-manager/settings",
+        ] {
+            let req = HttpRequest {
+                method: "GET".into(),
+                path: path.into(),
+                headers: hdrs.clone(),
+                body: Vec::new(),
+            };
+            assert_eq!(
+                handle_http_request(&req, &engine, &auth).status,
+                200,
+                "{path}"
+            );
         }
     }
 

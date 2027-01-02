@@ -11,6 +11,7 @@ openros-cli = { path = "../openros-cli" }
 openros-daemons = { path = "../openros-daemons" }
 openros-engine = { path = "../openros-engine" }
 openros-firewall = { path = "../openros-firewall" }
+openros-model = { path = "../openros-model" }
 openros-routing = { path = "../openros-routing" }
 openros-sys = { path = "../openros-sys" }
 rustls = { workspace = true }

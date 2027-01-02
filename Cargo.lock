@@ -752,6 +752,7 @@ dependencies = [
  "openros-daemons",
  "openros-engine",
  "openros-firewall",
+ "openros-model",
  "openros-routing",
  "openros-sys",
  "rustls",
