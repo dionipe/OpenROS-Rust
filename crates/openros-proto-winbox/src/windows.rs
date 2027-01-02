@@ -13663,6 +13663,13 @@ auth SHA256\n\
 remote-cert-tls server\n\
 verb 3\n"
             );
+            if !openros_engine::is_plain_name(sname) || !openros_engine::is_plain_name(cert_name) {
+                return error_reply(
+                    msg,
+                    ERR_FAILED,
+                    "server or certificate name contains a path",
+                );
+            }
             let crt_candidates = [
                 g.files_dir().join("certs").join(format!("{cert_name}.crt")),
                 std::path::PathBuf::from("/etc/openros/webfig.crt"),

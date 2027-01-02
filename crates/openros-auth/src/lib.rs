@@ -658,6 +658,17 @@ pub fn validate_username(user: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Pre-generated dummy PBKDF2-HMAC-SHA256 hash (100,000 iterations) used to equalize login
+/// response timing when a username does not exist or is disabled/locked (Issue #139).
+const DUMMY_PBKDF2_HASH: &str = "pbkdf2_sha256$100000$00112233445566778899aabbccddeeff$0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Run a dummy PBKDF2 verification matching the cost of a real user check so callers that
+/// split `lookup_credentials` + `verify_password` outside the `AuthStore` mutex do not leak
+/// username existence via response timing (Issue #139).
+pub fn dummy_verify_password(password: &str) {
+    let _ = verify_password(password, DUMMY_PBKDF2_HASH);
+}
+
 /// Central RBAC user, group, and certificate store.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthStore {
@@ -932,17 +943,19 @@ impl AuthStore {
         } else {
             username
         };
-        let user = self
-            .users
-            .get(canonical)
-            .ok_or_else(|| "invalid user name or password".to_string())?;
-        if user.disabled || is_locked_password(&user.password_hash) {
-            return Err("invalid user name or password".into());
-        }
         // OR-01: Never accept blank passwords over network protocols; allow blank password
         // login only on the local console (`Policy::Local`) so an operator can set an initial password.
         if password.is_empty() && required_policy != Policy::Local {
             return Err("blank password login is not allowed over the network".into());
+        }
+        let Some(user) = self.users.get(canonical) else {
+            // Issue #139: Equalize timing for unknown usernames so login latency cannot enumerate accounts.
+            dummy_verify_password(password);
+            return Err("invalid user name or password".into());
+        };
+        if user.disabled || is_locked_password(&user.password_hash) {
+            dummy_verify_password(password);
+            return Err("invalid user name or password".into());
         }
         if !verify_password(password, &user.password_hash) {
             return Err("invalid user name or password".into());

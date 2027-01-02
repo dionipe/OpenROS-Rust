@@ -1831,8 +1831,7 @@ pub(crate) fn handle_userman_routers<B: SystemBackend>(
             );
             row.insert(
                 "shared-secret".into(),
-                msg.get_text(0x01)
-                    .unwrap_or_else(|| "openros-radius-secret".into()),
+                msg.get_text(0x01).unwrap_or_default(),
             );
             row.insert(
                 "coa-port".into(),

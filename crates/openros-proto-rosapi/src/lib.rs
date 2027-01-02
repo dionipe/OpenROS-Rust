@@ -371,6 +371,9 @@ fn process_sentence<B: SystemBackend>(
             }
             Err((record_fail, msg)) => {
                 if record_fail {
+                    if !pass.is_empty() {
+                        openros_auth::dummy_verify_password(pass);
+                    }
                     auth.lock()
                         .expect("auth mutex poisoned")
                         .record_login_failure(&state.peer_ip);
@@ -984,5 +987,37 @@ VRBXxqwszc80jfhtff4ua0W0T/YSrl+j1q2+XC/QnVjFIM7zJ81Hlp2c\n\
         );
         assert_eq!(replies[8], vec!["!done", ".tag=6"]);
         assert_eq!(replies[9], vec!["!done", ".tag=7"]);
+    }
+
+    #[test]
+    fn api_commands_keep_container_env_values_out_of_the_log() {
+        use openros_sys::MockBackend;
+
+        let engine = Arc::new(Mutex::new(Engine::new(MockBackend::new())));
+        let mut input = encode_sentence(&["/login", "=name=admin", "=password=pw123"]);
+        input.extend(encode_sentence(&[
+            "/container/envs/add",
+            "=name=a",
+            "=key=A",
+            "=value=ApiSecret!1",
+        ]));
+        let mut output = Vec::new();
+        handle_session(
+            &mut Cursor::new(input),
+            &mut output,
+            engine.clone(),
+            "pw123",
+        )
+        .unwrap();
+
+        let mut engine = engine.lock().unwrap();
+        let envs = engine.backend().list_generic("container/envs");
+        assert_eq!(
+            envs[0].get("value").map(String::as_str),
+            Some("ApiSecret!1")
+        );
+        let log = engine.execute("/log print", "admin").unwrap().text;
+        assert!(log.contains("/container/envs/add"), "{log}");
+        assert!(!log.contains("ApiSecret!1"), "{log}");
     }
 }
