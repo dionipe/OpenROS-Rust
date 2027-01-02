@@ -956,12 +956,16 @@ impl<B: SystemBackend> Engine<B> {
             return false;
         }
         let group_name = user_row.get("group").map(String::as_str).unwrap_or("read");
+        // An explicit `policy` field is authoritative, even when it grants
+        // nothing: clearing a built-in group's policy must revoke its default
+        // policies instead of falling through to them below. The name-based
+        // defaults only apply when the group row is absent or has no field.
         if let Some(grp) = self
             .backend
             .list_generic("user/group")
             .into_iter()
             .find(|g| g.get("name").map(String::as_str) == Some(group_name))
-            && let Some(pol_str) = grp.get("policy").filter(|s| !s.trim().is_empty())
+            && let Some(pol_str) = grp.get("policy")
         {
             return pol_str
                 .split(',')
@@ -19577,6 +19581,36 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_files);
+    }
+
+    #[test]
+    fn explicit_empty_group_policy_revokes_builtin_policies_in_engine() {
+        let mut engine = Engine::new(MockBackend::new());
+        engine
+            .execute(
+                "/user add name=noc group=write password=noc-pass-123",
+                "admin",
+            )
+            .unwrap();
+        assert!(engine.actor_has_policy("noc", openros_auth::Policy::Write));
+
+        // Clearing the built-in group's policy must revoke it, not restore defaults.
+        engine
+            .execute("/user group set write policy=\"\"", "admin")
+            .unwrap();
+        assert!(
+            !engine.actor_has_policy("noc", openros_auth::Policy::Write),
+            "an explicitly cleared group policy must not inherit built-in policies"
+        );
+        assert!(
+            engine
+                .execute(
+                    "/ip address add address=10.0.0.1/24 interface=ether1",
+                    "noc"
+                )
+                .is_err(),
+            "a user whose group policy was cleared must not write"
+        );
     }
 
     #[test]

@@ -863,15 +863,18 @@ impl AuthStore {
             if let Some(name) = g.get("name")
                 && !name.trim().is_empty()
             {
-                let mut policies = BTreeSet::new();
+                // An explicit `policy` field is authoritative, even when it grants
+                // nothing (empty, or only tokens that do not parse): replacing the
+                // group with that empty set is what revokes a built-in group's
+                // default policies. Only a row without the field at all keeps the
+                // built-in defaults seeded above.
                 if let Some(p_raw) = g.get("policy") {
+                    let mut policies = BTreeSet::new();
                     for tok in p_raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                         if let Ok(pol) = Policy::parse(tok) {
                             policies.insert(pol);
                         }
                     }
-                }
-                if !policies.is_empty() {
                     let _ = fresh.add_group(UserGroup {
                         name: name.clone(),
                         policies,
@@ -1162,6 +1165,36 @@ mod tests {
         assert!(store.authenticate("ops", "!", Policy::Local).is_err());
         assert!(store.authenticate("ops", "", Policy::RestApi).is_err());
         assert!(store.authenticate("ops", "!", Policy::RestApi).is_err());
+    }
+
+    #[test]
+    fn explicit_empty_group_policy_does_not_inherit_builtin_policies() {
+        // An explicit `policy=` on a built-in group row is authoritative: clearing it
+        // (or leaving only tokens that grant nothing) must revoke the group's
+        // policies, not silently restore the built-in defaults.
+        for cleared in ["", "!write"] {
+            let groups = vec![BTreeMap::from([
+                ("name".to_string(), "write".to_string()),
+                ("policy".to_string(), cleared.to_string()),
+            ])];
+            let users = vec![BTreeMap::from([
+                ("name".to_string(), "noc".to_string()),
+                ("group".to_string(), "write".to_string()),
+                ("password".to_string(), "noc-pass-123".to_string()),
+            ])];
+            let mut store = AuthStore::default();
+            store.sync_from_tables(&groups, &users);
+            assert!(
+                !store.has_policy("noc", Policy::Write),
+                "policy={cleared:?} must not keep the built-in write policies"
+            );
+            assert!(
+                store
+                    .authenticate("noc", "noc-pass-123", Policy::RestApi)
+                    .is_err(),
+                "policy={cleared:?} must not keep rest-api access"
+            );
+        }
     }
 
     #[test]
