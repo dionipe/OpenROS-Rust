@@ -108,35 +108,47 @@ pub fn build_query(id: u16, domain: &str, qtype: u16) -> Vec<u8> {
     pkt
 }
 
+/// RouterOS `/ip dns static` default TTL (`ttl=1d`).
+const STATIC_TTL_SECS: u32 = 86_400;
+
 /// Build a synthetic A/AAAA DNS response echoing the original query's question section.
 pub fn build_ip_response(query_pkt: &[u8], q: &DnsQuestion, ip: IpAddr, ttl: u32) -> Vec<u8> {
-    let mut resp = Vec::with_capacity(q.question_end + 32);
+    build_ips_response(query_pkt, q, &[ip], ttl)
+}
+
+/// Like [`build_ip_response`], with one answer record per address. RouterOS returns
+/// same-name, same-type static entries together in a single answer.
+fn build_ips_response(query_pkt: &[u8], q: &DnsQuestion, ips: &[IpAddr], ttl: u32) -> Vec<u8> {
+    let answers = ips.len().min(usize::from(u16::MAX));
+    let mut resp = Vec::with_capacity(q.question_end.saturating_add(answers.saturating_mul(28)));
     resp.extend_from_slice(&q.id.to_be_bytes());
     let rd = q.flags & 0x0100;
     let resp_flags: u16 = 0x8080 | rd; // QR=1, RA=1, RCODE=0
     resp.extend_from_slice(&resp_flags.to_be_bytes());
     resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
-    resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+    resp.extend_from_slice(&(answers as u16).to_be_bytes()); // ANCOUNT
     resp.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
     resp.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
     resp.extend_from_slice(&query_pkt[12..q.question_end]);
 
-    // Answer: compression pointer to offset 12 (0xC00C)
-    resp.extend_from_slice(&0xC00Cu16.to_be_bytes());
-    match ip {
-        IpAddr::V4(v4) => {
-            resp.extend_from_slice(&QTYPE_A.to_be_bytes());
-            resp.extend_from_slice(&QCLASS_IN.to_be_bytes());
-            resp.extend_from_slice(&ttl.to_be_bytes());
-            resp.extend_from_slice(&4u16.to_be_bytes());
-            resp.extend_from_slice(&v4.octets());
-        }
-        IpAddr::V6(v6) => {
-            resp.extend_from_slice(&QTYPE_AAAA.to_be_bytes());
-            resp.extend_from_slice(&QCLASS_IN.to_be_bytes());
-            resp.extend_from_slice(&ttl.to_be_bytes());
-            resp.extend_from_slice(&16u16.to_be_bytes());
-            resp.extend_from_slice(&v6.octets());
+    for ip in &ips[..answers] {
+        // Answer: compression pointer to offset 12 (0xC00C)
+        resp.extend_from_slice(&0xC00Cu16.to_be_bytes());
+        match ip {
+            IpAddr::V4(v4) => {
+                resp.extend_from_slice(&QTYPE_A.to_be_bytes());
+                resp.extend_from_slice(&QCLASS_IN.to_be_bytes());
+                resp.extend_from_slice(&ttl.to_be_bytes());
+                resp.extend_from_slice(&4u16.to_be_bytes());
+                resp.extend_from_slice(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                resp.extend_from_slice(&QTYPE_AAAA.to_be_bytes());
+                resp.extend_from_slice(&QCLASS_IN.to_be_bytes());
+                resp.extend_from_slice(&ttl.to_be_bytes());
+                resp.extend_from_slice(&16u16.to_be_bytes());
+                resp.extend_from_slice(&v6.octets());
+            }
         }
     }
     resp
@@ -371,8 +383,8 @@ pub fn ros_pattern_matches(pattern: &str, name: &str) -> bool {
 #[derive(Debug)]
 pub struct DnsResolver {
     pub allow_remote_requests: bool,
-    pub static_a: BTreeMap<String, Ipv4Addr>,
-    pub static_aaaa: BTreeMap<String, Ipv6Addr>,
+    pub static_a: BTreeMap<String, BTreeSet<Ipv4Addr>>,
+    pub static_aaaa: BTreeMap<String, BTreeSet<Ipv6Addr>>,
     /// RouterOS `regexp=` static entries: (pattern, IPv4).
     pub regex_static: Vec<(String, Ipv4Addr)>,
     /// RouterOS `type=FWD` zones: (zone, match_subdomain, forwarder servers).
@@ -470,25 +482,29 @@ impl DnsResolver {
 
     pub fn cache_snapshot(&self, now: Instant) -> Vec<DnsCacheSnapshotEntry> {
         let mut out = Vec::new();
-        for (name, ip) in &self.static_a {
-            out.push(DnsCacheSnapshotEntry {
-                name: name.clone(),
-                rtype: "A".into(),
-                data: ip.to_string(),
-                ttl_secs: 86_400,
-                is_static: true,
-                negative: false,
-            });
+        for (name, ips) in &self.static_a {
+            for ip in ips {
+                out.push(DnsCacheSnapshotEntry {
+                    name: name.clone(),
+                    rtype: "A".into(),
+                    data: ip.to_string(),
+                    ttl_secs: STATIC_TTL_SECS,
+                    is_static: true,
+                    negative: false,
+                });
+            }
         }
-        for (name, ip) in &self.static_aaaa {
-            out.push(DnsCacheSnapshotEntry {
-                name: name.clone(),
-                rtype: "AAAA".into(),
-                data: ip.to_string(),
-                ttl_secs: 86_400,
-                is_static: true,
-                negative: false,
-            });
+        for (name, ips) in &self.static_aaaa {
+            for ip in ips {
+                out.push(DnsCacheSnapshotEntry {
+                    name: name.clone(),
+                    rtype: "AAAA".into(),
+                    data: ip.to_string(),
+                    ttl_secs: STATIC_TTL_SECS,
+                    is_static: true,
+                    negative: false,
+                });
+            }
         }
         for ((name, qtype), entry) in &self.cache {
             if now < entry.expires_at {
@@ -550,10 +566,10 @@ impl DnsResolver {
         let key = name.trim_end_matches('.').to_ascii_lowercase();
         match ip {
             IpAddr::V4(v4) => {
-                self.static_a.insert(key, v4);
+                self.static_a.entry(key).or_default().insert(v4);
             }
             IpAddr::V6(v6) => {
-                self.static_aaaa.insert(key, v6);
+                self.static_aaaa.entry(key).or_default().insert(v6);
             }
         }
     }
@@ -585,14 +601,18 @@ impl DnsResolver {
 
         // 1. Static records first
         if q.qtype == QTYPE_A
-            && let Some(&v4) = self.static_a.get(&q.qname)
+            && let Some(addrs) = self.static_a.get(&q.qname)
+            && !addrs.is_empty()
         {
-            return Some(build_ip_response(query_pkt, &q, IpAddr::V4(v4), 300));
+            let ips: Vec<IpAddr> = addrs.iter().copied().map(IpAddr::V4).collect();
+            return Some(build_ips_response(query_pkt, &q, &ips, STATIC_TTL_SECS));
         }
         if q.qtype == QTYPE_AAAA
-            && let Some(&v6) = self.static_aaaa.get(&q.qname)
+            && let Some(addrs) = self.static_aaaa.get(&q.qname)
+            && !addrs.is_empty()
         {
-            return Some(build_ip_response(query_pkt, &q, IpAddr::V6(v6), 300));
+            let ips: Vec<IpAddr> = addrs.iter().copied().map(IpAddr::V6).collect();
+            return Some(build_ips_response(query_pkt, &q, &ips, STATIC_TTL_SECS));
         }
         if q.qtype == QTYPE_A && !self.regex_static.is_empty() {
             let hit = self
@@ -601,7 +621,12 @@ impl DnsResolver {
                 .find(|(pat, _)| ros_pattern_matches(pat, &q.qname))
                 .map(|(_, ip)| *ip);
             if let Some(v4) = hit {
-                return Some(build_ip_response(query_pkt, &q, IpAddr::V4(v4), 300));
+                return Some(build_ip_response(
+                    query_pkt,
+                    &q,
+                    IpAddr::V4(v4),
+                    STATIC_TTL_SECS,
+                ));
             }
         }
 
@@ -994,6 +1019,28 @@ mod tests {
         let q2 = build_query(0x5678, "tracker.ads.example.com", QTYPE_A);
         let r2 = res.resolve_local(&q2, Instant::now()).unwrap();
         assert_eq!(&r2[r2.len() - 4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn duplicate_static_records_are_answered_together_with_default_ttl() {
+        let mut res = DnsResolver::default();
+        res.add_static("nas.lan", IpAddr::V4(Ipv4Addr::new(192, 168, 88, 20)));
+        res.add_static("nas.lan", IpAddr::V4(Ipv4Addr::new(192, 168, 88, 21)));
+        res.add_static("nas.lan", IpAddr::V4(Ipv4Addr::new(192, 168, 88, 20)));
+        res.add_static("nas.lan", IpAddr::V6("fd00::20".parse().unwrap()));
+        res.add_static("nas.lan", IpAddr::V6("fd00::21".parse().unwrap()));
+
+        let q = build_query(0x2222, "nas.lan", QTYPE_A);
+        let r = res.resolve_local(&q, Instant::now()).unwrap();
+        assert_eq!(u16::from_be_bytes([r[6], r[7]]), 2, "ANCOUNT");
+        assert_eq!(extract_min_ttl(&r), Some(86_400));
+        assert!(r.windows(4).any(|w| w == [192, 168, 88, 20]));
+        assert!(r.windows(4).any(|w| w == [192, 168, 88, 21]));
+
+        let q6 = build_query(0x3333, "nas.lan", QTYPE_AAAA);
+        let r6 = res.resolve_local(&q6, Instant::now()).unwrap();
+        assert_eq!(u16::from_be_bytes([r6[6], r6[7]]), 2, "ANCOUNT");
+        assert_eq!(extract_min_ttl(&r6), Some(86_400));
     }
 
     #[test]
