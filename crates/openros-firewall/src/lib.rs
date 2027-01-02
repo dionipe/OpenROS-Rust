@@ -858,10 +858,11 @@ fn compile_rule_expr(
     if !action_expr.is_empty() {
         terms.push(action_expr);
     }
-    // RouterOS mangle `passthrough=no`: the packet is not passed to the next
-    // mangle rule. In nftables that is `return` from the chain (base chain:
-    // policy applies; jumped chain: resumes the caller). Terminal verdicts
-    // already stop the packet, so they need nothing appended.
+    // RouterOS mangle `passthrough=no`: mangle processing ends for the
+    // packet. In nftables that is `accept`: `return` inside a jumped
+    // (custom) chain would resume the caller after the jump, where later
+    // rules could still re-mark the packet. Terminal verdicts already stop
+    // the packet, so they need nothing appended.
     if matches!(
         rule.params.get("passthrough").map(|s| s.trim()),
         Some("no" | "false")
@@ -870,7 +871,7 @@ fn compile_rule_expr(
             return Err("passthrough=no is only valid in mangle".into());
         }
         if !matches!(rule.action.as_str(), "accept" | "drop" | "return") {
-            terms.push("return".into());
+            terms.push("accept".into());
         }
     }
 
@@ -1077,7 +1078,10 @@ fn compile_ipv6_rule(r: &BTreeMap<String, String>, tbl_short: &str) -> Result<St
                 r.get("action").map(String::as_str),
                 Some("accept" | "drop" | "reject" | "masquerade" | "return")
             ) {
-                terms.push("return".into());
+                // `accept`, not `return`: passthrough=no ends
+                // mangle processing; `return` from a custom
+                // chain would resume the caller (see IPv4).
+                terms.push("accept".into());
             }
         }
         Some(other) => {
@@ -3354,14 +3358,14 @@ mod tests {
         let script = render_nftables(&backend.snapshot()).unwrap();
         assert!(
             script.contains(&format!(
-                "counter ct mark set 0x{:08x} return",
+                "counter ct mark set 0x{:08x} accept",
                 mark_hash_u32("voip")
             )),
             "{script}"
         );
         assert!(
             !script.contains(&format!(
-                "counter meta mark set 0x{:08x} return",
+                "counter meta mark set 0x{:08x} accept",
                 mark_hash_u32("bulk")
             )),
             "{script}"
@@ -3370,6 +3374,66 @@ mod tests {
         let mut bad = BTreeMap::new();
         bad.insert("passthrough".into(), "banana".into());
         assert!(validate_firewall_params(&bad).is_err());
+    }
+
+    #[test]
+    fn mangle_passthrough_no_in_custom_chain_accepts_instead_of_returning() {
+        // RouterOS `passthrough=no` ends mangle processing for the packet.
+        // Rendering nftables `return` inside a jumped (custom) chain would
+        // resume the caller after the jump, where later rules could re-mark
+        // the packet; `accept` ends the hook, matching RouterOS.
+        let mut backend = MockBackend::new();
+        let mut jump = BTreeMap::new();
+        jump.insert("jump-target".into(), "mark-voip".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "prerouting".into(),
+                "jump".into(),
+                jump,
+                String::new(),
+            )
+            .unwrap();
+        let mut stop = BTreeMap::new();
+        stop.insert("new-connection-mark".into(), "voip".into());
+        stop.insert("passthrough".into(), "no".into());
+        backend
+            .add_firewall_rule(
+                "mangle",
+                "mark-voip".into(),
+                "mark-connection".into(),
+                stop,
+                String::new(),
+            )
+            .unwrap();
+
+        let mut state = backend.snapshot();
+        state.generic_tables.insert(
+            "ipv6/firewall/mangle".into(),
+            vec![BTreeMap::from([
+                (".id".to_string(), "*9".to_string()),
+                ("chain".to_string(), "forward".to_string()),
+                ("action".to_string(), "log".to_string()),
+                ("passthrough".to_string(), "no".to_string()),
+            ])],
+        );
+        let script = render_nftables(&state).unwrap();
+        assert!(
+            script.contains(&format!(
+                "counter ct mark set 0x{:08x} accept",
+                mark_hash_u32("voip")
+            )),
+            "{script}"
+        );
+        assert!(
+            !script.contains(&format!(
+                "counter ct mark set 0x{:08x} return",
+                mark_hash_u32("voip")
+            )),
+            "{script}"
+        );
+        assert!(script.contains("accept comment \"*9\""), "{script}");
+        assert!(!script.contains("return comment \"*9\""), "{script}");
     }
 
     #[test]
