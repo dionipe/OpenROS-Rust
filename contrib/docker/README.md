@@ -5,6 +5,28 @@ the appliance image: WinBox 4, WebFig (HTTP/HTTPS), RouterOS API, and native
 Dropbear SSH. The container runs the static `openrosd` binary from source and
 keeps all persistent state under `/rw`.
 
+> **Container scope:** This image is tested as a containerized OpenROS-Rust
+> instance for **VPN server and lab use**. It is not a full replacement for a
+> router with dedicated WAN/LAN ports; see [Container scope and
+> limitations](#container-scope-and-limitations).
+
+## Container scope and limitations
+
+The container shares the host kernel and network namespace controls with the
+host. It can create nftables rules, qdiscs, bridges, VLANs, and WireGuard
+interfaces, but it cannot load kernel modules or manage physical NICs directly.
+
+- **VPN server / lab use is the supported container use case.** WireGuard and
+  other TUN-based features require `NET_ADMIN`, `NET_RAW`, and `/dev/net/tun`.
+- **WAN/LAN router duties stay on the host.** PPPoE, physical WAN/LAN port
+  handling, host routing/NAT, and interface discovery depend on the host kernel
+  and host networking; do not assume the container replaces an edge router.
+- **Optional appliance daemons are not bundled.** FRR, BIRD 3, strongSwan,
+  accel-ppp, `crun`, and the optional `.orospkg` package set are only available
+  if you add their binaries to the image.
+- **Persistent state is only under `/rw`.** Back up that directory before
+  upgrades or container replacement.
+
 ## Files
 
 | File | Purpose |
@@ -37,8 +59,46 @@ docker compose build
 ```
 
 `RUST_IMAGE` can be overridden with `--build-arg RUST_IMAGE=<tag>` to pin a different Rust builder image.
-The default image builds for the host's `x86_64` architecture; adjust the Rust
-target and base image for ARM hosts.
+
+The Dockerfile selects the Rust target from BuildKit's `TARGETARCH` (BuildKit
+is required; legacy `DOCKER_BUILDKIT=0` builds are not supported):
+
+| Target architecture | Rust target |
+|---|---|
+| `amd64` | `x86_64-unknown-linux-musl` |
+| `arm64` | `aarch64-unknown-linux-musl` |
+
+Build natively on the target host (recommended):
+
+```sh
+# On an amd64 or arm64 host; the resulting image matches the host architecture.
+docker build -f contrib/docker/Dockerfile -t openros-rust:local .
+```
+
+For a multi-architecture build with Buildx, use a builder that can execute both
+architectures (for example with QEMU emulation installed) or build separately on
+native amd64 and arm64 hosts:
+
+```sh
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
+  -f contrib/docker/Dockerfile \
+  -t <registry>/openros-rust:<tag> \
+  --push .
+```
+
+The runtime stage uses `debian:bookworm-slim`, which is available for both
+`linux/amd64` and `linux/arm64`.
+
+### Tested configurations
+
+| Platform | Host / runtime | Verified |
+|---|---|---|
+| `linux/amd64` | Linux x86_64, Docker 29.8.1 | native build, container run, healthcheck, CLI, WireGuard interface creation, backup save |
+| `linux/arm64` | Armbian 26.8.3 trixie, Docker 29.7.2, Compose v5.5.0 | native build, container run, healthcheck, WebFig HTTP 200, CLI, WireGuard interface creation, backup save |
+
+These checks cover the container runtime and VPN-server/lab scope described
+above; they do not claim WAN/LAN router parity.
 
 ## Run
 
@@ -67,6 +127,30 @@ rw/
 ```
 
 Back up the `rw/` directory before upgrading or replacing the container.
+
+## Recommended container deployment
+
+- **Keep the default bridge network.** Use `network_mode: host` only for
+  isolated labs where you accept that the container shares the host network
+  stack and host port conflicts.
+- **Publish only the ports you use.** Keep management ports (`22`, `80`, `443`,
+  `8291`, `8728`, `8729`) bound to `127.0.0.1` or a management VLAN/address, and
+  publish the WireGuard UDP port only on the interface that terminates the
+  tunnel. Never expose WinBox/API/WebFig/SSH publicly before setting an admin
+  password and restricting access.
+- **Run as a VPN server behind a host firewall.** Enable `net.ipv4.ip_forward=1`
+  on the host, add host forwarding/NAT rules for the tunnel subnet, and map only
+  the required UDP port to the container. Verify host firewall rules before
+  exposing the tunnel.
+- **Use a dedicated `/rw` directory** with restrictive permissions (`0700`) and
+  include it in backups. For disaster recovery on a replacement VPS, create a
+  portable backup with `password=` rather than relying only on the container's
+  DeviceKey.
+- **Pin the image tag** (and digest when deploying from a registry), set
+  restart/resource/logging limits in Compose, and keep the container's clock and
+  DNS settings aligned with the host.
+- **Do not mount the Docker socket or host root filesystem** into the
+  container. Add capabilities only when a feature needs them.
 
 ## First login and security
 
