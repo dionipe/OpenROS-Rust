@@ -7,7 +7,7 @@
 //! - Standard options: Subnet Mask (1), Router (3), DNS Servers (6), Domain Name (15),
 //!   Lease Time (51), Message Type (53), Server Identifier (54).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -622,6 +622,32 @@ impl DhcpServerState {
         self.configs.iter().find(matches_iface)
     }
 
+    /// Addresses `mac` may not be offered on `cfg`: other MACs' active
+    /// leases on this server, other MACs' static reservations, and
+    /// addresses quarantined via DHCPDECLINE on this server.
+    fn taken_ips(&self, cfg: &DhcpServerConfig, mac: [u8; 6]) -> BTreeSet<Ipv4Addr> {
+        let mut taken = BTreeSet::new();
+        taken.extend(
+            self.leases
+                .iter()
+                .filter(|((server, m), _)| server == &cfg.name && *m != mac)
+                .map(|(_, l)| l.ip),
+        );
+        taken.extend(
+            cfg.static_leases
+                .iter()
+                .filter(|(m, _)| **m != mac)
+                .map(|(_, ip)| *ip),
+        );
+        taken.extend(
+            self.declined
+                .keys()
+                .filter(|(server, _)| server == &cfg.name)
+                .map(|(_, ip)| *ip),
+        );
+        taken
+    }
+
     fn allocate_ip(
         &self,
         cfg: &DhcpServerConfig,
@@ -638,18 +664,12 @@ impl DhcpServerState {
         {
             return Some(existing.ip);
         }
-        // Collect IPs already held by other MACs, reserved statically, or quarantined via DHCPDECLINE
-        let is_taken = |cand: Ipv4Addr| -> bool {
-            self.declined.contains_key(&(cfg.name.clone(), cand))
-                || self
-                    .leases
-                    .iter()
-                    .any(|((server, m), l)| server == &cfg.name && *m != mac && l.ip == cand)
-                || cfg
-                    .static_leases
-                    .iter()
-                    .any(|(m, ip)| *m != mac && *ip == cand)
-        };
+        // Collect IPs already held by other MACs, reserved statically, or
+        // quarantined via DHCPDECLINE. Built once per allocation: checking
+        // every pool candidate against every lease made a DISCOVER against
+        // a large, nearly-full pool cost O(pool x leases) in the lock.
+        let taken = self.taken_ips(cfg, mac);
+        let is_taken = |cand: Ipv4Addr| taken.contains(&cand);
         // 3. Honor client's requested IP if inside pool and free
         if let Some(ip) = preferred
             && Self::ip_in_config(cfg, ip)
@@ -1359,6 +1379,76 @@ mod tests {
         let (t2, ip2) = extract_reply_type_and_ip(&ack);
         assert_eq!(t2, DHCPACK);
         assert_eq!(ip2, reserved);
+    }
+
+    #[test]
+    fn dhcp_allocation_taken_set_covers_leases_static_and_declined() {
+        // allocate_ip used to rescan every lease and static reservation
+        // for every candidate address in the pool (and clone the server
+        // name for the declined check), so a DISCOVER against a large,
+        // nearly-full pool cost O(pool x leases) inside the server lock.
+        // The taken set must be built once per allocation and still cover
+        // exactly the same addresses: other MACs' leases on this server,
+        // other MACs' static reservations, and declined addresses -- but
+        // not this MAC's own lease or another server's leases.
+        let mac = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let other = [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        let mut static_leases = BTreeMap::new();
+        static_leases.insert(other, Ipv4Addr::new(192, 168, 88, 102));
+        let cfg = DhcpServerConfig {
+            name: "lan".into(),
+            interface: "ether2".into(),
+            server_id: Ipv4Addr::new(192, 168, 88, 1),
+            subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
+            router: Some(Ipv4Addr::new(192, 168, 88, 1)),
+            dns_servers: vec![Ipv4Addr::new(192, 168, 88, 1)],
+            domain: None,
+            lease_secs: 600,
+            ranges: vec![(
+                Ipv4Addr::new(192, 168, 88, 100),
+                Ipv4Addr::new(192, 168, 88, 110),
+            )],
+            static_leases,
+            custom_options: vec![],
+        };
+        let now = Instant::now();
+        let lease = |ip: Ipv4Addr, mac: [u8; 6], server: &str| ActiveLease {
+            ip,
+            mac,
+            server: server.into(),
+            hostname: String::new(),
+            expires_at: now + Duration::from_secs(600),
+        };
+        let mut state = DhcpServerState::default();
+        state.leases.insert(
+            ("lan".into(), other),
+            lease(Ipv4Addr::new(192, 168, 88, 100), other, "lan"),
+        );
+        state.leases.insert(
+            ("other-server".into(), [0x02, 1, 2, 3, 4, 5]),
+            lease(
+                Ipv4Addr::new(192, 168, 88, 101),
+                [0x02, 1, 2, 3, 4, 5],
+                "other-server",
+            ),
+        );
+        state.declined.insert(
+            ("lan".into(), Ipv4Addr::new(192, 168, 88, 103)),
+            now + Duration::from_secs(600),
+        );
+
+        let taken = state.taken_ips(&cfg, mac);
+        assert!(taken.contains(&Ipv4Addr::new(192, 168, 88, 100)));
+        assert!(taken.contains(&Ipv4Addr::new(192, 168, 88, 102)));
+        assert!(taken.contains(&Ipv4Addr::new(192, 168, 88, 103)));
+        assert!(!taken.contains(&Ipv4Addr::new(192, 168, 88, 101)));
+
+        // A requested address that is taken is not honoured; allocation
+        // falls through to the first free address in the pool.
+        assert_eq!(
+            state.allocate_ip(&cfg, mac, Some(Ipv4Addr::new(192, 168, 88, 102))),
+            Some(Ipv4Addr::new(192, 168, 88, 101))
+        );
     }
 
     #[test]
