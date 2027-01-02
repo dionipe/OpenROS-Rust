@@ -1389,18 +1389,30 @@ fn sync_ssh_passwd(
     let _ = std::fs::write("/etc/passwd", lines.join("\n"));
     #[cfg(unix)]
     {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open("/etc/shadow")
-        {
-            let _ = f.write_all(shadow_lines.join("\n").as_bytes());
-        }
+        let _ = write_shadow_file(Path::new("/etc/shadow"), &shadow_lines.join("\n"));
     }
+}
+
+/// Write the shadow file holding every account's password hash so only its
+/// owner can read it. `mode(0o600)` only applies when the file is created,
+/// so an existing file left world-readable by an older version or an image
+/// build is tightened through the open handle before it is truncated and
+/// rewritten: the new hashes never sit in a file every local account (SSH
+/// users have their own non-root UIDs, containers share the host) can read.
+/// If tightening fails, nothing is written.
+#[cfg(unix)]
+fn write_shadow_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        // Truncation happens below, after the mode is tightened.
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.set_len(0)?;
+    file.write_all(contents.as_bytes())
 }
 
 fn load_webfig_tls() -> Option<Arc<openros_proto_rosapi::ServerConfig>> {
@@ -3703,6 +3715,42 @@ impl CliSession for IpcCliSession {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn existing_world_readable_shadow_file_is_tightened_to_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("openros-shadow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shadow");
+
+        // A shadow file left world-readable by an older version or an image
+        // build: rewriting it must not leave the new hashes readable by
+        // every local account (SSH users have their own non-root UIDs).
+        std::fs::write(&path, "admin:old-hash:19700:0:99999:7:::\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        super::write_shadow_file(&path, "admin:new-hash:19700:0:99999:7:::\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "an existing loose shadow file must be tightened when rewritten"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "admin:new-hash:19700:0:99999:7:::\n"
+        );
+
+        // A freshly created shadow file is owner-only from the start.
+        std::fs::remove_file(&path).unwrap();
+        super::write_shadow_file(&path, "admin:new-hash:19700:0:99999:7:::\n").unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn updating_the_backup_group_keeps_the_other_groups() {
         let dir = std::env::temp_dir().join(format!("openros-group-{}", std::process::id()));
