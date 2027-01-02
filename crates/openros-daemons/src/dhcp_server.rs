@@ -520,12 +520,33 @@ impl DhcpServerState {
             }
         } else if op == 2 {
             // BOOTREPLY (Upstream DHCP Server -> Client)
+            // Only a configured upstream server may answer through this relay:
+            // the socket also hears the client LAN, so accepting a BOOTREPLY
+            // from any peer would let a rogue host forge an ACK (gateway/DNS
+            // of its choice) that we then broadcast to clients as our own.
+            // A non-zero giaddr must also name this relay, since that is the
+            // address we stamped on the forwarded request; the single-relay
+            // fallback remains only for giaddr left unspecified.
             let giaddr = Ipv4Addr::new(raw[24], raw[25], raw[26], raw[27]);
+            let peer_ip = match peer {
+                SocketAddr::V4(v4) => Some(*v4.ip()),
+                SocketAddr::V6(_) => None,
+            };
+            let from_configured_server =
+                |r: &DhcpRelayConfig| peer_ip.is_some_and(|ip| r.dhcp_servers.contains(&ip));
             let relay = self
                 .relays
                 .iter()
-                .find(|r| !giaddr.is_unspecified() && r.local_address == giaddr)
-                .or_else(|| (self.relays.len() == 1).then(|| &self.relays[0]))
+                .find(|r| {
+                    !giaddr.is_unspecified()
+                        && r.local_address == giaddr
+                        && from_configured_server(r)
+                })
+                .or_else(|| {
+                    (giaddr.is_unspecified() && self.relays.len() == 1)
+                        .then(|| &self.relays[0])
+                        .filter(|r| from_configured_server(r))
+                })
                 .cloned();
             if let Some(r) = relay {
                 let cleaned = strip_option_82(raw);
@@ -1432,6 +1453,51 @@ mod tests {
         st.reset_relay_counters(Some("relay1"));
         assert_eq!(st.relay_counters["relay1"].requests, 0);
         assert_eq!(st.relay_counters["relay1"].responses, 0);
+    }
+
+    #[test]
+    fn dhcp_relay_drops_bootreply_from_unconfigured_server() {
+        let mut st = DhcpServerState::default();
+        st.reconfigure_relays(vec![DhcpRelayConfig {
+            name: "relay1".into(),
+            interface: "ether2".into(),
+            dhcp_servers: vec![Ipv4Addr::new(10, 10, 0, 2)],
+            local_address: Ipv4Addr::new(192, 168, 50, 1),
+            local_address_as_src: false,
+            delay_threshold_secs: 0,
+            add_relay_info: false,
+            relay_info_remote_id: String::new(),
+            vrf: "main".into(),
+        }]);
+
+        // A rogue host on the client LAN forges a BOOTREPLY (ACK) naming this
+        // relay in giaddr. It must not be forwarded to clients as if it came
+        // from the configured upstream server.
+        let mut rogue = make_client_packet(DHCPACK, [0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01], None);
+        rogue[0] = 2; // BOOTREPLY
+        rogue[24..28].copy_from_slice(&[192, 168, 50, 1]); // giaddr = relay
+        assert!(
+            st.handle_relay_packet(&rogue, "192.168.50.99:67".parse().unwrap())
+                .is_empty(),
+            "BOOTREPLY from an unconfigured server must be dropped"
+        );
+        assert_eq!(st.relay_counters["relay1"].responses, 0);
+
+        // The same reply from the configured upstream server is forwarded.
+        let reps = st.handle_relay_packet(&rogue, "10.10.0.2:67".parse().unwrap());
+        assert_eq!(reps.len(), 1);
+        assert_eq!(st.relay_counters["relay1"].responses, 1);
+
+        // A reply whose giaddr names a different relay is not ours to forward,
+        // even when it comes from the configured server.
+        let mut foreign = rogue.clone();
+        foreign[24..28].copy_from_slice(&[192, 168, 60, 1]);
+        assert!(
+            st.handle_relay_packet(&foreign, "10.10.0.2:67".parse().unwrap())
+                .is_empty(),
+            "BOOTREPLY for a foreign giaddr must be dropped"
+        );
+        assert_eq!(st.relay_counters["relay1"].responses, 1);
     }
 
     #[test]
